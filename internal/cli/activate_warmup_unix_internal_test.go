@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,23 +38,36 @@ func TestActivateStageWithStopInterruptsWarmupAndKeepsCoreAlive(t *testing.T) {
 	require.NoError(t, mgr.EnsureRunning(context.Background()))
 
 	stop := make(chan struct{})
+	stopClosed := make(chan time.Time, 1)
 	go func() {
-		time.Sleep(60 * time.Millisecond)
+		// Wait deterministically until the stage has finished Restart and
+		// actually entered the 80s warm-up wait before firing stop.
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(f.log.String(), "core: health warm-up waiting") {
+				stopClosed <- time.Now()
+				close(stop)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		stopClosed <- time.Now()
 		close(stop)
 	}()
 
-	start := time.Now()
 	err := runActivateStageWithStop(f.cmd, f.cfg, mgr, stop)
-	elapsed := time.Since(start)
+	closedAt := <-stopClosed
+	afterStop := time.Since(closedAt)
 
 	require.NoError(t, err)
-	assert.Less(t, elapsed, 2*time.Second, "stop must interrupt the 80s warm-up wait promptly")
+	assert.Less(t, afterStop, 2*time.Second, "stop must interrupt the 80s warm-up wait promptly")
 	assert.True(t, mgr.Alive(), "C4: canceling the warm-up wait must not kill the spawned core")
 
 	h, herr := core.ReadHealthState(f.p.dataDir)
 	require.NoError(t, herr)
 	require.NotNil(t, h)
 	assert.Equal(t, 0, h.Strikes, "an interrupted warm-up wait must record zero D8 strikes")
+	assert.Contains(t, f.log.String(), "core: health warm-up waiting")
 	assert.Contains(t, f.log.String(), "core: health warm-up interrupted")
 	assert.Contains(t, f.out.String(), "interrupted by stop signal")
 }
