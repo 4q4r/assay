@@ -48,6 +48,11 @@ const (
 	// stream without sending HTTP bytes, reproducing xray's block blackhole
 	// ("no HTTP response: unexpected EOF").
 	fakeBlackholeMarker = "COREFAKE_BLACKHOLE_OUTBOUND"
+	// fakeStallMarker accepts the TCP connection and SOCKS5 greeting, logs
+	// fakeStallEnteredLine on stderr, and then stalls without replying until
+	// the client closes the connection (pinning in-flight ctx cancellation).
+	fakeStallMarker      = "COREFAKE_STALL_OUTBOUND"
+	fakeStallEnteredLine = "COREFAKE_STALL_ENTERED"
 	// fakeGateFailMarker rides inside a backup fixture: the `-test` gate
 	// child then exits 1 — the rollback-refusal class (test gate fails).
 	fakeGateFailMarker = "COREFAKE_GATE_FAIL"
@@ -185,6 +190,7 @@ func fakeServe(raw []byte) {
 	}
 	dead := strings.Contains(string(raw), fakeDeadMarker)
 	blackhole := strings.Contains(string(raw), fakeBlackholeMarker)
+	stall := strings.Contains(string(raw), fakeStallMarker)
 	var connects atomic.Int32
 	for {
 		conn, err := ln.Accept()
@@ -192,7 +198,7 @@ func fakeServe(raw []byte) {
 			return
 		}
 		go func() {
-			if errors.Is(fakeSocksConn(conn, dead, blackhole, &connects, cfg.FakeWarmupEOFCount, cfg.FakeExitAfterCount), errFakeChildExit) {
+			if errors.Is(fakeSocksConn(conn, dead, blackhole, stall, &connects, cfg.FakeWarmupEOFCount, cfg.FakeExitAfterCount), errFakeChildExit) {
 				os.Exit(1)
 			}
 		}()
@@ -200,10 +206,11 @@ func fakeServe(raw []byte) {
 }
 
 // fakeSocksConn handles one socks5 client: greeting (no auth), CONNECT,
-// then either a refusal (dead outbound), a blackhole EOF (warm-up / dead
-// catch-all), or a forward to the mapped target.
+// then either a stall (for in-flight cancellation tests), a refusal (dead
+// outbound), a blackhole EOF (warm-up / dead catch-all), or a forward to the
+// mapped target.
 func fakeSocksConn(
-	conn net.Conn, dead, blackhole bool, connects *atomic.Int32, warmupEOFs, exitAfter int,
+	conn net.Conn, dead, blackhole, stall bool, connects *atomic.Int32, warmupEOFs, exitAfter int,
 ) error {
 	defer func() { _ = conn.Close() }()
 	head := make([]byte, 2)
@@ -213,6 +220,11 @@ func fakeSocksConn(
 	methods := make([]byte, head[1])
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return err
+	}
+	if stall {
+		_, _ = fmt.Fprintln(os.Stderr, fakeStallEnteredLine)
+		_, _ = io.Copy(io.Discard, conn)
+		return nil
 	}
 	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
 		return err

@@ -303,3 +303,64 @@ func TestWaitHealthyZeroWindowAndAlreadyHealthyLogNoWait(t *testing.T) {
 		assert.NotContains(t, log.String(), "core: health warm-up")
 	})
 }
+
+// TestHealthyAndWaitHealthyCanceledMidStall pins that canceling ctx interrupts
+// an in-flight leg-2 probe (after DialContext succeeded) well below
+// healthTimeout (10s) and surfaces context.Canceled so stop interruption
+// records zero D8 strikes.
+func TestHealthyAndWaitHealthyCanceledMidStall(t *testing.T) {
+	waitForStallAndCancel := func(log *syncBuffer, wantCount int, cancel context.CancelFunc) <-chan time.Time {
+		canceledAt := make(chan time.Time, 1)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Count(log.String(), fakeStallEnteredLine) >= wantCount {
+					canceledAt <- time.Now()
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			canceledAt <- time.Now()
+			cancel()
+		}()
+		return canceledAt
+	}
+
+	dataDir := t.TempDir()
+	const port = 22924
+	writeWarmupLiveFixture(t, dataDir, port, 0, 0, fakeStallMarker)
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	t.Run("Healthy interrupts stalled leg 2 promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		canceledAt := waitForStallAndCancel(log, 1, cancel)
+
+		err := m.Healthy(ctx)
+		afterCancel := time.Since(<-canceledAt)
+
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, afterCancel, time.Second,
+			"Healthy must abort a stalled leg-2 probe immediately on ctx cancel instead of waiting healthTimeout (10s)")
+	})
+
+	t.Run("WaitHealthy interrupts stalled attempt 1 promptly with no strike", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		canceledAt := waitForStallAndCancel(log, 2, cancel)
+
+		err := m.WaitHealthy(ctx, 30*time.Second)
+		afterCancel := time.Since(<-canceledAt)
+
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, afterCancel, time.Second,
+			"WaitHealthy must abort an in-flight stalled probe immediately on ctx cancel")
+
+		h, herr := ReadHealthState(dataDir)
+		require.NoError(t, herr)
+		require.NotNil(t, h)
+		assert.Equal(t, 0, h.Strikes, "stop interruption must leave zero D8 strikes recorded")
+	})
+}
