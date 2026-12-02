@@ -502,13 +502,23 @@ func (m *Manager) Healthy(ctx context.Context) error {
 		return fmt.Errorf("core: health leg 1 — socks %s unreachable: %w", m.socksAddr(), err)
 	}
 	defer func() { _ = conn.Close() }()
+	// A canceled ctx must interrupt every leg, not only DialContext: closing
+	// the socket unblocks a stalled SOCKS handshake, CONNECT, write, or read
+	// immediately. Registered after conn.Close so LIFO defer detaches the hook
+	// before normal teardown.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	// Bound the whole leg 2 (handshake + CONNECT + fetch) at the socket
 	// level from the probe's deadline, then run it.
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
 	// Leg 2 on the same connection: SOCKS5 handshake, CONNECT, one HTTP GET.
-	return fetchThroughSocks(ctx, conn, m.healthURL)
+	err = fetchThroughSocks(ctx, conn, m.healthURL)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", err, ctx.Err())
+	}
+	return err
 }
 
 // Alive reports whether a core process is running for this data dir:

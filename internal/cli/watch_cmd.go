@@ -549,6 +549,12 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 		stages.probe = func(c *cobra.Command, cc *config.Config) error {
 			return runProbe(c, cc, 0, opts.speedtest, beat, stages.cache)
 		}
+		// Bind the daemon's stop channel to the post-activation health
+		// warm-up wait so SIGTERM interrupts the wait promptly without
+		// recording a strike (C4 still keeps Restart non-canceling).
+		stages.activate = func(c *cobra.Command, cc *config.Config) error {
+			return runActivateStageWithStop(c, cc, mgr, stop)
+		}
 		return runMaintainGraceful(out, cfg, opts, stages, between, gate)
 	}
 
