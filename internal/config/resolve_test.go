@@ -82,6 +82,7 @@ func TestResolvePrecedence(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_DATA_HOME", "") // hermetic: pin the fallback branch
 			home := t.TempDir()
 			cwd := t.TempDir()
 			explicitCfg := writeMinimalConfig(t, t.TempDir(), "explicit.toml")

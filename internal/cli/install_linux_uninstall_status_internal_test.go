@@ -179,6 +179,10 @@ func TestLinuxHolderSchedulerBuildsTheHolderScheduler(t *testing.T) {
 // NOT the detected scheduler — a runit registration is removed by the runit
 // scheduler even when detection currently reports cron).
 func TestLinuxHolderSchedulerResolvesThroughTheProbe(t *testing.T) {
+	oldHolder := linuxHolderScheduler
+	linuxHolderScheduler = prodLinuxHolderScheduler
+	t.Cleanup(func() { linuxHolderScheduler = oldHolder })
+
 	oldProbe := linuxSchedulerProbe
 	linuxSchedulerProbe = func(string) (install.Scheduler, string, string) {
 		return &fakeScheduler{name: install.SchedulerCron}, install.SchedulerRunit, "/home/u/service/assay-watch"

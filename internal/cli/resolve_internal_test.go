@@ -485,6 +485,12 @@ func TestInstallShareDefaultUnitCarriesResolvedPath(t *testing.T) {
 // config path + the data dir under it), never the caller's ./config.toml.
 func TestUninstallPurgeResolvesInstallStyle(t *testing.T) {
 	env := newHermeticEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(env.home, "run"))
+	ex := &fakeCtl{}
+	orig := installExecutor
+	installExecutor = func() install.Executor { return ex }
+	t.Cleanup(func() { installExecutor = orig })
+
 	env.putCwdConfig(t)
 	cwdCfg := filepath.Join(env.cwd, "config.toml")
 	root := newTestRoot()
@@ -538,6 +544,7 @@ func TestInstallPreRenameShareConfigIsHonoredNotShadowed(t *testing.T) {
 	orig := installExecutor
 	installExecutor = func() install.Executor { return ex }
 	t.Cleanup(func() { installExecutor = orig })
+	stubInstallBootstrap(t) // the D4 bootstrap never reaches the real user-local spot or the network
 	unitDir := filepath.Join(env.home, ".config", "systemd", "user")
 	root := newTestRoot()
 	buf := &bytes.Buffer{}
