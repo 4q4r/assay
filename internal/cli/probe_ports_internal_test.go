@@ -70,6 +70,10 @@ instance_port_band = "%d-%d"
 		nodes = append(nodes, n)
 	}
 	require.NoError(t, store.WriteNodes(p.filtered, nodes))
+	// runProbe re-points the process-wide instance port band from the config;
+	// restore the default afterwards so later tests in this binary never
+	// inherit a 6- or 8-port band.
+	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	return cfg, p
 }
 

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"assay/internal/checker"
 	"assay/internal/config"
 	"assay/internal/fetch"
 	"assay/internal/probe"
@@ -72,6 +73,7 @@ instance_port_band = "%d-%d"
 	mb, err := json.Marshal(manifest)
 	require.NoError(t, err)
 	require.NoError(t, store.WriteManifest(p.manifest, mb))
+	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	return cfg, p
 }
 

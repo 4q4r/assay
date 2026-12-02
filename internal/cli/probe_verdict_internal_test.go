@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"assay/internal/checker"
 	"assay/internal/config"
 	"assay/internal/model"
 	"assay/internal/probe"
@@ -140,6 +141,9 @@ ttl = "24h"
 	require.NoError(t, err)
 	f.cfg = cfg
 	f.p = newPaths(cfg)
+	// Restore the default 500-port band after runProbe mutates the process-wide
+	// port band so later tests in this binary never inherit a 3-port band.
+	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	return f
 }
 
