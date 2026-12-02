@@ -37,6 +37,7 @@ func statusFixture(t *testing.T) (*cobra.Command, *bytes.Buffer, string) {
 	binDir := filepath.Join(home, ".local", "bin")
 	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	cfgPath := writeWaveConfig(t, home, 6*time.Hour, 168*time.Hour)
+	stubInstallBootstrap(t)
 	require.NoError(t, runInstall(&bytes.Buffer{}, mustLoad(t, cfgPath), cfgPath,
 		installOptions{binDir: binDir, unitDir: unitDir, exec: &fakeCtl{}, embedsConfig: true}))
 
@@ -130,6 +131,7 @@ func TestInstallSummaryChipsColored(t *testing.T) {
 	binDir := filepath.Join(home, ".local", "bin")
 	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	cfgPath := writeWaveConfig(t, home, 6*time.Hour, 168*time.Hour)
+	stubInstallBootstrap(t)
 
 	out := &bytes.Buffer{}
 	require.NoError(t, runInstall(out, mustLoad(t, cfgPath), cfgPath, installOptions{

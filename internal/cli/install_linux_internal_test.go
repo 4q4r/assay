@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/core"
 	"assay/internal/install"
 
 	"github.com/stretchr/testify/assert"
@@ -42,11 +41,12 @@ func withLinuxScheduler(t *testing.T, probe func(string) (install.Scheduler, str
 // tests that pass a non-nil cfg.
 func stubCoreBootstrap(t *testing.T, calls *int) {
 	t.Helper()
+	orig := ensureCoreBinary
 	ensureCoreBinary = func(_ context.Context, _ config.CoreConfig, _ string, _ io.Writer) error {
 		*calls++
 		return nil
 	}
-	t.Cleanup(func() { ensureCoreBinary = core.EnsureCoreBinary })
+	t.Cleanup(func() { ensureCoreBinary = orig })
 }
 
 // linuxOpts builds install options for the linux branch tests.

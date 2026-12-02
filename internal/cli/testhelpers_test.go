@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 
 	"assay/internal/config"
 	"assay/internal/core"
+	"assay/internal/install"
 	"assay/internal/platform"
 	"assay/internal/testproc"
 
@@ -58,6 +60,9 @@ const (
 	// core block reads the same banner contract xrayupdate.CurrentVersion
 	// parses).
 	cliFakeVersionEnv = "ASSAY_CLI_COREFAKE_VERSION"
+
+	testMainReexecEnv   = "ASSAY_CLI_TESTMAIN_REEXEC"
+	testMainSentinelEnv = "ASSAY_CLI_TESTMAIN_SENTINEL"
 )
 
 var (
@@ -66,62 +71,187 @@ var (
 	// can pin the safety-net contract.
 	testMainOrigHome string
 	testMainTempHome string
+
+	// prodLinuxHolderScheduler captures the production linuxHolderScheduler
+	// closure before TestMain replaces it with an inert default so dedicated
+	// wiring tests (TestLinuxHolderSchedulerResolvesThroughTheProbe) can opt
+	// back into the real composition explicitly.
+	prodLinuxHolderScheduler = linuxHolderScheduler
 )
 
+// currentTestName walks the call stack to name the running Test* function for
+// loud seam-guard failures (production seam signatures do not carry *testing.T).
+func currentTestName() string {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		base := fr.Function
+		if idx := strings.LastIndex(base, "/"); idx >= 0 {
+			base = base[idx+1:]
+		}
+		if dot := strings.Index(base, "."); dot >= 0 {
+			fn := base[dot+1:]
+			if strings.HasPrefix(fn, "Test") {
+				return fn
+			}
+		}
+		if !more {
+			break
+		}
+	}
+	return "<unknown test>"
+}
+
+// unStubbedInstallExecutor is the TestMain default for installExecutor: it
+// never spawns systemctl and panics loud on any Systemctl call, naming the
+// seam and the calling test.
+type unStubbedInstallExecutor struct{}
+
+func (unStubbedInstallExecutor) Systemctl(args ...string) error {
+	panic(fmt.Sprintf("un-stubbed seam installExecutor.Systemctl(%v) called by %s: stub installExecutor or pass opts.exec",
+		args, currentTestName()))
+}
+
+// unStubbedScheduler is the TestMain default for linuxSchedulerProbe,
+// launchdSchedulerFactory, and winsvcSchedulerFactory: it performs zero host
+// side effects and panics loud on unexpected lifecycle calls, naming the seam
+// and the calling test. When inertStatus is true (launchd and winsvc defaults),
+// Status returns an inert not-registered answer so read-only status tests
+// (including external package cli_test) never probe launchctl or Windows SCM.
+type unStubbedScheduler struct {
+	seam        string
+	name        string
+	inertStatus bool
+}
+
+func (s unStubbedScheduler) Name() string { return s.name }
+
+func (s unStubbedScheduler) Available() (bool, string) {
+	panic(fmt.Sprintf("un-stubbed seam %s.Available() called by %s: stub the seam in the test",
+		s.seam, currentTestName()))
+}
+
+func (s unStubbedScheduler) Install(install.SchedulerInstallSpec) (install.Result, error) {
+	panic(fmt.Sprintf("un-stubbed seam %s.Install() called by %s: stub the seam in the test",
+		s.seam, currentTestName()))
+}
+
+func (s unStubbedScheduler) Uninstall(install.SchedulerUninstallSpec) (install.UninstallResult, error) {
+	panic(fmt.Sprintf("un-stubbed seam %s.Uninstall() called by %s: stub the seam in the test",
+		s.seam, currentTestName()))
+}
+
+func (s unStubbedScheduler) Status() (install.SchedulerStatus, error) {
+	if s.inertStatus {
+		return install.SchedulerStatus{
+			Active: false,
+			Note:   "not registered (test stub: " + s.seam + ")",
+		}, nil
+	}
+	panic(fmt.Sprintf("un-stubbed seam %s.Status() called by %s: stub the seam in the test",
+		s.seam, currentTestName()))
+}
+
+func (s unStubbedScheduler) HeldRegistration() (bool, string) { return false, "" }
+
+// defaultSchedulerSeams replaces every host-manager seam in internal/cli with
+// an inert fake so no test in package cli or package cli_test can reach real
+// /proc scans, crontab, sv, rc-*, s6-*, launchctl, Windows SCM, or systemctl.
+func defaultSchedulerSeams() {
+	installExecutor = func() install.Executor { return unStubbedInstallExecutor{} }
+	linuxSchedulerProbe = func(string) (install.Scheduler, string, string) {
+		return unStubbedScheduler{
+			seam: "linuxSchedulerProbe",
+			name: install.SchedulerSystemd,
+		}, "", ""
+	}
+	linuxHolderScheduler = func(string) scheduler { return nil }
+	launchdSchedulerFactory = func() scheduler {
+		return unStubbedScheduler{
+			seam:        "launchdSchedulerFactory",
+			name:        "launchd",
+			inertStatus: true,
+		}
+	}
+	winsvcSchedulerFactory = func() scheduler {
+		return unStubbedScheduler{
+			seam:        "winsvcSchedulerFactory",
+			name:        "windows-service",
+			inertStatus: true,
+		}
+	}
+}
+
 // TestMain doubles as the fake-core entrypoint and as a package-level safety
-// net: when the test binary is re-executed with ASSAY_CLI_COREFAKE=serve, it
-// plays xray and NEVER runs the tests (inheriting the already-redirected env);
-// otherwise it redirects HOME/USERPROFILE to a per-process temp dir and clears
-// XDG_DATA_HOME/XDG_CONFIG_HOME/LOCALAPPDATA so a forgotten per-test override
-// can never read or mutate the developer's real home. XDG_RUNTIME_DIR is left
-// alone because systemd session tests pin it explicitly.
+// net shared by package cli and package cli_test: when the test binary is
+// re-executed with ASSAY_CLI_COREFAKE=serve, it plays xray and NEVER runs the
+// tests (inheriting the already-redirected env); otherwise it (1) redirects
+// HOME/USERPROFILE to a per-process temp dir and clears
+// XDG_DATA_HOME/XDG_CONFIG_HOME/LOCALAPPDATA so env-resolved paths never hit
+// the developer's real home, and (2) defaults installExecutor,
+// linuxSchedulerProbe, linuxHolderScheduler, launchdSchedulerFactory, and
+// winsvcSchedulerFactory to inert fakes that never touch host service managers
+// or registries. XDG_RUNTIME_DIR is left alone for systemd session tests, and
+// ensureCoreBinary is stubbed per test via stubInstallBootstrap(t).
 func TestMain(m *testing.M) {
 	if os.Getenv(cliFakeModeEnv) == cliFakeModeServe {
 		runCliFakeCore()
 		return // killed by the manager's exact-PID Stop; never runs the tests
 	}
+	os.Exit(runTestMain(m))
+}
+
+func runTestMain(m *testing.M) int {
 	testMainOrigHome, _ = os.UserHomeDir()
 	tmpHome, err := os.MkdirTemp("", "assay-cli-testhome-")
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: create temp home: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	defer func() { _ = os.RemoveAll(tmpHome) }()
+
 	testMainTempHome = tmpHome
 	for _, kv := range [][2]string{
 		{"HOME", tmpHome},
 		{"USERPROFILE", tmpHome},
 	} {
 		if serr := os.Setenv(kv[0], kv[1]); serr != nil {
-			_ = os.RemoveAll(tmpHome)
 			_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: set %s: %v\n", kv[0], serr)
-			os.Exit(1)
+			return 1
 		}
 	}
 	for _, key := range []string{"XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA"} {
 		if uerr := os.Unsetenv(key); uerr != nil {
-			_ = os.RemoveAll(tmpHome)
 			_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: unset %s: %v\n", key, uerr)
-			os.Exit(1)
+			return 1
 		}
 	}
-	code := m.Run()
-	_ = os.RemoveAll(tmpHome)
-	os.Exit(code)
+	defaultSchedulerSeams()
+	return m.Run()
 }
 
 // TestTestMainIsolatesHomeAndXDG pins the package-level safety net: without
-// any per-test override, default-resolved paths (UserHomeDir, ExpandHome,
-// statusInstallDirs, DefaultDataDir) all land inside the per-process temp home
-// rather than the caller's real home.
+// any per-test override, HOME/USERPROFILE point at the temp home, XDG/LOCALAPPDATA
+// are cleared, and default-resolved paths (UserHomeDir, ExpandHome,
+// statusInstallDirs, DefaultDataDir) all land inside the per-process temp home.
+// The re-exec subtest exports sentinel values for all five variables so every
+// redirect and unset is exercised on every OS regardless of the caller's shell.
 func TestTestMainIsolatesHomeAndXDG(t *testing.T) {
 	require.NotEmpty(t, testMainTempHome, "TestMain must create a per-process temp home")
 	if testMainOrigHome != "" {
 		assert.NotEqual(t, testMainOrigHome, testMainTempHome, "temp home must differ from the caller's real home")
 	}
+	if sentinel := os.Getenv(testMainSentinelEnv); sentinel != "" {
+		assert.NotEqual(t, sentinel, testMainTempHome, "temp home must differ from the sentinel home")
+	}
 
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
 	assert.Equal(t, testMainTempHome, home, "os.UserHomeDir must resolve to the TestMain temp home")
+	assert.Equal(t, testMainTempHome, os.Getenv("HOME"), "HOME must be redirected to the TestMain temp home")
+	assert.Equal(t, testMainTempHome, os.Getenv("USERPROFILE"), "USERPROFILE must be redirected to the TestMain temp home")
 	assert.Empty(t, os.Getenv("XDG_DATA_HOME"), "XDG_DATA_HOME must be cleared so fallbacks stay under the temp home")
 	assert.Empty(t, os.Getenv("XDG_CONFIG_HOME"), "XDG_CONFIG_HOME must be cleared so fallbacks stay under the temp home")
 	assert.Empty(t, os.Getenv("LOCALAPPDATA"), "LOCALAPPDATA must be cleared so windows fallbacks stay under the temp home")
@@ -141,6 +271,119 @@ func TestTestMainIsolatesHomeAndXDG(t *testing.T) {
 	dataDir, ok := platform.DefaultDataDir(runtime.GOOS, home)
 	require.True(t, ok)
 	assert.True(t, withinTempHome(dataDir), "default dataDir = %q must land inside %q", dataDir, testMainTempHome)
+
+	t.Run("re-exec isolates sentinel env vars", func(t *testing.T) {
+		if os.Getenv(testMainReexecEnv) == "1" {
+			return
+		}
+		exe, exeErr := os.Executable()
+		require.NoError(t, exeErr)
+
+		sentinelRoot := t.TempDir()
+		sentinelHome := filepath.Join(sentinelRoot, "home")
+		drop := []string{
+			"HOME", "USERPROFILE", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+			"LOCALAPPDATA", cliFakeModeEnv, testMainReexecEnv, testMainSentinelEnv,
+		}
+		childEnv := make([]string, 0, len(os.Environ())+7)
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			skip := false
+			for _, d := range drop {
+				if strings.EqualFold(k, d) {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				childEnv = append(childEnv, kv)
+			}
+		}
+		childEnv = append(childEnv,
+			"HOME="+sentinelHome,
+			"USERPROFILE="+filepath.Join(sentinelRoot, "profile"),
+			"XDG_DATA_HOME="+filepath.Join(sentinelRoot, "xdg-data"),
+			"XDG_CONFIG_HOME="+filepath.Join(sentinelRoot, "xdg-config"),
+			"LOCALAPPDATA="+filepath.Join(sentinelRoot, "localappdata"),
+			testMainReexecEnv+"=1",
+			testMainSentinelEnv+"="+sentinelHome,
+		)
+
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestTestMainIsolatesHomeAndXDG$")
+		cmd.Env = childEnv
+		out, runErr := cmd.CombinedOutput()
+		require.NoError(t, runErr, "TestMain re-exec failed:\n%s", out)
+	})
+}
+
+func assertPanicsWithSubstrings(t *testing.T, fn func(), subs ...string) {
+	t.Helper()
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		fn()
+	}()
+	require.NotNil(t, recovered, "expected unexpected seam call to panic loud")
+	msg := fmt.Sprint(recovered)
+	for _, sub := range subs {
+		assert.Contains(t, msg, sub)
+	}
+}
+
+// TestTestMainDefaultsSchedulerSeams pins all five TestMain seam defaults:
+// every host-manager seam is replaced before m.Run() with an inert fake that
+// performs zero host side effects and panics loud (naming the seam and test)
+// on unexpected lifecycle invocations. Concrete-type guards run BEFORE any
+// method call so a reverted default fails without spawning any host binary.
+func TestTestMainDefaultsSchedulerSeams(t *testing.T) {
+	const thisTest = "TestTestMainDefaultsSchedulerSeams"
+
+	ex := installExecutor()
+	_, isStubExec := ex.(unStubbedInstallExecutor)
+	require.True(t, isStubExec, "TestMain must replace production installExecutor")
+	assertPanicsWithSubstrings(t, func() {
+		_ = ex.Systemctl("--user", "daemon-reload")
+	}, "installExecutor", thisTest)
+
+	sched, holder, loc := linuxSchedulerProbe(t.TempDir())
+	_, isStubProbe := sched.(unStubbedScheduler)
+	require.True(t, isStubProbe, "TestMain must replace production linuxSchedulerProbe")
+	assert.Equal(t, install.SchedulerSystemd, sched.Name())
+	assert.Empty(t, holder)
+	assert.Empty(t, loc)
+	assertPanicsWithSubstrings(t, func() { _, _ = sched.Available() }, "linuxSchedulerProbe", thisTest)
+	assertPanicsWithSubstrings(t, func() { _, _ = sched.Install(install.SchedulerInstallSpec{}) }, "linuxSchedulerProbe", thisTest)
+	assertPanicsWithSubstrings(t, func() { _, _ = sched.Uninstall(install.SchedulerUninstallSpec{}) }, "linuxSchedulerProbe", thisTest)
+	assertPanicsWithSubstrings(t, func() { _, _ = sched.Status() }, "linuxSchedulerProbe", thisTest)
+
+	origProbe := linuxSchedulerProbe
+	linuxSchedulerProbe = func(string) (install.Scheduler, string, string) {
+		t.Fatal("default linuxHolderScheduler must be inert and must not invoke linuxSchedulerProbe")
+		return nil, "", ""
+	}
+	t.Cleanup(func() { linuxSchedulerProbe = origProbe })
+	assert.Nil(t, linuxHolderScheduler(t.TempDir()), "TestMain must default linuxHolderScheduler to inert nil")
+
+	for _, tc := range []struct {
+		seam    string
+		factory func() scheduler
+	}{
+		{"launchdSchedulerFactory", launchdSchedulerFactory},
+		{"winsvcSchedulerFactory", winsvcSchedulerFactory},
+	} {
+		s := tc.factory()
+		_, ok := s.(unStubbedScheduler)
+		require.True(t, ok, "TestMain must replace production %s", tc.seam)
+		assertPanicsWithSubstrings(t, func() { _, _ = s.Available() }, tc.seam, thisTest)
+		assertPanicsWithSubstrings(t, func() { _, _ = s.Install(install.SchedulerInstallSpec{}) }, tc.seam, thisTest)
+		assertPanicsWithSubstrings(t, func() { _, _ = s.Uninstall(install.SchedulerUninstallSpec{}) }, tc.seam, thisTest)
+		st, err := s.Status()
+		require.NoError(t, err)
+		assert.False(t, st.Active)
+		held, where := s.HeldRegistration()
+		assert.False(t, held)
+		assert.Empty(t, where)
+	}
 }
 
 // runCliFakeCore walks argv exactly like the real core sees it: `version`

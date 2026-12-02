@@ -36,9 +36,9 @@ func TestMaintainWithoutConfigFailsLoud(t *testing.T) {
 // cold base.
 func TestStatusShowsFoldedTraffic(t *testing.T) {
 	dir := t.TempDir()
-	// Package cli_test runs in its own test binary (separate from package cli's
-	// TestMain net): pin HOME/XDG so status never stats or executes anything
-	// under the developer's real home.
+	// Package cli_test shares package cli's test binary and TestMain safety net
+	// (temp HOME/USERPROFILE, cleared XDG/LOCALAPPDATA, default inert scheduler
+	// seams); pin HOME/XDG here to this test's own temp dir.
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
