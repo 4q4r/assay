@@ -96,8 +96,9 @@ func EffectiveObservatoryInterval(liveConfig []byte) (time.Duration, bool) {
 // Total: min(probeInterval + 2*5s + 10s, 5m) — e.g. 80s for probeInterval=60s
 // at <=300 nodes, 156s for probeInterval=136s at 680 nodes, uncapped up to
 // 1400 adaptive nodes (280s + 20s = 300s), and capped at 5m for arbitrarily
-// large explicit intervals (still covering Round 1 plus the 5m margin while
-// staying far below darwin's 1h self-watchdog threshold). Returns 0 for
+// large explicit intervals (the cap covers Round 1 with its health fetch;
+// Round 2 with its fetch only fits while probeInterval is at most 280s; the
+// wait stays far below darwin's 1h self-watchdog threshold). Returns 0 for
 // non-positive probeInterval (single-shot health check, no warm-up wait).
 func HealthWarmupWindow(probeInterval time.Duration) time.Duration {
 	if probeInterval <= 0 {
