@@ -1,0 +1,212 @@
+//go:build unix
+
+package core
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"assay/internal/config"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func overrideWarmupPoll(t *testing.T, poll time.Duration) {
+	t.Helper()
+	orig := healthWarmupPollEvery
+	healthWarmupPollEvery = poll
+	t.Cleanup(func() { healthWarmupPollEvery = orig })
+}
+
+func writeWarmupLiveFixture(t *testing.T, dataDir string, port, warmupEOFs, exitAfter int, comment string) {
+	t.Helper()
+	p := filepath.Join(dataDir, "rendered", "live.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+	body := fmt.Sprintf(
+		`{"comment":%q,"fake_warmup_eof_count":%d,"fake_exit_after_count":%d,"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":%d,"protocol":"socks"}]}`,
+		comment, warmupEOFs, exitAfter, port,
+	)
+	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+}
+
+func TestWaitHealthyWarmsUpWithinWindow(t *testing.T) {
+	overrideWarmupPoll(t, 15*time.Millisecond)
+	dataDir := t.TempDir()
+	const port = 22990
+	// First 3 CONNECTs return SOCKS5 0x00 + immediate EOF (reproducing xray's
+	// block blackhole during observatory warm-up); the 4th succeeds.
+	writeWarmupLiveFixture(t, dataDir, port, 3, 0, "warmup-ok")
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer site.Close()
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	m.healthURL = site.URL
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	err := m.WaitHealthy(context.Background(), 2*time.Second)
+	require.NoError(t, err, "a core that warms up inside the window must count as healthy")
+	assert.False(t, m.RecordHealth(err), "healthy warm-up must not roll back")
+
+	h, herr := ReadHealthState(dataDir)
+	require.NoError(t, herr)
+	require.NotNil(t, h)
+	assert.Equal(t, 0, h.Strikes, "no strike may be recorded after a healthy warm-up")
+	assert.True(t, h.LastHealthy)
+
+	// Bounded logging (S7): one line when wait starts, one when it ends.
+	logs := log.String()
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up waiting"), "exactly one wait-start line")
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up passed"), "exactly one wait-end line")
+}
+
+func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
+	overrideWarmupPoll(t, 15*time.Millisecond)
+	dataDir := t.TempDir()
+	const port = 22992
+	writeWarmupLiveFixture(t, dataDir, port, 0, 0, fakeBlackholeMarker)
+	bakPath := writeBackupFixture(t, dataDir, port, "20261202-120000", "healthy-backup")
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer site.Close()
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	m.healthURL = site.URL
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	for strike := 1; strike <= 3; strike++ {
+		err := m.WaitHealthy(context.Background(), 70*time.Millisecond)
+		require.Error(t, err, "strike %d: blackholed catch-all must still fail after window", strike)
+		assert.Contains(t, err.Error(), "unexpected EOF")
+		rolled := m.RecordHealth(err)
+		if strike < 3 {
+			assert.False(t, rolled, "strike %d must not roll back before K=3", strike)
+			h, herr := ReadHealthState(dataDir)
+			require.NoError(t, herr)
+			assert.Equal(t, strike, h.Strikes, "each exhausted window must count as exactly one strike")
+		} else {
+			require.True(t, rolled, "strike 3 must trigger rollback exactly once")
+		}
+	}
+
+	// Backup restored, core restarted on healthy backup, strike counter reset.
+	restored, err := os.ReadFile(filepath.Join(dataDir, "rendered", "live.json"))
+	require.NoError(t, err)
+	backup, err := os.ReadFile(bakPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(backup), string(restored))
+	require.NoError(t, m.Healthy(context.Background()), "restored backup must serve healthy")
+
+	h, herr := ReadHealthState(dataDir)
+	require.NoError(t, herr)
+	assert.Equal(t, 0, h.Strikes, "strike counter must reset after rollback")
+
+	logs := log.String()
+	assert.Equal(t, 3, strings.Count(logs, "core: health warm-up waiting"), "one wait-start line per failed activation")
+	assert.Equal(t, 3, strings.Count(logs, "core: health warm-up exhausted"), "one wait-end line per failed activation")
+	assert.Equal(t, 1, strings.Count(logs, "core: ROLLBACK"), "rollback must happen exactly once")
+}
+
+func TestWaitHealthyCanceledPromptlyByContext(t *testing.T) {
+	overrideWarmupPoll(t, 200*time.Millisecond)
+	dataDir := t.TempDir()
+	const port = 22994
+	writeWarmupLiveFixture(t, dataDir, port, 0, 0, fakeBlackholeMarker)
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	err := m.WaitHealthy(ctx, 30*time.Second)
+	elapsed := time.Since(start)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, elapsed, time.Second, "stop cancellation must interrupt the warm-up wait promptly")
+
+	logs := log.String()
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up waiting"))
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up interrupted"))
+}
+
+func TestWaitHealthyExitsFastWhenBrokenCoreDies(t *testing.T) {
+	overrideWarmupPoll(t, 200*time.Millisecond)
+	dataDir := t.TempDir()
+	const port = 22996
+	// Binds SOCKS5 (passes awaitBoot), serves 1 EOF, then exits immediately.
+	writeWarmupLiveFixture(t, dataDir, port, 0, 1, "exits-at-once")
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	start := time.Now()
+	err := m.WaitHealthy(context.Background(), 30*time.Second)
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "a core that exits during warm-up must fail the check")
+	assert.Less(t, elapsed, time.Second, "a dead child must abort warm-up immediately instead of waiting out the window")
+
+	assert.False(t, m.RecordHealth(err))
+	h, herr := ReadHealthState(dataDir)
+	require.NoError(t, herr)
+	assert.Equal(t, 1, h.Strikes, "broken core exit must record a strike")
+}
+
+func TestWaitHealthyZeroWindowAndAlreadyHealthyLogNoWait(t *testing.T) {
+	overrideWarmupPoll(t, 15*time.Millisecond)
+
+	t.Run("zero window is single-shot", func(t *testing.T) {
+		dataDir := t.TempDir()
+		const port = 22998
+		writeWarmupLiveFixture(t, dataDir, port, 0, 0, fakeBlackholeMarker)
+
+		log := &syncBuffer{}
+		m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+		require.NoError(t, m.EnsureRunning(context.Background()))
+
+		err := m.WaitHealthy(context.Background(), 0)
+		require.Error(t, err)
+		assert.NotContains(t, log.String(), "core: health warm-up")
+	})
+
+	t.Run("already healthy returns immediately with no wait log", func(t *testing.T) {
+		dataDir := t.TempDir()
+		const port = 22920
+		writeWarmupLiveFixture(t, dataDir, port, 0, 0, "immediately-healthy")
+
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer site.Close()
+
+		log := &syncBuffer{}
+		m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+		m.healthURL = site.URL
+		require.NoError(t, m.EnsureRunning(context.Background()))
+
+		err := m.WaitHealthy(context.Background(), 10*time.Second)
+		require.NoError(t, err)
+		assert.NotContains(t, log.String(), "core: health warm-up")
+	})
+}

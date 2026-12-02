@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -42,10 +44,16 @@ const (
 	// serving child then REFUSES every CONNECT (reply 0x05) — the "core is
 	// up, its outbound is dead" health-failure class that feeds the strikes.
 	fakeDeadMarker = "COREFAKE_DEAD_OUTBOUND"
+	// fakeBlackholeMarker replies SOCKS5 0x00 and immediately closes the
+	// stream without sending HTTP bytes, reproducing xray's block blackhole
+	// ("no HTTP response: unexpected EOF").
+	fakeBlackholeMarker = "COREFAKE_BLACKHOLE_OUTBOUND"
 	// fakeGateFailMarker rides inside a backup fixture: the `-test` gate
 	// child then exits 1 — the rollback-refusal class (test gate fails).
 	fakeGateFailMarker = "COREFAKE_GATE_FAIL"
 )
+
+var errFakeChildExit = errors.New("fake core requested exit")
 
 // TestMain doubles as the fake-core entrypoint: when the test binary is
 // re-executed with COREFAKE_MODE set, it plays xray and NEVER runs the tests.
@@ -164,6 +172,8 @@ func fakeServe(raw []byte) {
 		Inbounds []struct {
 			Port int `json:"port"`
 		} `json:"inbounds"`
+		FakeWarmupEOFCount int `json:"fake_warmup_eof_count"`
+		FakeExitAfterCount int `json:"fake_exit_after_count"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.Inbounds) == 0 {
 		os.Exit(2)
@@ -174,19 +184,27 @@ func fakeServe(raw []byte) {
 		os.Exit(1) // bind collision: die like a real xray would
 	}
 	dead := strings.Contains(string(raw), fakeDeadMarker)
+	blackhole := strings.Contains(string(raw), fakeBlackholeMarker)
+	var connects atomic.Int32
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go func() { _ = fakeSocksConn(conn, dead) }()
+		go func() {
+			if errors.Is(fakeSocksConn(conn, dead, blackhole, &connects, cfg.FakeWarmupEOFCount, cfg.FakeExitAfterCount), errFakeChildExit) {
+				os.Exit(1)
+			}
+		}()
 	}
 }
 
 // fakeSocksConn handles one socks5 client: greeting (no auth), CONNECT,
-// then either a refusal (dead outbound) or a forward to the mapped target
-// (same shape as the checker's fake).
-func fakeSocksConn(conn net.Conn, dead bool) error {
+// then either a refusal (dead outbound), a blackhole EOF (warm-up / dead
+// catch-all), or a forward to the mapped target.
+func fakeSocksConn(
+	conn net.Conn, dead, blackhole bool, connects *atomic.Int32, warmupEOFs, exitAfter int,
+) error {
 	defer func() { _ = conn.Close() }()
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(conn, head); err != nil {
@@ -226,6 +244,18 @@ func fakeSocksConn(conn net.Conn, dead bool) error {
 	}
 	port := make([]byte, 2)
 	if _, err := io.ReadFull(conn, port); err != nil {
+		return err
+	}
+	n := int(connects.Add(1))
+	if exitAfter > 0 && n >= exitAfter {
+		// Simulate a broken core crashing right after accepting SOCKS5.
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return errFakeChildExit
+	}
+	if blackhole || (warmupEOFs > 0 && n <= warmupEOFs) {
+		// Reproduce xray's blackhole fallbackTag ("block"): SOCKS5 CONNECT
+		// succeeds locally, then the stream closes with zero HTTP bytes.
+		_, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return err
 	}
 	if dead { // dead outbound: the socks inbound answers, egress refuses
