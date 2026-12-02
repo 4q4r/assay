@@ -95,8 +95,10 @@ func TestHealthWarmupWindow(t *testing.T) {
 
 	// Formula derived from xray-core v26.11.9 app/observatory/observer.go:
 	//   Round 1 (5s) + probeInterval + Round 2 (5s) + healthTimeout (10s) = P + 20s.
-	// largest is the biggest interval time.ParseDuration accepts (the exact
-	// parser EffectiveObservatoryInterval and xray's config loader use).
+	// largest is the largest whole-minute interval time.ParseDuration accepts
+	// (the parser EffectiveObservatoryInterval and xray's loader share; the
+	// exact limit is 2562047h47m16.854775807s = MaxInt64 nanoseconds): under
+	// the limit by less than the 20s margin, so probeInterval + margin overflows.
 	largest, err := time.ParseDuration("2562047h47m0s")
 	require.NoError(t, err)
 	cases := []struct {

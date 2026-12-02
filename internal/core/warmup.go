@@ -21,7 +21,10 @@ const (
 	// leaves every adaptive pool up to 1400 nodes (280s + 20s = 300s) uncapped.
 	// When capped, Round 1 (immediate at startup, 5s per probe) and its
 	// health fetch fit inside the 5m window; Round 2 and its health fetch
-	// only fit while probeInterval is at most 280s.
+	// only fit while probeInterval is at most 280s, and with at most 8s of
+	// the 10s fetch budget: the first attempt that can see Round 2 starts one
+	// 2s poll tick after Round 2 completes, plus the rest of the health timeout
+	// of a failed attempt still in flight.
 	healthWarmupMaxWindow = 5 * time.Minute
 )
 
@@ -97,9 +100,12 @@ func EffectiveObservatoryInterval(liveConfig []byte) (time.Duration, bool) {
 // at <=300 nodes, 156s for probeInterval=136s at 680 nodes, uncapped up to
 // 1400 adaptive nodes (280s + 20s = 300s), and capped at 5m for arbitrarily
 // large explicit intervals (the cap covers Round 1 with its health fetch;
-// Round 2 with its fetch only fits while probeInterval is at most 280s; the
-// wait stays far below darwin's 1h self-watchdog threshold). Returns 0 for
-// non-positive probeInterval (single-shot health check, no warm-up wait).
+// Round 2 with its fetch only fits while probeInterval is at most 280s, and
+// with at most 8s of the 10s fetch budget: the first attempt that can see
+// Round 2 starts one 2s poll tick after Round 2 completes, plus the rest of
+// the health timeout of a failed attempt still in flight; the wait stays far
+// below darwin's 1h self-watchdog threshold). Returns 0 for non-positive
+// probeInterval (single-shot health check, no warm-up wait).
 func HealthWarmupWindow(probeInterval time.Duration) time.Duration {
 	if probeInterval <= 0 {
 		return 0
