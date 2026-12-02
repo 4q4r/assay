@@ -636,15 +636,38 @@ func runFilter(cmd *cobra.Command, cfg *config.Config, sourceCapFlag int) error 
 	if sourceCap > 0 {
 		opts = append(opts, filter.WithSourceCap(sourceCap))
 	}
+	// Unrenderable links are dropped HERE, before any batching (owner
+	// ruling 2026-11-30, item 2): the production outbound renderer in
+	// validation mode, with the very knobs the probe batches render with.
+	// Such a link used to fail its whole batch at boot and drive the
+	// halving ladder to the floor (14% of the never-probed verdicts in the
+	// 2026-11-30 journal).
+	knobs := probeRenderKnobs(cfg)
+	opts = append(opts, filter.WithRenderCheck(func(n *model.Node) error {
+		return render.ValidateOutbound(n, knobs)
+	}))
 	kept, dropped := filter.Run(nodes, opts...)
 	if err := store.WriteNodes(p.filtered, kept); err != nil {
 		return err
 	}
 	reasons := map[string]int{}
+	unrenderable := map[string]int{}
 	for _, d := range dropped {
-		reasons[classifyDrop(d.Reason)]++
+		class := d.Class
+		if class == "" {
+			class = classifyDrop(d.Reason)
+		}
+		reasons[class]++
+		if class == filter.ClassUnrenderable {
+			unrenderable[d.Detail]++
+		}
 	}
-	outf(cmd.OutOrStdout(), "filter complete: %d kept, %d dropped %v → %s\n", len(kept), len(dropped), reasons, p.filtered)
+	breakdown := ""
+	if len(unrenderable) > 0 {
+		breakdown = fmt.Sprintf(" (%s: %v)", filter.ClassUnrenderable, unrenderable)
+	}
+	outf(cmd.OutOrStdout(), "filter complete: %d kept, %d dropped %v%s → %s\n",
+		len(kept), len(dropped), reasons, breakdown, p.filtered)
 	return nil
 }
 
@@ -716,17 +739,25 @@ func probeOptions(cfg *config.Config, speedtestFlag bool) probe.Options {
 	}
 }
 
+// probeRenderKnobs is the ONE render knob set of the probe stage: the batch
+// factory renders with it and the filter stage validates with it, so a link
+// the filter accepts is exactly a link the batch factory can render.
+func probeRenderKnobs(cfg *config.Config) render.Config {
+	return render.Config{
+		TCPMaxSeg:      cfg.Render.TCPMaxSeg,
+		TLSFingerprint: cfg.Render.TLSFingerprint,
+	}
+}
+
 func newProbeBatchFactory(cfg *config.Config, p paths) probe.BatchFactory {
 	// Render-once per wave (allocation audit M6/F9): the halving recursion
 	// re-invokes this factory per retry chunk; the cache reuses each node's
 	// outbound definition across those invocations (knobs are wave-
 	// constant; StartTempXrayBatch re-tags per position on its own clone).
 	cache := newBatchOutboundCache()
+	knobs := probeRenderKnobs(cfg)
 	return probe.BatchFactory(func(ctx context.Context, nodes []*model.Node) (probe.BatchSocksInstance, error) {
-		outbounds, err := buildBatchOutbounds(render.Config{
-			TCPMaxSeg:      cfg.Render.TCPMaxSeg,
-			TLSFingerprint: cfg.Render.TLSFingerprint,
-		}, cache, nodes)
+		outbounds, err := buildBatchOutbounds(knobs, cache, nodes)
 		if err != nil {
 			return nil, err
 		}
@@ -900,6 +931,11 @@ func runProbe(
 		}
 	}
 	opts.Progress = cmd.OutOrStdout()
+	// The wave's node accounting (how many candidates were really probed,
+	// dropped by the cheap pre-filter dial, carried over without a verdict,
+	// or skipped) feeds the summary line and the calibration below.
+	var report probe.WaveReport
+	opts.Report = &report
 	ka, opts, err := loadKnownAliveForProbe(p, opts, r)
 	if err != nil {
 		return err
@@ -922,13 +958,11 @@ func runProbe(
 	// write is stale — drop it so the deferred flush (and every later
 	// consumer) reads the post-write truth (audit F1 write-invalidation).
 	r.InvalidateProbe()
-	alive := 0
-	for _, r := range results {
-		if r.Alive {
-			alive++
-		}
-	}
 	if cfg.Probe.CalibrationEnabled {
+		// The calibration sees only the nodes that reached a probe: a
+		// pre-filter verdict never did (owner ruling «А» (e)), so it is not
+		// a sample and not a timeout — Aggregate skips it by kind, and the
+		// sample count is the really-probed row of the wave report.
 		agg := probe.Aggregate(results)
 		tc := timeoutcal.Config{
 			Margin:               cfg.Probe.CalibrationMargin,
@@ -944,7 +978,7 @@ func runProbe(
 		_ = timeoutcal.UpdateWithConfig(p.dataDir, "probe", timeoutcal.Observation{
 			Key:      "global",
 			Stage:    "probe",
-			Total:    len(results),
+			Total:    report.Probed,
 			TimedOut: agg.TimedOutCount,
 			RTTsMs:   agg.ObservedRTTMs,
 			At:       time.Now().UTC(),
@@ -962,7 +996,22 @@ func runProbe(
 	if err := store.WriteKnownAlive(p.knownAlive, ka); err != nil {
 		return err
 	}
-	outf(cmd.OutOrStdout(), "probe complete: %d/%d alive → %s\n", alive, len(results), p.probeResults)
+	// One line per wave (journal-flood discipline) that cannot be misread:
+	// the alive ratio is over the REALLY probed nodes, and the pre-filter
+	// drop is named separately so "N/M alive" never counts a cheap-dial
+	// verdict as a probe (owner ruling «А» (f)). The four rows sum to the
+	// candidate count (probe.WaveReport). The cheap-dial drop carries its
+	// per-reason split on the same line (controller, 2026-12-02): a wave
+	// where the dial refused nearly every candidate must be visible at a
+	// glance from this one line.
+	outf(cmd.OutOrStdout(),
+		"probe complete: %d/%d alive — really probed %d of %d candidates; "+
+			"pre-filter-dropped %d (%s; failed verdict, never probed); "+
+			"carried over without a verdict %d; skipped %d → %s\n",
+		report.ProbedAlive, report.Probed, report.Probed, report.Candidates,
+		report.PrefilterDropped, report.PrefilterDropReasons(),
+		report.CarriedOver,
+		report.SkippedFresh+report.SkippedKnownAlive, p.probeResults)
 	return nil
 }
 

@@ -341,14 +341,17 @@ func TestEngineDeadMapping(t *testing.T) {
 func TestEngineBootFailureIsLoud(t *testing.T) {
 	n := node(t, "bootfail")
 	boom := errors.New("xray exited during startup: boom")
-	out, err := Run(context.Background(), []*model.Node{n}, bootFailFactory(boom), Options{Attempts: 3, TCPPrefilter: prefilterOff()}, "")
-	require.NoError(t, err, "a boot failure is a per-node outcome, never a wave error")
-	require.Len(t, out, 1)
-	r := out[0]
-	assert.False(t, r.Alive)
-	assert.Equal(t, "failed", r.Status)
-	assert.Equal(t, "instance-boot", r.FailureKind)
-	assert.Contains(t, r.Reason, "boom", "the boot error reaches the probe log")
+	var log, debug strings.Builder
+	out, err := Run(context.Background(), []*model.Node{n}, bootFailFactory(boom), Options{
+		Attempts: 3, TCPPrefilter: prefilterOff(), Progress: &log, DebugProgress: &debug,
+	}, "")
+	require.NoError(t, err, "a boot failure is a loud carry-over, never a wave error")
+	// Owner ruling 2026-11-30 (item 1): the node was never probed, so it
+	// gets NO verdict — the loudness is the one summary line naming the
+	// class; the per-node reason lives on the debug sink.
+	assert.Empty(t, out, "no store record for a node whose instance never booted")
+	requireCarry(t, log.String(), map[string]int{carryInstanceBoot: 1})
+	assert.Contains(t, debug.String(), "boom", "the boot error reaches the debug sink")
 }
 
 func TestEngineBlockpageIsNotAlive(t *testing.T) {
@@ -858,11 +861,16 @@ func TestClassificationSkippedWhenWaveContextDead(t *testing.T) {
 	opts.Attempts = 1
 	opts.Classifier = rec.classifier()
 
+	var log strings.Builder
+	opts.Progress = &log
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // dead before the wave starts: every phase skips
 	out, err := RunWithBatchFactory(ctx, nodes, nil, factory, opts, "")
 	require.NoError(t, err)
-	require.Len(t, out, 3)
+	// The wave ended before any real probe: no verdict (class wave-ended).
+	require.Empty(t, out, "a wave that ended writes no verdict")
+	requireCarry(t, log.String(), map[string]int{carryWaveEnded: 3})
 	assert.Empty(t, rec.got(), "a dead context never starts the classification pass")
 }
 

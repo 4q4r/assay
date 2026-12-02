@@ -98,6 +98,11 @@ var (
 	instancePortMax = 18999
 )
 
+// instancePorts is the process-wide reservation ledger over the band above
+// (ports.go): every temp instance takes its port(s) here before it boots
+// and gives them back when it closes.
+var instancePorts = newPortAllocator(instancePortMin, instancePortMax)
+
 // ErrPortBandExhausted marks a scan band with NO bindable port left for a
 // temp instance — every port refused to bind or is claimed within the
 // batch. The engine names it in a dedicated loud line (instead of letting
@@ -121,6 +126,7 @@ func SetPortBand(minPort, maxPort int) error {
 	}
 	instancePortMin = minPort
 	instancePortMax = maxPort
+	instancePorts.setBand(minPort, maxPort)
 	return nil
 }
 
@@ -158,6 +164,7 @@ func NewXrayFactory(xrayBin, workDir string, knobs render.Config) InstanceFactor
 type xrayInstance struct {
 	cmd       *exec.Cmd
 	port      int
+	reserved  []int // the band ports this instance owns (released on Close)
 	dir       string
 	waitOnce  sync.Once
 	done      chan struct{} // closed by the wait goroutine after Wait returns
@@ -202,7 +209,8 @@ func (b *batchXrayInstance) Addrs() []string {
 // owner runs live processes), reaps it (bounded — termination-audit P1: on
 // a reap that the kill cannot complete the error names the pid and the
 // exact escalation, and the temp config dir is left in place rather than
-// claiming a clean close), and removes the temp config dir.
+// claiming a clean close), releases its band ports to the ledger, and
+// removes the temp config dir.
 // Idempotent: a second Close is a no-op (the first already waited for the
 // reap and cleaned the dir).
 func (x *xrayInstance) Close() error {
@@ -212,7 +220,11 @@ func (x *xrayInstance) Close() error {
 			pid = x.cmd.Process.Pid
 			_ = x.cmd.Process.Kill()
 		}
-		if err := instanceReapWaitBounded(x.waitDone, pid, instanceReapBound); err != nil {
+		err := instanceReapWaitBounded(x.waitDone, pid, instanceReapBound)
+		// The ports go back whatever the reap did: an unreapable child that
+		// still binds them simply fails the next reservation's bind test.
+		instancePorts.release(x.reserved)
+		if err != nil {
 			x.closeErr = err
 			return
 		}
@@ -241,13 +253,16 @@ func (x *xrayInstance) waitDone() <-chan struct{} {
 }
 
 // bootMu serializes the boot window — port handout THROUGH the instance's
-// own socks accept — per process. freeInstancePort bind-tests and closes the
-// port long before xray binds it, so two concurrent factories could scan the
-// same port: the loser's readiness poll would then succeed VIA THE WINNER'S
-// socket and its checks would ride the winner's tunnel — silently wrong
-// measurements (reviewer-reproduced: a dead-outbound node scoring 200 OK).
-// The mutex makes that collision impossible BY CONSTRUCTION rather than by
-// luck. Boot is ~100ms per instance; the check phase stays fully parallel.
+// own socks accept — per process. Before the reservation ledger (ports.go)
+// the port scan bind-tested and closed a port long before xray bound it, so
+// two concurrent factories could scan the same port: the loser's readiness
+// poll would then succeed VIA THE WINNER'S socket and its checks would ride
+// the winner's tunnel — silently wrong measurements (reviewer-reproduced: a
+// dead-outbound node scoring 200 OK). The ledger now makes that collision
+// impossible by construction (a reserved port is never handed out twice);
+// the mutex stays as the second belt and keeps the boot order serialized as
+// it has always been. Reservations are taken BEFORE the mutex, so a batch
+// that waits for ports never blocks another instance's boot.
 var bootMu sync.Mutex
 
 // StartTempXray spawns one temporary xray instance: a socks inbound on a free
@@ -263,6 +278,19 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 	if xrayBin == "" {
 		return nil, errors.New("xray binary path is empty (core.xray_bin)")
 	}
+	// The port is reserved before anything else: the instance owns it until
+	// its Close, and a shortage waits for the in-process holders.
+	reserved, _, err := instancePorts.reserve(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	port := reserved[0]
+	keep := false
+	defer func() {
+		if !keep {
+			instancePorts.release(reserved)
+		}
+	}()
 	bootMu.Lock()
 	defer bootMu.Unlock()
 	if err := os.MkdirAll(workDir, 0o750); err != nil {
@@ -270,11 +298,6 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 	}
 	dir, err := os.MkdirTemp(workDir, "check-")
 	if err != nil {
-		return nil, err
-	}
-	port, err := freeInstancePort(ctx, nil)
-	if err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	// The unlock battery's STUN channel (RFC 5389 Binding through the socks
@@ -307,7 +330,7 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 	stderr := &limitedWriter{max: instanceLogBuffers}
 	cmd.Stderr = stderr
 
-	inst := &xrayInstance{cmd: cmd, port: port, dir: dir}
+	inst := &xrayInstance{cmd: cmd, port: port, reserved: reserved, dir: dir}
 	if err := startTempChild(cmd); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start %s: %w", xrayBin, err)
@@ -316,6 +339,7 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 		_ = inst.Close()
 		return nil, err
 	}
+	keep = true // the instance owns the reservation from here (its Close releases it)
 	return inst, nil
 }
 
@@ -323,8 +347,14 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 // each reachable via a dedicated socks inbound on a unique port. Routing rules
 // connect inbound tag "socks-in-N" to outbound tag "probe-out-N" for perfect
 // per-node isolation within a single process. Returns a BatchSocksInstance
-// exposing all N addresses. The boot mutex serializes port allocation + boot
-// for the entire batch (one process boot instead of N).
+// exposing all N addresses.
+//
+// The batch reserves one band port per outbound BEFORE it boots, all or
+// nothing (ports.go): a batch that lacks ports waits for the live instances
+// of this process to release theirs, and fails — wrapping
+// ErrPortBandExhausted — only when waiting cannot help. The reservation is
+// released on Close and on every failure path. The caller sizes its batches
+// to the band (probe.effectiveBatchSize); this function never shrinks one.
 //
 //nolint:ireturn // SocksInstance is the seam: engine and tests stay implementation-agnostic
 func StartTempXrayBatch(
@@ -338,6 +368,20 @@ func StartTempXrayBatch(
 	if len(outbounds) == 0 {
 		return nil, errors.New("StartTempXrayBatch: at least one outbound required")
 	}
+	// One reservation per outbound, distinct by construction (the ledger
+	// never hands a reserved port out twice — the old bind-probe-and-close
+	// scan once rendered two inbounds on ONE port and every multi-outbound
+	// batch died at startup).
+	ports, _, err := instancePorts.reserve(ctx, len(outbounds))
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			instancePorts.release(ports)
+		}
+	}()
 	bootMu.Lock()
 	defer bootMu.Unlock()
 	if err := os.MkdirAll(workDir, 0o750); err != nil {
@@ -346,25 +390,6 @@ func StartTempXrayBatch(
 	dir, err := os.MkdirTemp(workDir, "check-batch-")
 	if err != nil {
 		return nil, err
-	}
-
-	// Allocate DISTINCT ports for the batch: freeInstancePort re-issues the
-	// just-closed scan port when called twice in a row (bind-probe → close →
-	// the next scan finds it free again), which produced two inbounds on ONE
-	// port — real xray then dies on the second bind (EADDRINUSE) and every
-	// multi-outbound batch failed during startup (diag-proved: every
-	// 2-outbound boot logged ports=[P P]). The used-set makes the allocator
-	// skip ports this batch already took.
-	ports := make([]int, len(outbounds))
-	used := make(map[int]struct{}, len(outbounds))
-	for i := range outbounds {
-		p, err := freeInstancePort(ctx, used)
-		if err != nil {
-			_ = os.RemoveAll(dir)
-			return nil, err
-		}
-		used[p] = struct{}{}
-		ports[i] = p
 	}
 
 	// Build inbounds: one socks inbound per outbound
@@ -448,6 +473,7 @@ func StartTempXrayBatch(
 		_ = inst.Close()
 		return nil, err
 	}
+	keep = true // the instance owns the reservation from here (its Close releases it)
 	return inst, nil
 }
 
@@ -523,7 +549,8 @@ func (x *xrayInstance) awaitReadiness(ctx context.Context, stderr *limitedWriter
 
 // Close kills the batch instance by its EXACT captured PID, reaps it
 // (bounded — termination-audit P1, same contract as xrayInstance.Close),
-// and removes the temp config dir. Idempotent.
+// releases its band ports to the ledger, and removes the temp config dir.
+// Idempotent.
 func (b *batchXrayInstance) Close() error {
 	b.closeOnce.Do(func() {
 		pid := 0
@@ -531,7 +558,10 @@ func (b *batchXrayInstance) Close() error {
 			pid = b.cmd.Process.Pid
 			_ = b.cmd.Process.Kill()
 		}
-		if err := instanceReapWaitBounded(b.waitDone, pid, instanceReapBound); err != nil {
+		err := instanceReapWaitBounded(b.waitDone, pid, instanceReapBound)
+		// Released whatever the reap did (xrayInstance.Close explains why).
+		instancePorts.release(b.ports)
+		if err != nil {
 			b.closeErr = err
 			return
 		}
@@ -602,15 +632,6 @@ func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stderr *limitedW
 	}
 }
 
-// freeInstancePort hands out a bindable 127.0.0.1 port from the configured
-// scan band (production: the [probe].instance_port_band config seam,
-// default 18xxx; test suites: the disjoint band pinned via SetPortBand).
-// The bind test closes before xray binds — the resulting
-// boot-to-bind window is exactly why bootMu serializes handout-to-readiness:
-// inside one process a second factory cannot even SCAN while an instance is
-// booting, so the loser-rides-the-winner's-socket collision cannot happen
-// (cross-process contention on this band remains theoretically possible and
-// surfaces as a loud boot failure, never as a silent wrong measurement).
 // socksUDPEnabled reports whether the temp instance's socks inbound needs
 // the UDP relay: only hysteria outbounds carry UDP traffic (the unlock
 // battery's RFC 5389 STUN channel rides the socks UDP path); every other
@@ -620,25 +641,6 @@ func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stderr *limitedW
 func socksUDPEnabled(outbound map[string]any) bool {
 	proto, _ := outbound["protocol"].(string)
 	return proto == "hysteria"
-}
-
-func freeInstancePort(ctx context.Context, used map[int]struct{}) (int, error) {
-	var lc net.ListenConfig
-	for p := instancePortMin; p <= instancePortMax; p++ {
-		if _, taken := used[p]; taken {
-			continue // this batch already claimed p — a second inbound on it is a boot defect
-		}
-		ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
-		if err != nil {
-			continue
-		}
-		_ = ln.Close()
-		return p, nil
-	}
-	return 0, fmt.Errorf("%w: no free port in [%d,%d] for a temp instance — "+
-		"every port in the band refused to bind or is already claimed; "+
-		"repoint [probe].instance_port_band or free the contending process",
-		ErrPortBandExhausted, instancePortMin, instancePortMax)
 }
 
 // dropProxyEnv strips ambient proxy variables from a child environment

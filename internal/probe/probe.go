@@ -82,6 +82,9 @@ type Options struct {
 	// dialer is the test seam for the pre-filter's TCP dials (nil =
 	// net.Dialer; production leaves it nil).
 	dialer dialFunc
+	// portBandSize is the test seam for port-aware batch formation (nil =
+	// checker.PortBandSize(); production leaves it nil).
+	portBandSize func() int
 
 	// Heartbeat is the per-item progress hook the daemon's self-watchdog
 	// feeds (ADDENDUM §1): invoked once per completed probe batch and per
@@ -101,6 +104,12 @@ type Options struct {
 	// honesty: it never fails the probe, and a battery that dies mid-flight
 	// records honest unknowns for this wave (the next wave re-classifies).
 	Classifier ClassifyFunc
+
+	// Report, when non-nil, receives the wave's node accounting
+	// (WaveReport): how many candidates were really probed, dropped by the
+	// pre-filter dial, carried over without a verdict, or skipped. Nil (the
+	// test default) means no report.
+	Report *WaveReport
 }
 
 // ClassifyFunc is the classification hook the probe engine invokes per alive
@@ -137,6 +146,11 @@ type probeJob struct {
 	host  string
 	node  *model.Node
 	order int
+	// excluded marks a job the TCP pre-filter removed from the wave: it
+	// never reaches batching and ends the wave with the pre-filter verdict,
+	// carrying the dial class that dropped it.
+	excluded   bool
+	dropReason string
 }
 
 // batchJob is a group of probeJobs processed by one batch instance.
@@ -145,11 +159,15 @@ type batchJob struct {
 	order int
 }
 
-// Run probes every node and appends outcomes to the probe log. Nodes without
-// an outcome are recorded as not-alive-this-wave. Nodes skipped by
-// [probe].skip_fresh_within (latest result exactly `passed`, newer than the
-// window) produce NEITHER a link NOR a log entry — their probe history is
-// preserved untouched. Input node order is preserved in the output.
+// Run probes every node and appends outcomes to the probe log. A node that
+// ends the wave without a REAL probe outcome for an infrastructure reason
+// (its instance never booted, the wave context ended first) gets NO record:
+// unprobed is not failed (owner ruling 2026-11-30, carryover.go). A node
+// whose endpoint fails the cheap TCP pre-filter dial gets a real failed
+// verdict (owner ruling «А»). Nodes skipped by [probe].skip_fresh_within
+// (latest result exactly `passed`, newer than the window) produce no
+// record — their probe history is preserved untouched. Input node order is
+// preserved in the output.
 func Run(
 	ctx context.Context, nodes []*model.Node, f Factory, opts Options, resultsPath string,
 ) ([]store.ProbeResult, error) {
@@ -163,11 +181,15 @@ func Run(
 // spawns. A batch that fails AS A BATCH (instance boot failure, address
 // mismatch, whole-batch context death — never per-node handshake failures)
 // retries its unprobed nodes at half the batch size, recursively, down to
-// the halvingFloorBatchSize floor of 20 (adaptive halving). The single-node
-// factory `f` is used as a fallback for any nodes not handled by the batch
-// factory (e.g., remainder nodes).
-// Before any batching, the wave-1 TCP pre-filter (prefilter.go) excludes
-// TCP-dead endpoints from the wave when enabled (default ON).
+// the halvingFloorBatchSize floor of 20 (adaptive halving). At the floor —
+// or when the wave context ended — the remaining nodes are CARRIED OVER:
+// no verdict is written for them and the wave's one carry-over summary
+// line counts them by cause (carryover.go). The single-node factory `f` is
+// used as a fallback for any nodes not handled by the batch factory.
+// Before any batching, the wave-1 TCP pre-filter (prefilter.go) dials every
+// unique endpoint when enabled (default ON): a dead endpoint ends the wave
+// with the pre-filter failed verdict and never reaches a batch (owner
+// ruling «А»).
 func RunWithBatchFactory(
 	ctx context.Context, nodes []*model.Node, f Factory, batchFactory BatchFactory, opts Options, resultsPath string,
 ) ([]store.ProbeResult, error) {
@@ -175,15 +197,11 @@ func RunWithBatchFactory(
 	if opts.Now != nil {
 		now = opts.Now().UTC()
 	}
-	skipped := freshSkipSet(nodes, opts, now)
-	if ks := knownAliveSkipSet(nodes, opts, now); ks != nil {
-		if skipped == nil {
-			skipped = map[string]bool{}
-		}
-		for k := range ks {
-			skipped[k] = true
-		}
-	}
+	// The skip sets are resolved BEFORE the pre-filter and stay as they
+	// are: a skipped node is not dialed and gets no record (owner ruling
+	// «А» (c)).
+	fresh := freshSkipSet(nodes, opts, now)
+	knownAlive := knownAliveSkipSet(nodes, opts, now)
 	// Dedup on the STORED identity key (allocation audit M5/F8): the key
 	// hashes scheme|host|port|credential|params, so equal keys are equal
 	// wire semantics; equal links always imply equal keys (pinned by
@@ -195,7 +213,7 @@ func RunWithBatchFactory(
 	byKey := make(map[string]*probeJob, len(nodes))
 	ordered := make([]*probeJob, 0, len(nodes))
 	for _, n := range nodes {
-		if skipped[n.Key] {
+		if fresh[n.Key] || knownAlive[n.Key] {
 			continue
 		}
 		job, dup := byKey[n.Key]
@@ -209,31 +227,36 @@ func RunWithBatchFactory(
 	}
 
 	// Wave-1 TCP pre-filter: decide WHO reaches batching before any temp
-	// xray boot. Closed endpoints are excluded from this wave entirely (no
-	// outcome, no log entry — their previous probe results stay untouched);
-	// UDP transports bypass; the stage reports one summary line with the
-	// drop-reason breakdown. An explicit [probe].tcp_prefilter=false skips
+	// xray boot. A closed endpoint ends the wave with the pre-filter failed
+	// verdict (owner ruling «А»: the cheap dial is a check); UDP transports
+	// bypass; the stage reports one summary line with the drop-reason
+	// breakdown. An explicit [probe].tcp_prefilter=false skips
 	// the stage (byte-identical to the pre-wave-1 behavior).
 	ordered = prefilterOrdered(ctx, ordered, opts)
 
 	var outcomes []*outcome
 	if batchFactory != nil && len(ordered) > 0 {
-		batchSize := opts.BatchSize
-		if batchSize <= 0 {
-			batchSize = 1000 // default batch size (config.DefaultProbeBatchSize, big-batch model)
+		configured := opts.BatchSize
+		if configured <= 0 {
+			configured = defaultBatchSize
 		}
+		batchSize, band, threads, clamped := effectiveBatchSize(opts, configured)
+		batches := (len(ordered) + batchSize - 1) / batchSize
+		progressf(opts.Progress, "%s", formationLine(configured, batchSize, band, threads, batches, clamped))
+		waitBefore := checker.PortWaitSnapshot()
 		outcomes = runBatchJobs(ctx, batchFactory, ordered, opts, batchSize)
+		if line := portWaitLine(waitBefore, checker.PortWaitSnapshot()); line != "" {
+			progressf(opts.Progress, "%s", line)
+		}
 	} else {
 		outcomes = runJobs(ctx, f, ordered, opts)
 	}
 
-	out := make([]store.ProbeResult, 0, len(nodes))
-	for _, job := range ordered {
-		for _, key := range job.keys {
-			out = append(out, outcomeFor(key, outcomes[job.order], now))
-		}
-	}
-	if resultsPath != "" {
+	out, report := settleWave(nodes, fresh, knownAlive, byKey, outcomes, opts, now)
+	progressf(opts.Progress, "%s", report.carryLine())
+	// Nothing to append, nothing to rewrite: a wave that produced no
+	// verdict leaves the journal byte-identical.
+	if resultsPath != "" && len(out) > 0 {
 		if err := store.AppendProbeResults(resultsPath, out); err != nil {
 			return nil, err
 		}
@@ -243,11 +266,9 @@ func RunWithBatchFactory(
 
 // outcomeFor translates one link outcome into the per-node store record
 // (schema unchanged — select/geo-base consumers keep reading the same
-// fields).
+// fields). The caller routes carry-over sentinels and empty slots away
+// before this runs: it never sees one.
 func outcomeFor(key string, o *outcome, now time.Time) store.ProbeResult {
-	if o == nil {
-		return store.ProbeResult{Key: key, Alive: false, CheckedAt: now}
-	}
 	return store.ProbeResult{
 		Key:         key,
 		Host:        o.host,
@@ -270,6 +291,7 @@ type outcome struct {
 	alive       bool
 	status      string // passed | semi-passed | failed
 	reason      string
+	carryClass  string // non-empty = carry-over sentinel: no real outcome, no verdict (carryover.go)
 	exitIP      string
 	rttMS       float64
 	speedBPS    int64
@@ -299,6 +321,8 @@ func runJobs(ctx context.Context, f Factory, jobs []*probeJob, opts Options) []*
 		go func(i int) {
 			if limiter != nil {
 				if err := limiter.Acquire(ctx); err != nil {
+					// Never started: a carry-over, never a verdict.
+					out[i] = &outcome{host: jobs[i].host, carryClass: carryClass(ctx, err), reason: oneLine(err.Error())}
 					close(done[i])
 					return
 				}
@@ -309,7 +333,7 @@ func runJobs(ctx context.Context, f Factory, jobs []*probeJob, opts Options) []*
 			}
 			res := runJob(ctx, f, jobs[i], opts)
 			out[i] = res
-			if limiter != nil && res != nil {
+			if limiter != nil && res != nil && !res.carried() {
 				rtt := time.Duration(res.rttMS * float64(time.Millisecond))
 				limiter.RecordOutcome(rtt, !res.alive)
 			}
@@ -365,6 +389,12 @@ func runBatchJobs(ctx context.Context, bf BatchFactory, jobs []*probeJob, opts O
 		go func(i int) {
 			if limiter != nil {
 				if err := limiter.Acquire(ctx); err != nil {
+					// Never started: a carry-over, never a verdict.
+					for j, job := range batches[i].jobs {
+						out[batches[i].order+j] = &outcome{
+							host: job.host, carryClass: carryClass(ctx, err), reason: oneLine(err.Error()),
+						}
+					}
 					close(done[i])
 					return
 				}
@@ -377,7 +407,7 @@ func runBatchJobs(ctx context.Context, bf BatchFactory, jobs []*probeJob, opts O
 			// Write outcomes back to the correct positions
 			for j, o := range batchOutcomes {
 				out[batches[i].order+j] = o
-				if limiter != nil && o != nil {
+				if limiter != nil && o != nil && !o.carried() {
 					rtt := time.Duration(o.rttMS * float64(time.Millisecond))
 					limiter.RecordOutcome(rtt, !o.alive)
 				}
@@ -400,11 +430,11 @@ func runBatchJobs(ctx context.Context, bf BatchFactory, jobs []*probeJob, opts O
 // mismatch, whole-batch context death, but NEVER per-node handshake
 // failures, which are normal outcomes — retries its UNPROBED nodes at half
 // the batch size, recursively, down to the halvingFloorBatchSize floor of
-// 20; at the floor the remaining nodes are reported failed loudly (per-node
-// instance-boot outcomes, exactly the pre-halving semantics). A successful
-// batch never halves anything, and per-node verdict logic is untouched:
-// halving is a process-model recovery, not a verdict change. The returned
-// slice stays aligned 1:1 with jobs.
+// 20; at the floor the remaining nodes are carried over WITHOUT a verdict
+// (carry-over sentinels naming the cause — owner ruling 2026-11-30: unprobed
+// is not failed). A successful batch never halves anything, and per-node
+// verdict logic is untouched: halving is a process-model recovery, not a
+// verdict change. The returned slice stays aligned 1:1 with jobs.
 func runBatchJobAdaptive(
 	ctx context.Context, bf BatchFactory, jobs []*probeJob, opts Options, batchSize int,
 ) []*outcome {
@@ -418,24 +448,26 @@ func runBatchJobAdaptive(
 	if len(unprobed) == 0 {
 		return out // every node holds a standing outcome despite the batch-level event
 	}
-	half := batchSize / 2
+	class := carryClass(ctx, failure)
 	if ctx.Err() != nil {
 		// The whole-batch context ended: retries would boot-fail against the
 		// same dead context. Report loudly instead of spinning the ladder.
 		progressf(opts.Progress,
-			"probing batch of %d nodes failed as a batch (%v) — wave context ended, reporting %d unprobed nodes failed",
+			"probing batch of %d nodes failed as a batch (%v) — wave context ended; "+
+				"carrying over %d unprobed nodes without a verdict",
 			batchSize, failure, len(unprobed))
-		fillUnprobedFailures(out, unprobed, jobs, opts, failure)
+		carryOver(out, unprobed, jobs, class, failure)
 		return out
 	}
+	half := batchSize / 2
 	if half < halvingFloorBatchSize {
 		progressf(opts.Progress,
-			"probing batch halving floor %d reached — reporting %d unprobed nodes failed (%v)",
-			halvingFloorBatchSize, len(unprobed), failure)
-		fillUnprobedFailures(out, unprobed, jobs, opts, failure)
+			"probing batch halving floor %d reached — carrying over %d unprobed nodes without a verdict (%s: %v)%s",
+			halvingFloorBatchSize, len(unprobed), class, failure, carryRemedy(class))
+		carryOver(out, unprobed, jobs, class, failure)
 		return out
 	}
-	if errors.Is(failure, checker.ErrPortBandExhausted) {
+	if class == carryNoPort {
 		// Band exhaustion gets its DEDICATED loud line BEFORE the ladder
 		// spins (the live failure mode printed 704 bare "no free port"
 		// lines in one window — cause unnamed, remedy unmentioned). The
@@ -499,7 +531,7 @@ func runBatchJobOnce(ctx context.Context, bf BatchFactory, jobs []*probeJob, opt
 	// This avoids the sequential bottleneck: batchSize=10 * 3 attempts * 10s = 300s serial.
 	batchConcurrency := opts.BatchConcurrency
 	if batchConcurrency <= 0 {
-		batchConcurrency = 10 // default batch concurrency
+		batchConcurrency = defaultBatchConcurrency
 	}
 	if batchConcurrency > len(jobs) {
 		batchConcurrency = len(jobs)
@@ -575,23 +607,19 @@ func unprobedIdxs(ctx context.Context, out []*outcome) []int {
 	ctxDead := ctx.Err() != nil
 	var idxs []int
 	for i, o := range out {
-		if o == nil || (ctxDead && !o.alive) {
+		if o == nil || o.carried() || (ctxDead && !o.alive) {
 			idxs = append(idxs, i)
 		}
 	}
 	return idxs
 }
 
-// fillUnprobedFailures records the loud batch-level failure for every
-// unprobed node — the exact per-node shape the pre-halving batchBootFailure
-// produced (failed / instance-boot / one-lined reason).
-func fillUnprobedFailures(out []*outcome, idxs []int, jobs []*probeJob, opts Options, err error) {
+// carryOver marks every unprobed node of a failed batch as carried over:
+// the slot becomes the carry-over sentinel (no verdict; the class names the
+// cause, the one-lined reason goes to the debug sink only).
+func carryOver(out []*outcome, idxs []int, jobs []*probeJob, class string, err error) {
 	for _, idx := range idxs {
-		out[idx] = &outcome{
-			host: jobs[idx].host, alive: false, status: "failed",
-			reason: oneLine(err.Error()), failureKind: "instance-boot",
-			total: opts.Attempts,
-		}
+		out[idx] = &outcome{host: jobs[idx].host, carryClass: class, reason: oneLine(err.Error())}
 	}
 }
 
@@ -635,62 +663,34 @@ func probeNode(ctx context.Context, addr string, job *probeJob, opts Options) *o
 }
 
 // runJob drives one unique link: temp instance → attempts → exit IP →
-// speedtest → aggregation. An instance that fails to boot is a loud per-node
-// outcome (failureKind instance-boot), never a wave error.
+// speedtest → aggregation. An instance that fails to boot is a carry-over
+// without a verdict (class no-port or instance-boot), never a wave error.
 func runJob(ctx context.Context, f Factory, job *probeJob, opts Options) *outcome {
 	progressf(opts.Progress, "probing %s (%s)…", job.keys[0], job.host)
 	inst, err := f(ctx, job.node)
 	if err != nil {
-		return &outcome{
-			host: job.host, alive: false, status: "failed",
-			reason: oneLine(err.Error()), failureKind: "instance-boot",
-			total: opts.Attempts,
-		}
+		// The node was never probed: a carry-over, never a verdict.
+		return &outcome{host: job.host, carryClass: carryClass(ctx, err), reason: oneLine(err.Error())}
 	}
 	defer func() { _ = inst.Close() }()
 
-	o := &outcome{host: job.host} // total counts up in the attempt loop below
-	var ttfbs, totals []float64
-	tc := checker.NewTunnelClient(inst.Addr(), opts.Timeout)
-	for range opts.Attempts {
-		attempt, aerr := tc.Get(ctx, opts.URL)
-		if aerr != nil && attempt.Verdict == "" {
-			// Fallback (Get normally classifies itself): a measured connect
-			// means the tunnel came up, so a timeout here is a stalled read.
-			attempt.Verdict = checker.VerdictFor(aerr, attempt.ConnectMS > 0)
-		}
-		o.total++
-		if attempt.Verdict == checker.VerdictSuccess {
-			o.checks++
-			ttfbs = append(ttfbs, attempt.TTFBMS)
-			totals = append(totals, attempt.TotalMS)
-		} else {
-			o.noteFailure(attempt)
+	// The same attempt loop, aggregation and alive-only anchors as the
+	// batch path's probeNode — one verdict implementation.
+	o := probeNode(ctx, inst.Addr(), job, opts)
+	if ctx.Err() != nil && !o.alive {
+		// The wave context ended mid-probe: a failed outcome here is the
+		// cancellation's artifact, not the node's (the batch path makes the
+		// same call in unprobedIdxs). An alive outcome stands.
+		return &outcome{
+			host: job.host, carryClass: carryWaveEnded,
+			reason: oneLine("wave context ended mid-probe: " + ctx.Err().Error()),
 		}
 	}
-
-	// kept simple: an if-else chain here would trip gocritic's ifElseChain
-	switch {
-	case o.checks == o.total && o.total > 0:
-		o.status, o.alive = "passed", true
-	case o.checks > 0:
-		o.status, o.alive = "semi-passed", true
-	default:
-		o.status, o.alive = "failed", false
-	}
-
-	if o.alive {
-		o.rttMS = median(ttfbs)
-		if o.rttMS <= 0 {
-			o.rttMS = median(totals)
-		}
-		measureAliveExtras(ctx, tc, o, opts)
-		if opts.Classifier != nil && ctx.Err() == nil {
-			// Classification rides the hot single-node instance (same
-			// contract as the batch path): the battery runs BEFORE the
-			// deferred teardown.
-			opts.Classifier(ctx, job.node, inst.Addr(), o.exitIP, o.rttMS)
-		}
+	if o.alive && opts.Classifier != nil && ctx.Err() == nil {
+		// Classification rides the hot single-node instance (same contract
+		// as the batch path): the battery runs BEFORE the deferred teardown,
+		// and never against a dead wave context.
+		opts.Classifier(ctx, job.node, inst.Addr(), o.exitIP, o.rttMS)
 	}
 	return o
 }
