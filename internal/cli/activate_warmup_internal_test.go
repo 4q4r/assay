@@ -72,6 +72,13 @@ func TestPostActivateWarmupWindowFollowsRenderedObservatory(t *testing.T) {
 			"adaptive ceil(680*200ms)=136s + 2*5s + 10s = 156s for 680-node wave")
 	})
 
+	t.Run("absurd explicit 1h interval is capped at 5m", func(t *testing.T) {
+		t.Parallel()
+		raw := renderPoolFixture(t, 10, "1h")
+		assert.Equal(t, 5*time.Minute, postActivateWarmupWindow(raw),
+			"explicit 1h must be capped at 5m so warm-up stays far below darwin 1h selfwatchdog")
+	})
+
 	t.Run("no observatory block produces zero window", func(t *testing.T) {
 		t.Parallel()
 		assert.Equal(t, time.Duration(0), postActivateWarmupWindow([]byte(`{"inbounds":[{"port":10810}]}`)))

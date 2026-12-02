@@ -107,6 +107,9 @@ func TestHealthWarmupWindow(t *testing.T) {
 		{name: "adaptive 60s (140 nodes)", probeInterval: 60 * time.Second, want: 80 * time.Second},
 		{name: "adaptive 136s (680 nodes)", probeInterval: 136 * time.Second, want: 156 * time.Second},
 		{name: "adaptive 200s (1000 nodes)", probeInterval: 200 * time.Second, want: 220 * time.Second},
+		{name: "exact cap boundary 280s (1400 nodes)", probeInterval: 280 * time.Second, want: 5 * time.Minute},
+		{name: "large explicit 10m is capped at 5m", probeInterval: 10 * time.Minute, want: 5 * time.Minute},
+		{name: "absurd explicit 1h is capped at 5m (below darwin 1h selfwatchdog)", probeInterval: time.Hour, want: 5 * time.Minute},
 	}
 
 	for _, tc := range cases {

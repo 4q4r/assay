@@ -13,6 +13,15 @@ const (
 	// fallback sleepTime when observatory.probeInterval is 0 or omitted
 	// (app/observatory/observer.go:76-79).
 	xrayObservatoryDefaultInterval = 10 * time.Second
+	// healthWarmupMaxWindow caps the warm-up wait for arbitrarily large
+	// explicit [render].observatory_interval values (which pass through
+	// verbatim with no ceiling): stays 12x below darwin's 1h
+	// selfwatchdog.Threshold without coupling internal/core to
+	// internal/selfwatchdog, bounds one-shot `assay activate` wait time, and
+	// leaves every adaptive pool up to 1400 nodes (280s + 20s = 300s) uncapped.
+	// When capped, Round 1 (immediate at startup, 5s per probe) plus the full
+	// 5m margin is still covered.
+	healthWarmupMaxWindow = 5 * time.Minute
 )
 
 // Warm-up timing parameters derived from xray-core v26.11.9
@@ -83,14 +92,17 @@ func EffectiveObservatoryInterval(liveConfig []byte) (time.Duration, bool) {
 //   - One final healthTimeout (10s) covers the Manager.Healthy check after
 //     Round 2 completes.
 //
-// Total: probeInterval + 2*5s + 10s (e.g. 80s for probeInterval=60s at <=300
-// nodes; 156s for probeInterval=136s at 680 nodes). Returns 0 for non-positive
-// probeInterval (single-shot health check, no warm-up wait).
+// Total: min(probeInterval + 2*5s + 10s, 5m) — e.g. 80s for probeInterval=60s
+// at <=300 nodes, 156s for probeInterval=136s at 680 nodes, uncapped up to
+// 1400 adaptive nodes (280s + 20s = 300s), and capped at 5m for arbitrarily
+// large explicit intervals (still covering Round 1 plus the 5m margin while
+// staying far below darwin's 1h self-watchdog threshold). Returns 0 for
+// non-positive probeInterval (single-shot health check, no warm-up wait).
 func HealthWarmupWindow(probeInterval time.Duration) time.Duration {
 	if probeInterval <= 0 {
 		return 0
 	}
-	return probeInterval + 2*xrayObservatoryProbeTimeout + healthWarmupHealthMargin
+	return min(probeInterval+2*xrayObservatoryProbeTimeout+healthWarmupHealthMargin, healthWarmupMaxWindow)
 }
 
 // WaitHealthy polls Manager.Healthy until the core becomes healthy, the
