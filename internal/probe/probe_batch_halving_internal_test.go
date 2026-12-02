@@ -5,9 +5,10 @@ package probe
 // batch context death — never per-node handshake failures, which are normal
 // outcomes), the UNPROBED nodes of that batch are retried at half the batch
 // size, recursively, down to the halving floor of 20 (the pre-big-batch
-// default); at the floor the batch is reported failed loudly. Per-node
-// verdict logic is untouched — halving is a process-model recovery, not a
-// verdict change. Every test here drives the production RunWithBatchFactory
+// default); at the floor the unprobed nodes are CARRIED OVER without a
+// verdict (owner ruling 2026-11-30: unprobed is not failed — see
+// carryover.go). Per-node verdict logic is untouched — halving is a
+// process-model recovery, not a verdict change. Every test here drives the production RunWithBatchFactory
 // seam with fixture batch factories, exactly like the pre-filter tests.
 
 import (
@@ -160,12 +161,12 @@ func TestAdaptiveBatchHalvingRecoversBootFailure(t *testing.T) {
 	}
 }
 
-// TestAdaptiveBatchHalvingFloorFailsLoud: a factory that ALWAYS fails boots
-// drives the recursion to the floor of 20; below it there is no retry — the
-// batch is reported failed loudly with per-node instance-boot outcomes
-// (exactly the pre-halving semantics), and every node still gets exactly one
-// outcome.
-func TestAdaptiveBatchHalvingFloorFailsLoud(t *testing.T) {
+// TestAdaptiveBatchHalvingFloorCarriesOverWithoutVerdict: a factory that
+// ALWAYS fails boots drives the recursion to the floor of 20; below it there
+// is no retry — the batch's nodes are carried over WITHOUT a verdict (class
+// instance-boot), the floor is still reported loudly, and the boot ladder
+// itself is unchanged.
+func TestAdaptiveBatchHalvingFloorCarriesOverWithoutVerdict(t *testing.T) {
 	tests := []struct {
 		name      string
 		wave      int
@@ -205,19 +206,15 @@ func TestAdaptiveBatchHalvingFloorFailsLoud(t *testing.T) {
 			for _, size := range boots {
 				assert.GreaterOrEqual(t, size, 20, "no boot ever goes below the halving floor of 20")
 			}
-			require.Len(t, results, tt.wave, "every node still gets exactly one outcome")
-			counts := map[string]int{}
-			for _, r := range results {
-				counts[r.Key]++
-				assert.False(t, r.Alive, "nothing can be alive when every boot fails")
-				assert.Equal(t, "instance-boot", r.FailureKind, "floor failure keeps the instance-boot class")
-				assert.Contains(t, r.Reason, "boom", "the boot error reason is carried verbatim (one-lined)")
-			}
-			for _, n := range nodes {
-				assert.Equal(t, 1, counts[n.Key], "node %s reported failed exactly once", n.Key)
-			}
+			assert.Empty(t, results, "a node that was never probed gets no verdict")
+			requireCarry(t, log.String(), map[string]int{carryInstanceBoot: tt.wave})
 			assert.Contains(t, log.String(), "halving floor 20 reached",
 				"the floor is reported loudly in the wave log")
+			assert.Contains(t, log.String(), "carried over without a verdict")
+			// The batch-level cause stays loud — once per failed boot
+			// (tt.wantBoots), never once per node (journal-flood discipline).
+			assert.Equal(t, tt.wantBoots, strings.Count(log.String(), "boom"),
+				"the boot error is named once per failed boot, not per node")
 		})
 	}
 }
@@ -269,8 +266,8 @@ func TestAdaptiveBatchHandshakeFailuresDoNotHalve(t *testing.T) {
 
 // TestAdaptiveBatchHalvingSkipsPrefilteredNodes: the wave-1 TCP pre-filter
 // runs BEFORE batching, so a TCP-dead endpoint never enters a batch and can
-// never enter a halving retry — the fixture factory must never see its key,
-// and it produces no wave record (its probe history stays untouched).
+// never enter a halving retry — the fixture factory must never see its key;
+// it ends the wave with the pre-filter failed verdict (owner ruling «А»).
 func TestAdaptiveBatchHalvingSkipsPrefilteredNodes(t *testing.T) {
 	site := healthySite(t)
 	aliveHost, alivePortStr, err := net.SplitHostPort(site.Listener.Addr().String())
@@ -317,9 +314,13 @@ func TestAdaptiveBatchHalvingSkipsPrefilteredNodes(t *testing.T) {
 	}
 	assert.Equal(t, []int{40, 20, 20}, rec.bootSizes(),
 		"only the 40 pre-filter-surviving nodes batch (and halve on the boot failure)")
-	require.Len(t, results, 40, "the pre-filtered node produces no wave record")
+	require.Len(t, results, 41, "the pre-filtered node carries the pre-filter verdict")
 	for _, r := range results {
-		assert.NotEqual(t, dead.Key, r.Key, "no probe-log write for the pre-filtered node")
+		if r.Key == dead.Key {
+			assert.Equal(t, FailureKindPrefilter, r.FailureKind, "verdict, not a probe")
+			assert.False(t, r.Alive)
+			continue
+		}
 		assert.True(t, r.Alive, "surviving nodes recovered through the halving retry")
 	}
 	assert.Contains(t, log.String(), "adaptive halving")
@@ -379,7 +380,8 @@ func TestBigBatchRunsAsSingleBatch(t *testing.T) {
 // ladder spins (the live failure mode printed bare "no free port" lines
 // with no diagnosis and no remedy), and the ladder STILL retries — the seam
 // is the fix, not a new silent failure (a smaller batch needs fewer ports,
-// which is how the 1000-vs-band-capacity structural class recovers).
+// which is how the 1000-vs-band-capacity structural class recovers). A port
+// shortage never produces a verdict: the nodes are carried over as no-port.
 func TestAdaptiveHalvingNamesPortBandExhaustion(t *testing.T) {
 	site := healthySite(t)
 	socks := newSocksServer(t, site.Listener.Addr().String())
@@ -399,7 +401,7 @@ func TestAdaptiveHalvingNamesPortBandExhaustion(t *testing.T) {
 	opts.Progress = &log
 
 	results, err := RunWithBatchFactory(context.Background(), nodes, nil, rec.factory(), opts, "")
-	require.NoError(t, err, "band exhaustion is a loud per-node outcome, never a wave error")
+	require.NoError(t, err, "band exhaustion is a loud carry-over, never a wave error")
 
 	assert.Greater(t, len(rec.bootSizes()), 1,
 		"halving still retries on band exhaustion — smaller batches need fewer ports")
@@ -407,11 +409,8 @@ func TestAdaptiveHalvingNamesPortBandExhaustion(t *testing.T) {
 		"the exhaustion cause is named loudly in the wave log")
 	assert.Contains(t, log.String(), "[probe].instance_port_band",
 		"the remedy (the config seam) is named in the same loud line")
-	require.Len(t, results, 40)
-	for _, r := range results {
-		assert.False(t, r.Alive, "nothing can be alive when every boot exhausts the band")
-		assert.Equal(t, "instance-boot", r.FailureKind, "exhaustion keeps the instance-boot class")
-	}
+	assert.Empty(t, results, "a port shortage never produces a verdict")
+	requireCarry(t, log.String(), map[string]int{carryNoPort: 40})
 }
 
 // TestGenericBatchFailureDoesNotNameBandExhaustion: a plain boot failure

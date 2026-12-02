@@ -900,6 +900,11 @@ func runProbe(
 		}
 	}
 	opts.Progress = cmd.OutOrStdout()
+	// The wave's node accounting (how many candidates were really probed,
+	// dropped by the cheap pre-filter dial, carried over without a verdict,
+	// or skipped) feeds the summary line and the calibration below.
+	var report probe.WaveReport
+	opts.Report = &report
 	ka, opts, err := loadKnownAliveForProbe(p, opts, r)
 	if err != nil {
 		return err
@@ -922,13 +927,11 @@ func runProbe(
 	// write is stale — drop it so the deferred flush (and every later
 	// consumer) reads the post-write truth (audit F1 write-invalidation).
 	r.InvalidateProbe()
-	alive := 0
-	for _, r := range results {
-		if r.Alive {
-			alive++
-		}
-	}
 	if cfg.Probe.CalibrationEnabled {
+		// The calibration sees only the nodes that reached a probe: a
+		// pre-filter verdict never did (owner ruling «А» (e)), so it is not
+		// a sample and not a timeout — Aggregate skips it by kind, and the
+		// sample count is the really-probed row of the wave report.
 		agg := probe.Aggregate(results)
 		tc := timeoutcal.Config{
 			Margin:               cfg.Probe.CalibrationMargin,
@@ -944,7 +947,7 @@ func runProbe(
 		_ = timeoutcal.UpdateWithConfig(p.dataDir, "probe", timeoutcal.Observation{
 			Key:      "global",
 			Stage:    "probe",
-			Total:    len(results),
+			Total:    report.Probed,
 			TimedOut: agg.TimedOutCount,
 			RTTsMs:   agg.ObservedRTTMs,
 			At:       time.Now().UTC(),
@@ -962,7 +965,18 @@ func runProbe(
 	if err := store.WriteKnownAlive(p.knownAlive, ka); err != nil {
 		return err
 	}
-	outf(cmd.OutOrStdout(), "probe complete: %d/%d alive → %s\n", alive, len(results), p.probeResults)
+	// One line per wave (journal-flood discipline) that cannot be misread:
+	// the alive ratio is over the REALLY probed nodes, and the pre-filter
+	// drop is named separately so "N/M alive" never counts a cheap-dial
+	// verdict as a probe (owner ruling «А» (f)). The four rows sum to the
+	// candidate count (probe.WaveReport).
+	outf(cmd.OutOrStdout(),
+		"probe complete: %d/%d alive — really probed %d of %d candidates; "+
+			"pre-filter-dropped %d (failed verdict, never probed); "+
+			"carried over without a verdict %d; skipped %d → %s\n",
+		report.ProbedAlive, report.Probed, report.Probed, report.Candidates,
+		report.PrefilterDropped, report.CarriedOver,
+		report.SkippedFresh+report.SkippedKnownAlive, p.probeResults)
 	return nil
 }
 

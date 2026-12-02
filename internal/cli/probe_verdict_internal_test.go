@@ -1,0 +1,482 @@
+package cli
+
+// Owner ruling «А» (2026-11-30): the cheap TCP pre-filter dial IS a check.
+// A candidate whose endpoint fails the dial gets a real FAILED verdict in
+// that wave and must follow the SAME store path as a real probe failure
+// through every consumer — selection admission, prune, the known-alive set
+// — while staying distinguishable by its failure kind and never reaching
+// the probe timeout calibration. These pins run the REAL probe stage
+// (runProbe, the cli fake core, a private instance port band) over a
+// previously-alive fixture and then read the store files.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"assay/internal/config"
+	"assay/internal/model"
+	"assay/internal/probe"
+	"assay/internal/prune"
+	"assay/internal/store"
+	"assay/internal/timeoutcal"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// rulingARefusedPort returns a loopback port that verifiably refuses
+// connections (bind, close, verify).
+func rulingARefusedPort(t *testing.T) int {
+	t.Helper()
+	var lc net.ListenConfig
+	for range 32 {
+		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		_, portStr, err := net.SplitHostPort(ln.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, ln.Close())
+		port, err := strconv.Atoi(portStr)
+		require.NoError(t, err)
+		refused := true
+		for range 3 {
+			d := net.Dialer{Timeout: 250 * time.Millisecond}
+			conn, derr := d.Dial("tcp", net.JoinHostPort("127.0.0.1", portStr))
+			if derr == nil {
+				_ = conn.Close()
+				refused = false
+				break
+			}
+		}
+		if refused {
+			return port
+		}
+	}
+	t.Fatal("no verifiably refused loopback port")
+	return 0
+}
+
+// rulingAFixture is one hermetic probe-stage data dir: the cli fake core as
+// the core binary, a private instance port band, and a seeded store.
+type rulingAFixture struct {
+	t     *testing.T
+	cfg   *config.Config
+	p     paths
+	site  *httptest.Server
+	band  [2]int
+	nodes map[string]*model.Node
+	geo   map[string]*model.GeoRecord
+	stamp string // the fixed "previous PASS" timestamp of every seeded node
+}
+
+func (f *rulingAFixture) node(role string, port int) *model.Node {
+	t := f.t
+	t.Helper()
+	n := model.NewNode("plug-a", "vless", "uuid-ra-"+role, "127.0.0.1", port,
+		map[string]string{"security": "tls", "type": "tcp"})
+	f.nodes[role] = n
+	f.geo[role] = &model.GeoRecord{
+		Tag: "pool-de-" + role, Source: "plug-a", Scheme: n.Scheme, Host: n.Host, Port: n.Port,
+		IP: "203.0.113.10", Country: "de", City: "Berlin", ASN: "AS51167", ASName: "CONTABO",
+		ISP: "Contabo GmbH", GeoSource: "self-report",
+		FirstSeen: f.stamp, LastSeen: f.stamp, LastProbe: f.stamp,
+		RTTMs: 120, Alive: true,
+	}
+	return n
+}
+
+// newRulingAFixture seeds every node with a previous PASS (journal and
+// geo record) older than skip_fresh_within but inside geo.ttl: selectable
+// by its old PASS before the wave.
+func newRulingAFixture(t *testing.T) *rulingAFixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &rulingAFixture{
+		t: t, nodes: map[string]*model.Node{}, geo: map[string]*model.GeoRecord{},
+		stamp: time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second).Format(time.RFC3339),
+	}
+	f.site = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	}))
+	t.Cleanup(f.site.Close)
+	// Two allocations from the package's disjoint test-port sequence bound a
+	// private three-port band (P, P+1, P+2): never the live daemon's 18xxx.
+	f.band[0] = nextCoreTestPort()
+	f.band[1] = nextCoreTestPort()
+	toml := fmt.Sprintf(`
+data_dir = %q
+
+[core]
+xray_bin = %q
+
+[probe]
+url = %q
+batch_size = 1
+threads = 1
+attempts = 1
+timeout = "2s"
+skip_fresh_within = "1h"
+tcp_prefilter_timeout = "1s"
+instance_port_band = "%d-%d"
+
+[geo]
+ttl = "24h"
+`, dir, cliFakeBinary(t), f.site.URL, f.band[0], f.band[1])
+	tomlPath := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(tomlPath, []byte(toml), 0o644))
+	cfg, err := config.Load(tomlPath)
+	require.NoError(t, err)
+	f.cfg = cfg
+	f.p = newPaths(cfg)
+	return f
+}
+
+// seed writes the store the probe stage reads: filtered.jsonl, the journal
+// (a previous PASS per node), geo-base.jsonl, and the known-alive set.
+func (f *rulingAFixture) seed(knownAlive map[string]store.KnownAliveRecord) {
+	t := f.t
+	t.Helper()
+	roles := make([]*model.Node, 0, len(f.nodes))
+	records := make([]*model.GeoRecord, 0, len(f.nodes))
+	passes := make([]store.ProbeResult, 0, len(f.nodes))
+	stamp, err := time.Parse(time.RFC3339, f.stamp)
+	require.NoError(t, err)
+	for role, n := range f.nodes {
+		roles = append(roles, n)
+		records = append(records, f.geo[role])
+		checkedAt := stamp
+		if role == "sf" {
+			// The skip_fresh_within role: its PASS is INSIDE the window.
+			checkedAt = time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+		}
+		// The store's own invariant: a record's last_probe IS the CheckedAt
+		// of the journal verdict that last touched it.
+		f.geo[role].LastProbe = checkedAt.Format(time.RFC3339)
+		passes = append(passes, store.ProbeResult{
+			Key: n.Key, Host: n.Host, Alive: true, Status: "passed",
+			Checks: 2, TotalChecks: 2, RTTMs: 120, CheckedAt: checkedAt,
+		})
+	}
+	require.NoError(t, store.WriteNodes(f.p.filtered, roles))
+	require.NoError(t, store.WriteGeoSorted(f.p.geoBase, records))
+	require.NoError(t, store.AppendProbeResults(f.p.probeResults, passes))
+	if knownAlive != nil {
+		require.NoError(t, store.WriteKnownAlive(f.p.knownAlive, knownAlive))
+	}
+}
+
+// wave runs the real probe stage over the data dir and returns its output.
+func (f *rulingAFixture) wave(t *testing.T) string {
+	t.Helper()
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	require.NoError(t, runProbe(cmd, f.cfg, 0, false, nil, nil))
+	return out.String()
+}
+
+// journalLines returns the raw journal lines keyed by node key.
+func (f *rulingAFixture) journalLines(t *testing.T) map[string]string {
+	t.Helper()
+	return rulingALinesByKey(t, f.p.probeResults, func(line string) (string, error) {
+		var r store.ProbeResult
+		err := json.Unmarshal([]byte(line), &r)
+		return r.Key, err
+	})
+}
+
+// geoLines returns the raw geo-base lines keyed by tag.
+func (f *rulingAFixture) geoLines(t *testing.T) map[string]string {
+	t.Helper()
+	return rulingALinesByKey(t, f.p.geoBase, func(line string) (string, error) {
+		var r model.GeoRecord
+		err := json.Unmarshal([]byte(line), &r)
+		return r.Tag, err
+	})
+}
+
+func rulingALinesByKey(t *testing.T, path string, keyOf func(string) (string, error)) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	out := map[string]string{}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		key, err := keyOf(line)
+		require.NoError(t, err)
+		out[key] = line
+	}
+	return out
+}
+
+// assertLivenessUntouched pins what "stored state unchanged" means for a
+// geo record of a node that was not probed this wave: every liveness field
+// (alive, last_probe, rtt, speed) is byte-for-byte the previous one. The
+// flush still refreshes the bookkeeping stamps of any node whose journal
+// record is a PASS, probed this wave or not (base behaviour,
+// geo.mergeGeoRecords): last_seen, alive_streak, alive_wave_seq and
+// last_alive_at may move — that is recorded in the report (section 10, the
+// stale-evidence question), not changed here.
+func assertLivenessUntouched(t *testing.T, role, before, after string) {
+	t.Helper()
+	var b, a map[string]any
+	require.NoError(t, json.Unmarshal([]byte(before), &b))
+	require.NoError(t, json.Unmarshal([]byte(after), &a))
+	for _, field := range []string{"alive", "last_probe", "rtt_ms", "speed_bps", "country", "tag", "host", "port"} {
+		assert.Equal(t, b[field], a[field], "role %s: geo field %q unchanged", role, field)
+	}
+	allowed := map[string]bool{"last_seen": true, "alive_streak": true, "last_alive_at": true, "alive_wave_seq": true}
+	for field := range a {
+		if !equalJSON(b[field], a[field]) {
+			assert.True(t, allowed[field], "role %s: unexpected geo change in %q: %v -> %v",
+				role, field, b[field], a[field])
+		}
+	}
+}
+
+func equalJSON(a, b any) bool {
+	ab, _ := json.Marshal(a)
+	bb, _ := json.Marshal(b)
+	return string(ab) == string(bb)
+}
+
+var rulingACompleteLine = regexp.MustCompile(
+	`(?m)^probe complete: (\d+)/(\d+) alive — really probed (\d+) of (\d+) candidates; ` +
+		`pre-filter-dropped (\d+) \(failed verdict, never probed\); ` +
+		`carried over without a verdict (\d+); skipped (\d+) → (.+)$`)
+
+// requireCompleteLine pins the wave summary line (ruling (f)): the alive
+// ratio counts really-probed nodes only and the pre-filter drop is a
+// separate, explicit number.
+func requireCompleteLine(t *testing.T, out string, alive, probed, candidates, dropped, carried, skipped int) {
+	t.Helper()
+	m := rulingACompleteLine.FindStringSubmatch(out)
+	require.NotNil(t, m, "probe complete line missing; output:\n%s", out)
+	got := make([]int, 0, 7)
+	for _, g := range m[1:8] {
+		n, err := strconv.Atoi(g)
+		require.NoError(t, err)
+		got = append(got, n)
+	}
+	assert.Equal(t, []int{alive, probed, probed, candidates, dropped, carried, skipped}, got)
+	assert.Equal(t, probed+dropped+carried+skipped, candidates,
+		"the four rows sum to the candidate count")
+}
+
+// TestPrefilterVerdictFollowsProbeFailurePath: one real wave (the fake core
+// refuses every CONNECT) over four previously-alive nodes:
+//   - PF: the endpoint refuses the pre-filter dial — a pre-filter verdict;
+//   - RD: the endpoint answers the dial, the probe fails — a real failure;
+//   - KA: known-alive inside its TTL on a dead endpoint — skipped, not dialled;
+//   - SF: a fresh PASS on a dead endpoint — skipped (skip_fresh_within).
+//
+// PF and RD must land on the same path: journal death, geo death, rejected by
+// selection, consumed by prune. KA and SF keep their old PASS untouched and
+// stay selectable.
+func TestPrefilterVerdictFollowsProbeFailurePath(t *testing.T) {
+	f := newRulingAFixture(t)
+	deadA, deadB, deadC := rulingARefusedPort(t), rulingARefusedPort(t), rulingARefusedPort(t)
+	_, sitePortStr, err := net.SplitHostPort(f.site.Listener.Addr().String())
+	require.NoError(t, err)
+	sitePort, err := strconv.Atoi(sitePortStr)
+	require.NoError(t, err)
+	pf := f.node("pf", deadA)
+	rd := f.node("rd", sitePort)
+	ka := f.node("ka", deadB)
+	f.node("sf", deadC)
+	now := time.Now().UTC()
+	f.seed(map[string]store.KnownAliveRecord{
+		ka.Key: {Key: ka.Key, Host: ka.Host, LastSeen: now.Add(-10 * time.Minute), LastStatus: "passed"},
+	})
+
+	journalBefore := f.journalLines(t)
+	geoBefore := f.geoLines(t)
+
+	out := f.wave(t)
+
+	// (f) the summary line.
+	requireCompleteLine(t, out, 0, 1, 4, 1, 0, 2)
+	assert.Contains(t, out, "probe carry-over: 0 nodes carried over without a verdict "+
+		"(no real probe outcome this wave; stored state unchanged): no-port 0, instance-boot 0, wave-ended 0")
+
+	// The journal: PF carries the pre-filter verdict, RD the real failure.
+	journalAfter := f.journalLines(t)
+	var pfRec, rdRec store.ProbeResult
+	require.NoError(t, json.Unmarshal([]byte(journalAfter[pf.Key]), &pfRec))
+	require.NoError(t, json.Unmarshal([]byte(journalAfter[rd.Key]), &rdRec))
+	assert.False(t, pfRec.Alive)
+	assert.Equal(t, "failed", pfRec.Status)
+	assert.Equal(t, probe.FailureKindPrefilter, pfRec.FailureKind, "distinguishable: its own kind")
+	assert.Contains(t, pfRec.Reason, "tcp pre-filter: refused", "the drop reason travels in Reason")
+	assert.False(t, rdRec.Alive)
+	assert.Equal(t, "failed", rdRec.Status)
+	assert.NotEmpty(t, rdRec.FailureKind, "RD carries its real probe failure kind")
+	assert.NotEqual(t, probe.FailureKindPrefilter, rdRec.FailureKind, "RD is a real probe failure, not a pre-filter verdict")
+	for _, role := range []string{"ka", "sf"} {
+		key := f.nodes[role].Key
+		assert.Equal(t, journalBefore[key], journalAfter[key],
+			"role %s: a skipped node's record is untouched", role)
+	}
+	assert.NotEqual(t, journalBefore[pf.Key], journalAfter[pf.Key], "the old PASS is superseded")
+
+	// The geo base: both deaths are stamped the same way.
+	geoAfter := f.geoLines(t)
+	var pfGeo, rdGeo model.GeoRecord
+	require.NoError(t, json.Unmarshal([]byte(geoAfter["pool-de-pf"]), &pfGeo))
+	require.NoError(t, json.Unmarshal([]byte(geoAfter["pool-de-rd"]), &rdGeo))
+	for name, g := range map[string]model.GeoRecord{"pf": pfGeo, "rd": rdGeo} {
+		assert.False(t, g.Alive, "%s: geo death", name)
+		probeAt, err := time.Parse(time.RFC3339, g.LastProbe)
+		require.NoError(t, err)
+		assert.WithinDuration(t, now, probeAt, time.Minute, "%s: last_probe is this wave's", name)
+		assert.Zero(t, g.RTTMs)
+		assert.Zero(t, g.SpeedBPS)
+	}
+	for _, role := range []string{"ka", "sf"} {
+		assertLivenessUntouched(t, role, geoBefore["pool-de-"+role], geoAfter["pool-de-"+role])
+	}
+
+	// (e) the calibration counts really-probed nodes only.
+	cal, err := timeoutcal.Load(f.p.dataDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, cal.Probe.Global.History)
+	assert.Equal(t, 1, cal.Probe.Global.History[len(cal.Probe.Global.History)-1].N,
+		"one really-probed sample: the pre-filter verdict is not a probe")
+
+	// Consumer 1 — prune: same wave behaviour as a real failure (a fresh
+	// death is kept until dead_after).
+	var pruneOut bytes.Buffer
+	pruneCmd := &cobra.Command{}
+	pruneCmd.SetOut(&pruneOut)
+	require.NoError(t, runPruneStage(pruneCmd, f.cfg, nil))
+	assert.Contains(t, pruneOut.String(), "prune: nothing to remove (4 records checked")
+
+	// Consumer 2 — selection: PF and RD are rejected; KA and SF keep their
+	// old PASS and stay selectable.
+	var selectOut bytes.Buffer
+	selectCmd := &cobra.Command{}
+	selectCmd.SetOut(&selectOut)
+	require.NoError(t, runSelect(selectCmd, f.cfg, nil))
+	sel, err := store.ReadSelection(f.p.selection)
+	require.NoError(t, err)
+	selected := map[string]bool{}
+	for _, sn := range sel.Nodes {
+		selected[sn.Key] = true
+	}
+	assert.False(t, selected[pf.Key], "a pre-filter verdict is not selectable")
+	assert.False(t, selected[rd.Key], "a real probe failure is not selectable")
+	assert.True(t, selected[ka.Key], "a known-alive skip keeps its old PASS and stays selectable")
+	assert.True(t, selected[f.nodes["sf"].Key], "a fresh skip keeps its old PASS and stays selectable")
+	assert.Len(t, sel.Nodes, 2)
+
+	// Consumer 1 again — prune consumes the pre-filter death exactly like
+	// the real one once dead_after has passed.
+	records, err := store.ReadGeo(f.p.geoBase)
+	require.NoError(t, err)
+	identities := map[string]bool{}
+	for _, n := range f.nodes {
+		identities[model.GeoIdentityOf(n.Scheme, n.Host, n.Port)] = true
+	}
+	kept, removed, report := prune.Select(records, identities, prune.Options{
+		DeadAfter: 48 * time.Hour, TTL: 24 * time.Hour, Now: time.Now().UTC().Add(49 * time.Hour),
+	})
+	removedTags := map[string]bool{}
+	for _, r := range removed {
+		removedTags[r.Tag] = true
+	}
+	assert.Equal(t, 2, report.RemovedDead, "exactly the two deaths")
+	assert.True(t, removedTags["pool-de-pf"], "the pre-filter death is consumed by prune")
+	assert.True(t, removedTags["pool-de-rd"], "the real death is consumed by prune")
+	assert.Len(t, kept, 2)
+}
+
+// TestCarryOverNoPortKeepsNodeSelectable: the no-port carry-over (the
+// infrastructure class): with the instance band fully occupied the node is
+// never probed, writes nothing, and keeps its old PASS and its place in the
+// selection.
+func TestCarryOverNoPortKeepsNodeSelectable(t *testing.T) {
+	f := newRulingAFixture(t)
+	_, sitePortStr, err := net.SplitHostPort(f.site.Listener.Addr().String())
+	require.NoError(t, err)
+	sitePort, err := strconv.Atoi(sitePortStr)
+	require.NoError(t, err)
+	np := f.node("np", sitePort) // answers the pre-filter dial; needs an instance port
+	f.seed(nil)
+
+	// Occupy every port of the fixture's band: no instance can boot.
+	var holders []net.Listener
+	for p := f.band[0]; p <= f.band[1]; p++ {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp",
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+		require.NoError(t, err)
+		holders = append(holders, ln)
+	}
+	t.Cleanup(func() {
+		for _, ln := range holders {
+			_ = ln.Close()
+		}
+	})
+
+	journalBefore := f.journalLines(t)
+	geoBefore := f.geoLines(t)
+
+	out := f.wave(t)
+
+	requireCompleteLine(t, out, 0, 0, 1, 0, 1, 0)
+	assert.Contains(t, out, "probe carry-over: 1 nodes carried over without a verdict "+
+		"(no real probe outcome this wave; stored state unchanged): no-port 1, instance-boot 0, wave-ended 0")
+	assert.Contains(t, out, "[probe].instance_port_band", "the remedy is named")
+	assert.Equal(t, journalBefore, f.journalLines(t), "no verdict: the journal is untouched")
+	assertLivenessUntouched(t, "np", geoBefore["pool-de-np"], f.geoLines(t)["pool-de-np"])
+
+	var selectOut bytes.Buffer
+	selectCmd := &cobra.Command{}
+	selectCmd.SetOut(&selectOut)
+	require.NoError(t, runSelect(selectCmd, f.cfg, nil))
+	sel, err := store.ReadSelection(f.p.selection)
+	require.NoError(t, err)
+	require.Len(t, sel.Nodes, 1)
+	assert.Equal(t, np.Key, sel.Nodes[0].Key, "the carried-over node keeps its old PASS and stays selectable")
+}
+
+// TestKnownAliveSetIgnoresBothFailureKinds documents the consumer-3 trace
+// (ruling (d)): at base a real probe failure does NOT evict a known-alive
+// entry — updateKnownAliveSet only reads alive results — so the pre-filter
+// verdict must not either. Same path, pinned; changing it is an owner
+// decision (report section 10).
+func TestKnownAliveSetIgnoresBothFailureKinds(t *testing.T) {
+	now := time.Now().UTC()
+	rdKey, pfKey := "real-failure-key", "prefilter-verdict-key"
+	ka := map[string]store.KnownAliveRecord{
+		rdKey: {Key: rdKey, Host: "rd.example.com", LastSeen: now.Add(-time.Minute), LastStatus: "passed", AliveStreak: 3},
+		pfKey: {Key: pfKey, Host: "pf.example.com", LastSeen: now.Add(-time.Minute), LastStatus: "passed", AliveStreak: 5},
+	}
+	results := []store.ProbeResult{
+		{Key: rdKey, Alive: false, Status: "failed", FailureKind: "dial-fail", CheckedAt: now},
+		{Key: pfKey, Alive: false, Status: "failed", FailureKind: probe.FailureKindPrefilter, CheckedAt: now},
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	require.NoError(t, updateKnownAliveSet(cmd, probe.Options{KnownAliveTTL: 2 * time.Hour}, ka,
+		map[string]bool{rdKey: true, pfKey: true}, results, now))
+
+	assert.Equal(t, 3, ka[rdKey].AliveStreak, "a real probe failure does not evict or touch the entry (base behaviour)")
+	assert.Equal(t, 5, ka[pfKey].AliveStreak, "the pre-filter verdict follows the same path: no eviction")
+	assert.Contains(t, ka, rdKey)
+	assert.Contains(t, ka, pfKey)
+}

@@ -238,6 +238,10 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 		default:
 			stats.linksDead++
 			stats.drops[verdicts[ep].reason]++
+			// Leaves the wave here with the pre-filter failed verdict (owner
+			// ruling «А»); the dial class travels into the record's Reason.
+			job.excluded = true
+			job.dropReason = verdicts[ep].reason
 		}
 	}
 	// Re-normalize the order indices: the surviving slice feeds batching
