@@ -155,22 +155,47 @@ func TestWaitHealthyExitsFastWhenBrokenCoreDies(t *testing.T) {
 	const port = 22996
 	// Binds SOCKS5 (passes awaitBoot), serves 1 EOF, then exits immediately.
 	writeWarmupLiveFixture(t, dataDir, port, 0, 1, "exits-at-once")
+	bakPath := writeBackupFixture(t, dataDir, port, "20261202-120100", "healthy-backup-after-crash")
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer site.Close()
 
 	log := &syncBuffer{}
 	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
-	require.NoError(t, m.EnsureRunning(context.Background()))
+	m.healthURL = site.URL
 
-	start := time.Now()
-	err := m.WaitHealthy(context.Background(), 30*time.Second)
-	elapsed := time.Since(start)
+	for strike := 1; strike <= 3; strike++ {
+		require.NoError(t, m.Restart(context.Background()))
+		start := time.Now()
+		err := m.WaitHealthy(context.Background(), 30*time.Second)
+		elapsed := time.Since(start)
 
-	require.Error(t, err, "a core that exits during warm-up must fail the check")
-	assert.Less(t, elapsed, time.Second, "a dead child must abort warm-up immediately instead of waiting out the window")
+		require.Error(t, err, "strike %d: a core that exits during warm-up must fail the check", strike)
+		assert.Less(t, elapsed, time.Second, "strike %d: a dead child must abort warm-up immediately", strike)
 
-	assert.False(t, m.RecordHealth(err))
+		rolled := m.RecordHealth(err)
+		if strike < 3 {
+			assert.False(t, rolled, "strike %d must not roll back before K=3", strike)
+			h, herr := ReadHealthState(dataDir)
+			require.NoError(t, herr)
+			assert.Equal(t, strike, h.Strikes, "broken core exit must record exactly one strike")
+		} else {
+			require.True(t, rolled, "strike 3 of a crashing core must trigger D8 rollback")
+		}
+	}
+
+	restored, err := os.ReadFile(filepath.Join(dataDir, "rendered", "live.json"))
+	require.NoError(t, err)
+	backup, err := os.ReadFile(bakPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(backup), string(restored), "rollback must restore the healthy backup")
+	require.NoError(t, m.Healthy(context.Background()), "restored backup must serve healthy after rollback")
+
 	h, herr := ReadHealthState(dataDir)
 	require.NoError(t, herr)
-	assert.Equal(t, 1, h.Strikes, "broken core exit must record a strike")
+	assert.Equal(t, 0, h.Strikes, "strike counter must reset after rollback")
 }
 
 func TestWaitHealthyZeroWindowAndAlreadyHealthyLogNoWait(t *testing.T) {
