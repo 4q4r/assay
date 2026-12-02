@@ -1,10 +1,12 @@
 package core
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEffectiveObservatoryInterval(t *testing.T) {
@@ -113,4 +115,29 @@ func TestHealthWarmupWindow(t *testing.T) {
 			assert.Equal(t, tc.want, HealthWarmupWindow(tc.probeInterval))
 		})
 	}
+}
+
+func TestWrapChildExitErrFallbackOnGenerationAdvance(t *testing.T) {
+	t.Parallel()
+
+	waitErr := errors.New("exit status 1")
+	lastErr := errors.New("core: health leg 2 — outbound fetch: no HTTP response: unexpected EOF")
+
+	t.Run("same generation wraps child waitErr", func(t *testing.T) {
+		t.Parallel()
+		m := &Manager{generation: 2, waitErr: waitErr}
+		err := m.wrapChildExitErr(2, lastErr)
+		require.ErrorIs(t, err, waitErr)
+		assert.NotErrorIs(t, err, lastErr)
+	})
+
+	t.Run("advanced generation falls back to lastErr", func(t *testing.T) {
+		t.Parallel()
+		// Crash supervision revived a newer child before wrapChildExitErr read
+		// m.waitErr, so the old generation's exit error is no longer in m.waitErr.
+		m := &Manager{generation: 3, waitErr: waitErr}
+		err := m.wrapChildExitErr(2, lastErr)
+		require.ErrorIs(t, err, lastErr)
+		assert.NotErrorIs(t, err, waitErr)
+	})
 }

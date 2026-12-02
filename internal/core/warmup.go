@@ -39,10 +39,12 @@ var (
 //
 // Parsing uses time.ParseDuration — the exact parser xray-core v26.11.9 uses
 // in infra/conf/cfgcommon/duration/duration.go:26. When "observatory" is
-// present with an empty or "0s" probeInterval, xray-core applies its built-in
-// 10s default (app/observatory/observer.go:76-79), so (10s, true) is returned.
-// When "observatory" is absent (e.g. an empty-pool bootstrap config) or the
-// payload/duration is invalid, (0, false) is returned without panicking.
+// present with an omitted probeInterval field (unmarshaling to Go's zero
+// string — xray itself rejects an explicit "" at config load) or "0s",
+// xray-core applies its built-in 10s default (app/observatory/observer.go:76-79),
+// so (10s, true) is returned. When "observatory" is absent (e.g. an empty-pool
+// bootstrap config) or the payload/duration is invalid, (0, false) is returned
+// without panicking.
 func EffectiveObservatoryInterval(liveConfig []byte) (time.Duration, bool) {
 	var doc struct {
 		Observatory *struct {
@@ -52,6 +54,8 @@ func EffectiveObservatoryInterval(liveConfig []byte) (time.Duration, bool) {
 	if err := json.Unmarshal(liveConfig, &doc); err != nil || doc.Observatory == nil {
 		return 0, false
 	}
+	// Empty string here represents an omitted probeInterval field in JSON
+	// (an explicit "" is rejected by xray -test via time.ParseDuration).
 	if doc.Observatory.ProbeInterval == "" {
 		return xrayObservatoryDefaultInterval, true
 	}

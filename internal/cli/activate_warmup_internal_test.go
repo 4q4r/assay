@@ -137,7 +137,14 @@ func TestRunPostActivateHealthWarmedUpRecordsHealthyNoStrike(t *testing.T) {
 	assert.NotContains(t, out.String(), "ROLLED BACK")
 }
 
-func TestRunPostActivateHealthNeverHealthyRecordsOneStrikeAndRollsBackAtK(t *testing.T) {
+// TestRunPostActivateHealthPropagatesFailuresAndRollbackVerdict pins the CLI
+// wiring and output (observatory window forwarded to WaitHealthy, each failed
+// wait forwarded once to RecordHealth, WARNING printed on failure, and the
+// rollback verdict chip printed when RecordHealth returns rolled=true).
+// End-to-end K-strike rollback against a real Manager and fake core binary is
+// pinned in internal/core (TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack
+// and TestWaitHealthyExitsFastWhenBrokenCoreDies).
+func TestRunPostActivateHealthPropagatesFailuresAndRollbackVerdict(t *testing.T) {
 	t.Parallel()
 
 	cand := renderPoolFixture(t, 140, "")
