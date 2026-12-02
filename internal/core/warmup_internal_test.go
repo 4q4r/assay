@@ -95,6 +95,10 @@ func TestHealthWarmupWindow(t *testing.T) {
 
 	// Formula derived from xray-core v26.11.9 app/observatory/observer.go:
 	//   Round 1 (5s) + probeInterval + Round 2 (5s) + healthTimeout (10s) = P + 20s.
+	// largest is the biggest interval time.ParseDuration accepts (the exact
+	// parser EffectiveObservatoryInterval and xray's config loader use).
+	largest, err := time.ParseDuration("2562047h47m0s")
+	require.NoError(t, err)
 	cases := []struct {
 		name          string
 		probeInterval time.Duration
@@ -108,8 +112,11 @@ func TestHealthWarmupWindow(t *testing.T) {
 		{name: "adaptive 136s (680 nodes)", probeInterval: 136 * time.Second, want: 156 * time.Second},
 		{name: "adaptive 200s (1000 nodes)", probeInterval: 200 * time.Second, want: 220 * time.Second},
 		{name: "exact cap boundary 280s (1400 nodes)", probeInterval: 280 * time.Second, want: 5 * time.Minute},
+		{name: "one tick below the cap boundary 280s-1ns maps to 5m-1ns", probeInterval: 280*time.Second - time.Nanosecond, want: 5*time.Minute - time.Nanosecond},
 		{name: "large explicit 10m is capped at 5m", probeInterval: 10 * time.Minute, want: 5 * time.Minute},
 		{name: "absurd explicit 1h is capped at 5m (below darwin 1h selfwatchdog)", probeInterval: time.Hour, want: 5 * time.Minute},
+		{name: "largest parseable interval 2562047h47m0s is capped at 5m without overflow", probeInterval: largest, want: 5 * time.Minute},
+		{name: "max time.Duration is capped at 5m without overflow", probeInterval: time.Duration(1<<63 - 1), want: 5 * time.Minute},
 	}
 
 	for _, tc := range cases {

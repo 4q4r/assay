@@ -19,8 +19,9 @@ const (
 	// selfwatchdog.Threshold without coupling internal/core to
 	// internal/selfwatchdog, bounds one-shot `assay activate` wait time, and
 	// leaves every adaptive pool up to 1400 nodes (280s + 20s = 300s) uncapped.
-	// When capped, Round 1 (immediate at startup, 5s per probe) plus the full
-	// 5m margin is still covered.
+	// When capped, Round 1 (immediate at startup, 5s per probe) and its
+	// health fetch fit inside the 5m window; Round 2 and its health fetch
+	// only fit while probeInterval is at most 280s.
 	healthWarmupMaxWindow = 5 * time.Minute
 )
 
@@ -102,7 +103,10 @@ func HealthWarmupWindow(probeInterval time.Duration) time.Duration {
 	if probeInterval <= 0 {
 		return 0
 	}
-	return min(probeInterval+2*xrayObservatoryProbeTimeout+healthWarmupHealthMargin, healthWarmupMaxWindow)
+	// Clamp before adding the margin: near-max time.Duration values make the
+	// plain sum overflow negative, which WaitHealthy reads as "no warm-up wait".
+	margin := 2*xrayObservatoryProbeTimeout + healthWarmupHealthMargin
+	return min(probeInterval, healthWarmupMaxWindow-margin) + margin
 }
 
 // WaitHealthy polls Manager.Healthy until the core becomes healthy, the
