@@ -103,7 +103,7 @@ func TestProbeWavePortAwareFormationWaitsAndNeverLeaks(t *testing.T) {
 		"3 workers needing 2 ports each over 4 free ports must wait and report the wait")
 	assert.Contains(t, wave,
 		"probe complete: 0/12 alive — really probed 12 of 12 candidates; "+
-			"pre-filter-dropped 0 (failed verdict, never probed); carried over without a verdict 0; skipped 0")
+			"pre-filter-dropped 0 (none; failed verdict, never probed); carried over without a verdict 0; skipped 0")
 	assert.NotContains(t, wave, "adaptive halving")
 	assert.NotContains(t, wave, "halving floor")
 	assert.Zero(t, checker.ReservedInstancePorts(), "every batch released its ports")
@@ -134,7 +134,7 @@ func TestProbeWavePermanentPortShortageCarriesOverWithoutVerdict(t *testing.T) {
 		"probe carry-over: 6 nodes carried over without a verdict (no real probe outcome this wave; stored state unchanged): no-port 6, instance-boot 0, wave-ended 0")
 	assert.Contains(t, wave,
 		"probe complete: 0/0 alive — really probed 0 of 6 candidates; "+
-			"pre-filter-dropped 0 (failed verdict, never probed); carried over without a verdict 6; skipped 0")
+			"pre-filter-dropped 0 (none; failed verdict, never probed); carried over without a verdict 6; skipped 0")
 	_, statErr := os.Stat(p.probeResults)
 	require.ErrorIs(t, statErr, os.ErrNotExist, "no verdict written when every node carried over as no-port")
 	assert.Zero(t, checker.ReservedInstancePorts())

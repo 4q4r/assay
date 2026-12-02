@@ -300,6 +300,12 @@ const (
 	dialClassOther       = "other"
 )
 
+// dialClassOrder is the print order of the per-reason split (the wave
+// summary line and the stage line share it, so the two never disagree).
+var dialClassOrder = []string{
+	dialClassRefused, dialClassTimeout, dialClassDNS, dialClassUnreachable, dialClassReset, dialClassOther,
+}
+
 // errnoDialClasses maps a wrapped OS errno to its drop-reason class. The
 // unix and windows families carry the same classes as DIFFERENT numeric
 // values, so both tables live side by side; no collision is possible — the

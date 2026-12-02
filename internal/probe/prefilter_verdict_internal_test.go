@@ -131,6 +131,7 @@ func TestPrefilterDeadWritesFailedVerdict(t *testing.T) {
 	assert.Equal(t, WaveReport{
 		Candidates:       3,
 		PrefilterDropped: 2,
+		PrefilterReasons: map[string]int{dialClassRefused: 2},
 		Probed:           1,
 		ProbedAlive:      1,
 		CarryClasses:     map[string]int{},
@@ -171,6 +172,8 @@ func TestPrefilterVerdictEveryDialReasonCountsTheSame(t *testing.T) {
 			assert.Contains(t, r.Reason, "tcp pre-filter: "+tt.class,
 				"the drop reason travels in Reason")
 			assert.Equal(t, 1, report.PrefilterDropped)
+			assert.Equal(t, map[string]int{tt.class: 1}, report.PrefilterReasons,
+				"every dial reason counts the same way in the per-reason split")
 			assert.Zero(t, report.Probed, "the node never reached a probe")
 			assert.Empty(t, arrivals, "never batched")
 			requireCarry(t, log, nil)
@@ -338,4 +341,57 @@ func TestPrefilterVerdictUDPBypassReachesRealProbe(t *testing.T) {
 	assert.Equal(t, []string{hy.Key}, arrivals)
 	assert.Zero(t, report.PrefilterDropped)
 	assert.Equal(t, 1, report.Probed)
+}
+
+// TestPrefilterDropReasonsRenderForTheSummaryLine: the per-reason split of
+// the cheap-dial drop renders on ONE line in the fixed class order, zero
+// counts omitted, a class outside the order appended (never lost), and an
+// all-refused wave reading at a glance.
+func TestPrefilterDropReasonsRenderForTheSummaryLine(t *testing.T) {
+	r := WaveReport{PrefilterReasons: map[string]int{
+		dialClassTimeout: 19, dialClassRefused: 38483, dialClassDNS: 0,
+	}}
+	assert.Equal(t, "refused 38483, timeout 19", r.PrefilterDropReasons(),
+		"fixed order regardless of map iteration; zero classes omitted")
+
+	mixed := WaveReport{PrefilterReasons: map[string]int{
+		dialClassOther: 1, dialClassReset: 2, dialClassUnreachable: 3, dialClassDNS: 4,
+		dialClassTimeout: 5, dialClassRefused: 6,
+	}}
+	assert.Equal(t, "refused 6, timeout 5, dns 4, unreachable 3, reset 2, other 1", mixed.PrefilterDropReasons())
+
+	future := WaveReport{PrefilterReasons: map[string]int{dialClassRefused: 1, "quantum": 7}}
+	assert.Equal(t, "refused 1, quantum 7", future.PrefilterDropReasons(),
+		"a class outside the fixed order is appended, never dropped")
+
+	assert.Equal(t, "none", (&WaveReport{}).PrefilterDropReasons(), "nothing dropped → explicit none")
+}
+
+// TestSummaryLineShowsCheapDialMassRefusal: a wave where the cheap dial
+// refused most endpoints and timed out on the rest is visible from the
+// report alone: dropped == candidates, refused and timeout split, zero
+// probed (controller, 2026-12-02: such a wave must read at a glance).
+func TestSummaryLineShowsCheapDialMassRefusal(t *testing.T) {
+	nodes := halvingNodes(t, "mass", 6)
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	timedOut := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	seam := &countingDialer{next: func(_ context.Context, _, address string) (net.Conn, error) {
+		if strings.HasSuffix(address, ":444") {
+			return nil, timedOut
+		}
+		return nil, refused
+	}}
+	// halvingNodes builds unique hosts on one port; shift two of them to the
+	// timeout port so both reasons appear.
+	for i, n := range nodes {
+		if i%3 == 0 {
+			n.Port = 444
+		}
+	}
+	wave := prefilterWave(t, nodes, seam.dial, "")
+	assert.Equal(t, 6, wave.report.PrefilterDropped)
+	assert.Equal(t, 4, wave.report.PrefilterReasons[dialClassRefused])
+	assert.Equal(t, 2, wave.report.PrefilterReasons[dialClassTimeout])
+	assert.Zero(t, wave.report.Probed)
+	assert.Equal(t, "refused 4, timeout 2", wave.report.PrefilterDropReasons())
 }

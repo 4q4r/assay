@@ -1000,13 +1000,17 @@ func runProbe(
 	// the alive ratio is over the REALLY probed nodes, and the pre-filter
 	// drop is named separately so "N/M alive" never counts a cheap-dial
 	// verdict as a probe (owner ruling «А» (f)). The four rows sum to the
-	// candidate count (probe.WaveReport).
+	// candidate count (probe.WaveReport). The cheap-dial drop carries its
+	// per-reason split on the same line (controller, 2026-12-02): a wave
+	// where the dial refused nearly every candidate must be visible at a
+	// glance from this one line.
 	outf(cmd.OutOrStdout(),
 		"probe complete: %d/%d alive — really probed %d of %d candidates; "+
-			"pre-filter-dropped %d (failed verdict, never probed); "+
+			"pre-filter-dropped %d (%s; failed verdict, never probed); "+
 			"carried over without a verdict %d; skipped %d → %s\n",
 		report.ProbedAlive, report.Probed, report.Probed, report.Candidates,
-		report.PrefilterDropped, report.CarriedOver,
+		report.PrefilterDropped, report.PrefilterDropReasons(),
+		report.CarriedOver,
 		report.SkippedFresh+report.SkippedKnownAlive, p.probeResults)
 	return nil
 }

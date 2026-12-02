@@ -3,6 +3,8 @@ package probe
 import (
 	"context"
 	"errors"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -127,6 +129,7 @@ type WaveReport struct {
 	SkippedFresh      int            // skip_fresh_within: fresh PASS kept, not probed
 	SkippedKnownAlive int            // known-alive inside its TTL: not probed
 	PrefilterDropped  int            // pre-filter verdicts: failed, never probed
+	PrefilterReasons  map[string]int // pre-filter verdicts per drop reason (refused, timeout, dns, unreachable, …)
 	Probed            int            // real probe verdicts (alive or dead)
 	ProbedAlive       int            // real probe verdicts that passed
 	CarriedOver       int            // no verdict (infrastructure); see CarryClasses
@@ -146,6 +149,35 @@ func (r *WaveReport) carry(opts Options, nr NoFreshResult) []store.ProbeResult {
 		return nil
 	}
 	return []store.ProbeResult{rec}
+}
+
+// PrefilterDropReasons renders the per-reason split of the pre-filter
+// verdicts for the wave summary line: every dial class in the fixed order,
+// only those with a non-zero count, "<reason> <n>" joined by ", " — so a
+// wave where the cheap dial refused nearly everything reads
+// "pre-filter-dropped 38483 (refused 38483, timeout 19; failed verdict,
+// never probed)" at a glance, and "none" when nothing was dropped.
+func (r *WaveReport) PrefilterDropReasons() string {
+	parts := make([]string, 0, len(r.PrefilterReasons))
+	for _, class := range dialClassOrder {
+		if n := r.PrefilterReasons[class]; n > 0 {
+			parts = append(parts, class+" "+strconv.Itoa(n))
+		}
+	}
+	// A class outside the fixed order (a future dial class) must never be
+	// lost from the line: append it after the known ones, in sorted order.
+	var extra []string
+	for class, n := range r.PrefilterReasons {
+		if n > 0 && !slices.Contains(dialClassOrder, class) {
+			extra = append(extra, class+" "+strconv.Itoa(n))
+		}
+	}
+	sort.Strings(extra)
+	parts = append(parts, extra...)
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // carryLine is THE per-wave carry-over report: how many nodes carried over
@@ -190,7 +222,10 @@ func settleWave(
 	now time.Time,
 ) ([]store.ProbeResult, *WaveReport) {
 	report := opts.report()
-	*report = WaveReport{Candidates: len(nodes), CarryClasses: make(map[string]int, len(carryClassOrder))}
+	*report = WaveReport{
+		Candidates: len(nodes), CarryClasses: make(map[string]int, len(carryClassOrder)),
+		PrefilterReasons: make(map[string]int, len(dialClassOrder)),
+	}
 	out := make([]store.ProbeResult, 0, len(nodes))
 	for _, n := range nodes {
 		switch {
@@ -207,6 +242,7 @@ func settleWave(
 			// index is stale and it has no outcome slot.
 			out = append(out, prefilterVerdict(n.Key, job.host, job.dropReason, now))
 			report.PrefilterDropped++
+			report.PrefilterReasons[job.dropReason]++
 			continue
 		}
 		o := outcomes[job.order]

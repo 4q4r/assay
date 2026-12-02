@@ -191,6 +191,7 @@ func TestWaveReportAccountsEveryNode(t *testing.T) {
 		SkippedFresh:      1,
 		SkippedKnownAlive: 1,
 		PrefilterDropped:  1,
+		PrefilterReasons:  map[string]int{dialClassRefused: 1},
 		Probed:            1,
 		ProbedAlive:       1,
 		CarriedOver:       2,

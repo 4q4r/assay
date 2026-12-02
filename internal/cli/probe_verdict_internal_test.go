@@ -256,23 +256,30 @@ func equalJSON(a, b any) bool {
 
 var rulingACompleteLine = regexp.MustCompile(
 	`(?m)^probe complete: (\d+)/(\d+) alive — really probed (\d+) of (\d+) candidates; ` +
-		`pre-filter-dropped (\d+) \(failed verdict, never probed\); ` +
+		`pre-filter-dropped (\d+) \((.*); failed verdict, never probed\); ` +
 		`carried over without a verdict (\d+); skipped (\d+) → (.+)$`)
 
-// requireCompleteLine pins the wave summary line (ruling (f)): the alive
-// ratio counts really-probed nodes only and the pre-filter drop is a
-// separate, explicit number.
-func requireCompleteLine(t *testing.T, out string, alive, probed, candidates, dropped, carried, skipped int) {
+// requireCompleteLine pins the wave summary line (ruling (f), plus the
+// controller's 2026-12-02 addition): the alive ratio counts really-probed
+// nodes only, the pre-filter drop is a separate, explicit number, and the
+// cheap-dial drop carries its per-reason split on the SAME line, so a mass
+// refusal wave reads at a glance. reasons is the expected split text
+// ("refused 1", or "none" when nothing was dropped).
+func requireCompleteLine(
+	t *testing.T, out string, alive, probed, candidates, dropped, carried, skipped int, reasons string,
+) {
 	t.Helper()
 	m := rulingACompleteLine.FindStringSubmatch(out)
 	require.NotNil(t, m, "probe complete line missing; output:\n%s", out)
-	got := make([]int, 0, 7)
-	for _, g := range m[1:8] {
+	numGroups := []string{m[1], m[2], m[3], m[4], m[5], m[7], m[8]}
+	got := make([]int, 0, len(numGroups))
+	for _, g := range numGroups {
 		n, err := strconv.Atoi(g)
 		require.NoError(t, err)
 		got = append(got, n)
 	}
 	assert.Equal(t, []int{alive, probed, probed, candidates, dropped, carried, skipped}, got)
+	assert.Equal(t, reasons, m[6], "the per-reason split of the cheap-dial drop")
 	assert.Equal(t, probed+dropped+carried+skipped, candidates,
 		"the four rows sum to the candidate count")
 }
@@ -308,8 +315,8 @@ func TestPrefilterVerdictFollowsProbeFailurePath(t *testing.T) {
 
 	out := f.wave(t)
 
-	// (f) the summary line.
-	requireCompleteLine(t, out, 0, 1, 4, 1, 0, 2)
+	// (f) the summary line, with the cheap-dial drop reason on the same line.
+	requireCompleteLine(t, out, 0, 1, 4, 1, 0, 2, "refused 1")
 	assert.Contains(t, out, "probe carry-over: 0 nodes carried over without a verdict "+
 		"(no real probe outcome this wave; stored state unchanged): no-port 0, instance-boot 0, wave-ended 0")
 
@@ -436,7 +443,7 @@ func TestCarryOverNoPortKeepsNodeSelectable(t *testing.T) {
 
 	out := f.wave(t)
 
-	requireCompleteLine(t, out, 0, 0, 1, 0, 1, 0)
+	requireCompleteLine(t, out, 0, 0, 1, 0, 1, 0, "none")
 	assert.Contains(t, out, "probe carry-over: 1 nodes carried over without a verdict "+
 		"(no real probe outcome this wave; stored state unchanged): no-port 1, instance-boot 0, wave-ended 0")
 	assert.Contains(t, out, "[probe].instance_port_band", "the remedy is named")

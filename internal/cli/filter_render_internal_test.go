@@ -129,7 +129,7 @@ func TestProbeWaveNeverHalvesOnRenderRefusal(t *testing.T) {
 	assert.NotContains(t, wave, "adaptive halving")
 	assert.NotContains(t, wave, "halving floor")
 	assert.Contains(t, wave, "probe complete: 0/3 alive — really probed 3 of 3 candidates; "+
-		"pre-filter-dropped 0 (failed verdict, never probed); carried over without a verdict 0; skipped 0",
+		"pre-filter-dropped 0 (none; failed verdict, never probed); carried over without a verdict 0; skipped 0",
 		"every filtered candidate is really probed")
 
 	// Contrast: the unfiltered parse output through the same factory.
