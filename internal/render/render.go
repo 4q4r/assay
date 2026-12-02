@@ -15,7 +15,6 @@ package render
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -1237,7 +1236,7 @@ func buildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []str
 	for k := range n.Params {
 		if !consumed[k] {
 			if materialParams[k] {
-				return nil, nil, fmt.Errorf(
+				return nil, nil, refuse(RefusalMaterialParam,
 					"render: outbound %s (%s): link param %q=%q is not renderable for security=%q network=%q "+
 						"and changes transport behavior — refusing the silent drop (L9)",
 					tag, n.Host, k, n.Params[k], stream["security"], stream["network"])
@@ -1262,6 +1261,60 @@ func buildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []str
 // outbound tag; no pool/proxy namespace applies to throwaway instances).
 func BuildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []string, error) {
 	return buildOutbound(n, tag, cfg)
+}
+
+// RefusalClass names why the renderer refused a link. A refusal means the
+// link cannot be expressed by this core without silently changing the wire:
+// the builder fails loud instead of dropping the param. The class is the
+// per-reason breakdown the filter stage reports (owner ruling 2026-11-30,
+// item 2) — read from the type, never matched on the message.
+type RefusalClass string
+
+// The refusal classes, one per builder check that can refuse a link.
+const (
+	RefusalRealityNetwork  RefusalClass = "reality-network"  // security=reality on a network the core refuses
+	RefusalRealityKey      RefusalClass = "reality-no-pbk"   // reality without a public key
+	RefusalMaterialParam   RefusalClass = "material-param"   // a transport-changing param the builder cannot place
+	RefusalTransportType   RefusalClass = "transport-type"   // type= names a transport this core does not render
+	RefusalTransportOption RefusalClass = "transport-option" // a transport option the core cannot express
+	RefusalMKCP            RefusalClass = "mkcp"             // mKCP header/seed: removed from the core
+	RefusalAuthMaterial    RefusalClass = "auth-material"    // credential material missing or unparsable
+	RefusalEndpoint        RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
+	RefusalScheme          RefusalClass = "scheme"           // a scheme the builder does not render
+)
+
+// RefusalError is the builder's link-content refusal: the class plus the error
+// the builder has always produced. Error() returns that message unchanged,
+// so every existing error-text pin holds; Unwrap exposes the inner error.
+type RefusalError struct {
+	Class RefusalClass
+	Err   error
+}
+
+func (r *RefusalError) Error() string { return r.Err.Error() }
+func (r *RefusalError) Unwrap() error { return r.Err }
+
+// RefusalClass reports the class behind the consumer-defined seam the
+// filter stage reads (it never imports this package).
+func (r *RefusalError) RefusalClass() string { return string(r.Class) }
+
+// refuse builds a typed refusal with the builder's message.
+func refuse(class RefusalClass, format string, args ...any) *RefusalError {
+	return &RefusalError{Class: class, Err: fmt.Errorf(format, args...)}
+}
+
+// ValidateOutbound is the pre-batch validation seam (owner ruling
+// 2026-11-30, item 2): it reports whether the production outbound renderer
+// accepts the node. nil = renderable — non-material warnings are NOT a
+// refusal, a link whose only issue is a drop-report entry passes; a
+// *RefusalError otherwise. It IS the renderer: the same buildOutbound the live
+// config, the temp instances and the probe batches call, never a second
+// implementation. The hardening knobs cannot refuse a link (they only fill
+// sockopt and fingerprint values), so the verdict is knob-independent; cfg
+// is taken so a call site passes the very knobs its batches will use.
+func ValidateOutbound(n *model.Node, cfg Config) error {
+	_, _, err := buildOutbound(n, "link", cfg)
+	return err
 }
 
 // protocolName maps the link scheme onto the xray outbound protocol name
@@ -1298,7 +1351,7 @@ func buildStreamSettings(n *model.Node, consumed map[string]bool, cfg Config) (m
 	}
 	security := securityOf(n, consumed)
 	if security == "reality" && !realityNetworks[network] {
-		return nil, fmt.Errorf(
+		return nil, refuse(RefusalRealityNetwork,
 			"render: outbound with security=reality requires network tcp/xhttp/grpc (core restriction), got %q — "+
 				"the param cannot render, refusing the silent drop (L9)", network)
 	}
@@ -1387,7 +1440,7 @@ func buildRealitySettings(p map[string]string, consumed map[string]bool, fingerp
 		rs["serverName"] = v
 	}
 	if p["pbk"] == "" {
-		return nil, errors.New("render: reality node has no pbk (auth material missing)")
+		return nil, refuse(RefusalRealityKey, "render: reality node has no pbk (auth material missing)")
 	}
 	consumed["pbk"] = true
 	rs["publicKey"] = p["pbk"]
@@ -1449,7 +1502,7 @@ func applyTCPSettings(stream map[string]any, p map[string]string, consumed map[s
 		consumed["path"] = true
 		return nil
 	default:
-		return fmt.Errorf(
+		return refuse(RefusalTransportOption,
 			"render: tcp header type %q is not renderable (xray supports none|http) — "+
 				"refusing the silent drop of param headerType=%q (L9)", headerType, p["headerType"])
 	}
@@ -1472,7 +1525,7 @@ func applyWSSettings(stream map[string]any, p map[string]string, consumed map[st
 	if v := p["ehs"]; v != "" {
 		consumed["ehs"] = true
 		if v != wsEarlyDataHeader {
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: ws earlyDataHeaderName %q is not renderable — the xray websocket transport always uses "+
 					"the fixed %q header (no config field); a different value would change semantics, refusing (L9)",
 				v, wsEarlyDataHeader)
@@ -1505,7 +1558,7 @@ func applyHTTPUpgradeSettings(stream map[string]any, p map[string]string, consum
 	if v := p["ehs"]; v != "" {
 		consumed["ehs"] = true
 		if v != wsEarlyDataHeader {
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: httpupgrade earlyDataHeaderName %q is not renderable — the core always uses %q; refusing (L9)",
 				v, wsEarlyDataHeader)
 		}
@@ -1535,7 +1588,7 @@ func applyGRPCSettings(stream map[string]any, p map[string]string, consumed map[
 			// gun is the default (multiMode=false) — the datum renders as the
 			// absence of multiMode.
 		default:
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: grpc mode %q is not renderable (xray grpc modes: gun|multi) — refusing the silent drop (L9)", v)
 		}
 	}
@@ -1554,7 +1607,7 @@ func applyGRPCSettings(stream map[string]any, p map[string]string, consumed map[
 func applyKCPSettings(p map[string]string, _ map[string]bool) error {
 	for _, k := range []string{"seed", "headerType"} {
 		if v := p[k]; v != "" {
-			return fmt.Errorf(
+			return refuse(RefusalMKCP,
 				"render: mKCP param %s=%q is not renderable — the feature was removed from xray 26.3.27 "+
 					"(migrated to finalmask/udp header-* & mkcp-original & mkcp-aes128gcm), refusing the silent drop (L9)",
 				k, v)
@@ -1606,7 +1659,7 @@ func buildDialSettings(n *model.Node, consumed map[string]bool) (map[string]any,
 	case "hysteria2":
 		return buildHysteria2Dial(n)
 	default:
-		return nil, fmt.Errorf("render: unsupported scheme %q", n.Scheme)
+		return nil, refuse(RefusalScheme, "render: unsupported scheme %q", n.Scheme)
 	}
 }
 
@@ -1618,7 +1671,7 @@ func buildDialSettings(n *model.Node, consumed map[string]bool) (map[string]any,
 // probed 2026-10-28: SIGSEGV) — the renderer refuses loud instead.
 func buildHysteria2Dial(n *model.Node) (map[string]any, error) {
 	if n.Host == "" {
-		return nil, errors.New(
+		return nil, refuse(RefusalEndpoint,
 			"render: hysteria2 outbound has an empty host — refusing: the core's own builder panics on a nil address (L9)")
 	}
 	return map[string]any{"version": 2, keyAddress: n.Host, keyPort: n.Port}, nil
@@ -1632,7 +1685,7 @@ func buildHysteria2Dial(n *model.Node) (map[string]any, error) {
 // empty one fails the render (M-f precedent).
 func buildSSDial(n *model.Node, consumed map[string]bool) (map[string]any, error) {
 	if v := n.Params["plugin"]; v != "" {
-		return nil, fmt.Errorf(
+		return nil, refuse(RefusalTransportOption,
 			"render: shadowsocks outbound %s: link param %q=%q is not renderable — the xray 26.3.27 "+
 				"shadowsocks outbound has no SIP003 plugin support (no plugin/pluginOpts config fields), "+
 				"and dropping the plugin would silently change the transport; refusing (L9)", n.Host, "plugin", v)
@@ -1642,7 +1695,7 @@ func buildSSDial(n *model.Node, consumed map[string]bool) (map[string]any, error
 	password := n.Params["password"]
 	consumed["password"] = true
 	if method == "" || password == "" {
-		return nil, fmt.Errorf(
+		return nil, refuse(RefusalAuthMaterial,
 			"render: shadowsocks outbound %s: method/password missing from the link record — "+
 				"auth material, refusing to render an empty credential (L9)", n.Host)
 	}
@@ -1684,7 +1737,7 @@ func buildVMESSDial(n *model.Node, consumed map[string]bool) (map[string]any, er
 			// the render loud (L9) — silently rendering alterId 0 would break
 			// the handshake in the field. Consumed only on success, so an
 			// unplaced aid can never vanish from the reporting path.
-			return nil, fmt.Errorf(
+			return nil, refuse(RefusalAuthMaterial,
 				"render: vmess outbound %s: link param %q=%q is not a number — refusing silent alterId 0 (L9)",
 				n.Host, "aid", v)
 		}
@@ -1722,11 +1775,11 @@ func networkOf(n *model.Node, consumed map[string]bool) (string, error) {
 	canonical, ok := networkAliases[strings.ToLower(raw)]
 	if !ok {
 		if reason, removed := removedNetworks[strings.ToLower(raw)]; removed {
-			return "", fmt.Errorf(
+			return "", refuse(RefusalTransportType,
 				"render: outbound (host %s): link param type=%q is not renderable — %s, "+
 					"refusing the silent drop (L9)", n.Host, raw, reason)
 		}
-		return "", fmt.Errorf(
+		return "", refuse(RefusalTransportType,
 			"render: outbound %s: link param type=%q names a transport the renderer does not support "+
 				"(supported: tcp/raw, ws/websocket, httpupgrade, grpc, kcp/mkcp, xhttp/splithttp) — refusing (L9)",
 			n.Host, raw)

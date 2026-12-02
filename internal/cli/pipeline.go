@@ -636,15 +636,38 @@ func runFilter(cmd *cobra.Command, cfg *config.Config, sourceCapFlag int) error 
 	if sourceCap > 0 {
 		opts = append(opts, filter.WithSourceCap(sourceCap))
 	}
+	// Unrenderable links are dropped HERE, before any batching (owner
+	// ruling 2026-11-30, item 2): the production outbound renderer in
+	// validation mode, with the very knobs the probe batches render with.
+	// Such a link used to fail its whole batch at boot and drive the
+	// halving ladder to the floor (14% of the never-probed verdicts in the
+	// 2026-11-30 journal).
+	knobs := probeRenderKnobs(cfg)
+	opts = append(opts, filter.WithRenderCheck(func(n *model.Node) error {
+		return render.ValidateOutbound(n, knobs)
+	}))
 	kept, dropped := filter.Run(nodes, opts...)
 	if err := store.WriteNodes(p.filtered, kept); err != nil {
 		return err
 	}
 	reasons := map[string]int{}
+	unrenderable := map[string]int{}
 	for _, d := range dropped {
-		reasons[classifyDrop(d.Reason)]++
+		class := d.Class
+		if class == "" {
+			class = classifyDrop(d.Reason)
+		}
+		reasons[class]++
+		if class == filter.ClassUnrenderable {
+			unrenderable[d.Detail]++
+		}
 	}
-	outf(cmd.OutOrStdout(), "filter complete: %d kept, %d dropped %v → %s\n", len(kept), len(dropped), reasons, p.filtered)
+	breakdown := ""
+	if len(unrenderable) > 0 {
+		breakdown = fmt.Sprintf(" (%s: %v)", filter.ClassUnrenderable, unrenderable)
+	}
+	outf(cmd.OutOrStdout(), "filter complete: %d kept, %d dropped %v%s → %s\n",
+		len(kept), len(dropped), reasons, breakdown, p.filtered)
 	return nil
 }
 
@@ -716,17 +739,25 @@ func probeOptions(cfg *config.Config, speedtestFlag bool) probe.Options {
 	}
 }
 
+// probeRenderKnobs is the ONE render knob set of the probe stage: the batch
+// factory renders with it and the filter stage validates with it, so a link
+// the filter accepts is exactly a link the batch factory can render.
+func probeRenderKnobs(cfg *config.Config) render.Config {
+	return render.Config{
+		TCPMaxSeg:      cfg.Render.TCPMaxSeg,
+		TLSFingerprint: cfg.Render.TLSFingerprint,
+	}
+}
+
 func newProbeBatchFactory(cfg *config.Config, p paths) probe.BatchFactory {
 	// Render-once per wave (allocation audit M6/F9): the halving recursion
 	// re-invokes this factory per retry chunk; the cache reuses each node's
 	// outbound definition across those invocations (knobs are wave-
 	// constant; StartTempXrayBatch re-tags per position on its own clone).
 	cache := newBatchOutboundCache()
+	knobs := probeRenderKnobs(cfg)
 	return probe.BatchFactory(func(ctx context.Context, nodes []*model.Node) (probe.BatchSocksInstance, error) {
-		outbounds, err := buildBatchOutbounds(render.Config{
-			TCPMaxSeg:      cfg.Render.TCPMaxSeg,
-			TLSFingerprint: cfg.Render.TLSFingerprint,
-		}, cache, nodes)
+		outbounds, err := buildBatchOutbounds(knobs, cache, nodes)
 		if err != nil {
 			return nil, err
 		}

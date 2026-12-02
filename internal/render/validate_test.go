@@ -1,0 +1,189 @@
+package render_test
+
+// Pre-batch validation (owner ruling 2026-11-30, item 2): a link the
+// production outbound renderer refuses must be dropped BEFORE batching, at
+// the filter stage, counted with a per-reason breakdown, and never reach a
+// batch. The renderer therefore names its link-content refusals with a
+// typed class (render.RefusalError), and ValidateOutbound is the validation-mode
+// entry point into the SAME builder — a second implementation would drift.
+
+import (
+	"testing"
+
+	"assay/internal/model"
+	"assay/internal/render"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const validatePBK = "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M"
+
+// refusalFixture is one link the production renderer refuses.
+type refusalFixture struct {
+	name   string
+	scheme string
+	host   string
+	params map[string]string
+	class  render.RefusalClass
+}
+
+func refusalFixtures() []refusalFixture {
+	return []refusalFixture{
+		{
+			"reality on ws", "vless", "n.example.com",
+			map[string]string{"type": "ws", "security": "reality", "sni": "donor.example", "pbk": validatePBK, "sid": "b1"},
+			render.RefusalRealityNetwork,
+		},
+		{
+			"reality on httpupgrade", "vless", "n.example.com",
+			map[string]string{"type": "httpupgrade", "security": "reality", "sni": "donor.example", "pbk": validatePBK, "sid": "b1"},
+			render.RefusalRealityNetwork,
+		},
+		{
+			"reality without pbk", "vless", "n.example.com",
+			map[string]string{"type": "tcp", "security": "reality", "sni": "donor.example", "sid": "b1"},
+			render.RefusalRealityKey,
+		},
+		{
+			"removed transport type=http", "vless", "n.example.com",
+			map[string]string{"type": "http", "path": "/p", "security": "tls"},
+			render.RefusalTransportType,
+		},
+		{
+			"unsupported transport type=quic", "vless", "n.example.com",
+			map[string]string{"type": "quic", "security": "tls"},
+			render.RefusalTransportType,
+		},
+		{
+			"mKCP seed (removed feature)", "vless", "n.example.com",
+			map[string]string{"type": "kcp", "security": "none", "seed": "s3cret"},
+			render.RefusalMKCP,
+		},
+		{
+			"mKCP headerType (removed feature)", "vless", "n.example.com",
+			map[string]string{"type": "kcp", "security": "none", "headerType": "srtp"},
+			render.RefusalMKCP,
+		},
+		{
+			"material param: hysteria2 obfs", "hysteria2", "n.example.com",
+			map[string]string{"sni": "hy.example", "obfs": "salamander"},
+			render.RefusalMaterialParam,
+		},
+		{
+			"material param: xhttp extra is not an object", "vless", "n.example.com",
+			map[string]string{"type": "xhttp", "mode": "auto", "extra": "not-json", "security": "tls"},
+			render.RefusalMaterialParam,
+		},
+		{
+			"material param: ed on a tcp transport", "vless", "n.example.com",
+			map[string]string{"type": "tcp", "security": "tls", "ed": "2048"},
+			render.RefusalMaterialParam,
+		},
+		{
+			"transport option: tcp headerType", "vless", "n.example.com",
+			map[string]string{"type": "tcp", "security": "tls", "headerType": "stupid"},
+			render.RefusalTransportOption,
+		},
+		{
+			"transport option: ws earlyDataHeaderName", "trojan", "n.example.com",
+			map[string]string{"type": "ws", "path": "/tj", "ehs": "X-Custom-Ed", "security": "tls"},
+			render.RefusalTransportOption,
+		},
+		{
+			"transport option: grpc mode", "vless", "n.example.com",
+			map[string]string{"type": "grpc", "serviceName": "svc", "mode": "raw", "security": "tls"},
+			render.RefusalTransportOption,
+		},
+		{
+			"transport option: httpupgrade earlyDataHeaderName", "vless", "n.example.com",
+			map[string]string{"type": "httpupgrade", "path": "/up", "ehs": "X-Custom", "security": "tls"},
+			render.RefusalTransportOption,
+		},
+		{
+			"auth material: shadowsocks method missing", "ss", "n.example.com",
+			map[string]string{"type": "tcp", "password": "pw", "security": "tls"},
+			render.RefusalAuthMaterial,
+		},
+		{
+			"transport option: shadowsocks SIP003 plugin", "ss", "n.example.com",
+			map[string]string{"type": "tcp", "method": "aes-128-gcm", "password": "pw", "plugin": "obfs-local", "security": "tls"},
+			render.RefusalTransportOption,
+		},
+		{
+			"auth material: vmess aid not a number", "vmess", "n.example.com",
+			map[string]string{"type": "tcp", "aid": "x", "security": "tls"},
+			render.RefusalAuthMaterial,
+		},
+		{
+			"endpoint: hysteria2 empty host", "hysteria2", "",
+			map[string]string{"sni": "hy.example"},
+			render.RefusalEndpoint,
+		},
+		{
+			"scheme: unsupported", "tuic", "n.example.com",
+			map[string]string{"security": "tls"},
+			render.RefusalScheme,
+		},
+	}
+}
+
+// TestRefusalIsTypedPerClass: every link-content refusal of the production
+// builder is a *render.RefusalError carrying its class; the message is the same
+// text the builder always produced (the existing error-text pins).
+func TestRefusalIsTypedPerClass(t *testing.T) {
+	for _, fx := range refusalFixtures() {
+		t.Run(fx.name, func(t *testing.T) {
+			n := model.NewNode("s", fx.scheme, "uuid-1", fx.host, 443, fx.params)
+			_, _, err := render.BuildOutbound(n, "probe-out-0", transportKnobs())
+			require.Error(t, err, "the builder must refuse this link")
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref, "the refusal is typed, not a bare error")
+			assert.Equal(t, fx.class, ref.Class)
+			assert.Equal(t, err.Error(), ref.Err.Error(), "Error() is the builder's own message, unchanged")
+		})
+	}
+}
+
+// TestValidateOutboundAgreesWithRenderer: validation mode IS the renderer —
+// it refuses exactly what BuildOutbound refuses (same class, same message)
+// and accepts everything the builder accepts, including links whose only
+// issue is non-material warnings.
+func TestValidateOutboundAgreesWithRenderer(t *testing.T) {
+	for _, fx := range refusalFixtures() {
+		n := model.NewNode("s", fx.scheme, "uuid-1", fx.host, 443, fx.params)
+		// Validation renders under its own tag ("link"): the message is the
+		// builder's, tag included.
+		_, _, buildErr := render.BuildOutbound(n, "link", transportKnobs())
+		verdict := render.ValidateOutbound(n, transportKnobs())
+		require.Error(t, verdict, "%s: refused", fx.name)
+		var ref *render.RefusalError
+		require.ErrorAs(t, verdict, &ref)
+		assert.Equal(t, fx.class, ref.Class)
+		assert.Equal(t, buildErr.Error(), verdict.Error(), "%s: same message as the builder", fx.name)
+	}
+
+	// Every supported transport variant renders and validates clean.
+	for _, v := range transportVariants() {
+		n, _ := mkTransportNode("pool-nl-01", v.scheme, "n1.example.com", 443, v.params)
+		_, _, buildErr := render.BuildOutbound(n, "pool-nl-01", transportKnobs())
+		require.NoError(t, buildErr, "variant %s renders", v.name)
+		assert.NoError(t, render.ValidateOutbound(n, transportKnobs()), "variant %s validates", v.name)
+	}
+
+	// Warnings only (non-material params the renderer cannot place) are NOT
+	// a refusal: the link passes validation exactly as it passes the build.
+	warningOnly := []map[string]string{
+		{"type": "tcp", "security": "tls", "allowInsecure": "1"}, // removed capability: drop-report entry
+		{"type": "tcp", "security": "none", "fp": "chrome"},      // fingerprint only applies to tls/reality streams
+		{"type": "tcp", "security": "tls", "unknownParam": "x"},  // never placed: drop-report entry
+	}
+	for _, params := range warningOnly {
+		n, _ := mkTransportNode("pool-nl-01", "vless", "n1.example.com", 443, params)
+		_, dropped, buildErr := render.BuildOutbound(n, "pool-nl-01", transportKnobs())
+		require.NoError(t, buildErr)
+		require.NotEmpty(t, dropped, "fixture sanity: the link carries a warning")
+		assert.NoError(t, render.ValidateOutbound(n, transportKnobs()),
+			"a link with only non-material warnings is not dropped: %v", params)
+	}
+}
