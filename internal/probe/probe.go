@@ -82,6 +82,9 @@ type Options struct {
 	// dialer is the test seam for the pre-filter's TCP dials (nil =
 	// net.Dialer; production leaves it nil).
 	dialer dialFunc
+	// portBandSize is the test seam for port-aware batch formation (nil =
+	// checker.PortBandSize(); production leaves it nil).
+	portBandSize func() int
 
 	// Heartbeat is the per-item progress hook the daemon's self-watchdog
 	// feeds (ADDENDUM §1): invoked once per completed probe batch and per
@@ -233,11 +236,18 @@ func RunWithBatchFactory(
 
 	var outcomes []*outcome
 	if batchFactory != nil && len(ordered) > 0 {
-		batchSize := opts.BatchSize
-		if batchSize <= 0 {
-			batchSize = 1000 // default batch size (config.DefaultProbeBatchSize, big-batch model)
+		configured := opts.BatchSize
+		if configured <= 0 {
+			configured = defaultBatchSize
 		}
+		batchSize, band, threads, clamped := effectiveBatchSize(opts, configured)
+		batches := (len(ordered) + batchSize - 1) / batchSize
+		progressf(opts.Progress, "%s", formationLine(configured, batchSize, band, threads, batches, clamped))
+		waitBefore := checker.PortWaitSnapshot()
 		outcomes = runBatchJobs(ctx, batchFactory, ordered, opts, batchSize)
+		if line := portWaitLine(waitBefore, checker.PortWaitSnapshot()); line != "" {
+			progressf(opts.Progress, "%s", line)
+		}
 	} else {
 		outcomes = runJobs(ctx, f, ordered, opts)
 	}
@@ -521,7 +531,7 @@ func runBatchJobOnce(ctx context.Context, bf BatchFactory, jobs []*probeJob, opt
 	// This avoids the sequential bottleneck: batchSize=10 * 3 attempts * 10s = 300s serial.
 	batchConcurrency := opts.BatchConcurrency
 	if batchConcurrency <= 0 {
-		batchConcurrency = 10 // default batch concurrency
+		batchConcurrency = defaultBatchConcurrency
 	}
 	if batchConcurrency > len(jobs) {
 		batchConcurrency = len(jobs)

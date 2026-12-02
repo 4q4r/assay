@@ -39,6 +39,7 @@ const (
 	checkFakeModeExit       = "exit"        // exit(1) instantly during boot (C1 geometry)
 	checkFakeModeExitStderr = "exit_stderr" // exit(1) with stderr message
 	checkFakeModeServe      = "serve"       // bind the config's socks port, serve socks5
+	checkFakeModeServeAll   = "serve_all"   // bind EVERY inbound port (multi-outbound batch boots)
 )
 
 // TestMain doubles as the fake-xray entrypoint: when the test binary is
@@ -54,6 +55,9 @@ func TestMain(m *testing.M) {
 	case checkFakeModeServe:
 		runCheckFakeServe()
 		return // killed by the exact-PID Close; never fall through to tests
+	case checkFakeModeServeAll:
+		runCheckFakeServeAll()
+		return
 	}
 	// The suite's temp instances boot OUTSIDE the production 18xxx band —
 	// the live watch daemon churns that band hourly and a full -race run
@@ -88,27 +92,6 @@ func TestSetPortBandRejectsInvalidAndPreserves(t *testing.T) {
 	require.NoError(t, SetPortBand(28000, 28000))
 	assert.Equal(t, 28000, instancePortMin)
 	assert.Equal(t, 28000, instancePortMax)
-}
-
-// TestFreeInstancePortExhaustedNamesBand: a band whose every port refuses
-// to bind fails with the ErrPortBandExhausted sentinel carrying the band —
-// the loud, named failure the halving ladder and the operator diagnose on
-// (the live failure mode printed 704 bare "no free port" lines in one
-// window with no remedy named).
-func TestFreeInstancePortExhaustedNamesBand(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
-	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, SetPortBand(port, port))
-	t.Cleanup(func() { _ = SetPortBand(testPortBandMin, testPortBandMax) })
-
-	_, err = freeInstancePort(context.Background(), nil)
-	require.Error(t, err)
-	require.ErrorIs(t, err, ErrPortBandExhausted)
-	assert.Contains(t, err.Error(), fmt.Sprintf("[%d,%d]", port, port),
-		"the exhaustion error names the band it scanned")
 }
 
 // testPortBand is the suite's DISJOINT temp-instance scan band — disjoint
@@ -184,6 +167,57 @@ func runCheckFakeServe() {
 		}
 		go func() { _ = serveFakeSocks(conn, dead, site) }()
 	}
+}
+
+// runCheckFakeServeAll is `serve` for MULTI-inbound configs: it binds EVERY
+// inbound port of the config (a real xray binds them all; a collision on any
+// of them is a boot death, exit 1 like the real binary) and serves the same
+// socks5 loop on each — the reservation-ledger tests boot real
+// multi-outbound batches through it.
+func runCheckFakeServeAll() {
+	testproc.WatchParent()
+	cfgPath := ""
+	for i, a := range os.Args {
+		if a == "-c" && i+1 < len(os.Args) {
+			cfgPath = os.Args[i+1]
+		}
+	}
+	if cfgPath == "" {
+		os.Exit(2)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Port int `json:"port"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.Inbounds) == 0 {
+		os.Exit(2)
+	}
+	listeners := make([]net.Listener, 0, len(cfg.Inbounds))
+	for _, in := range cfg.Inbounds {
+		ln, lerr := (&net.ListenConfig{}).Listen(context.Background(), "tcp",
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(in.Port)))
+		if lerr != nil {
+			os.Exit(1) // bind collision: die like a real xray would
+		}
+		listeners = append(listeners, ln)
+	}
+	for _, ln := range listeners {
+		go func(ln net.Listener) {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() { _ = serveFakeSocks(conn, false, "") }()
+			}
+		}(ln)
+	}
+	select {} // serves until the parent kills it by its exact PID
 }
 
 // serveFakeSocks handles one socks5 client: greeting (no auth), CONNECT,
@@ -699,88 +733,6 @@ func TestStartTempXrayStripsProxyEnv(t *testing.T) {
 	entries, rerr := os.ReadDir(workDir)
 	require.NoError(t, rerr)
 	assert.Empty(t, entries)
-}
-
-// I1c: the port scan must skip occupied ports — a foreign listener on a
-// port (any process, not just our fakes) forces the next candidate — and
-// fail loud when the whole range is exhausted.
-func TestFreeInstancePortSkipsOccupiedAndFailsLoud(t *testing.T) {
-	ctx := context.Background()
-
-	// The scan starts at the bottom of the range when that port is actually
-	// free (skipped under a foreign holder — the skip assertions pin the rest).
-	if ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(instancePortMin))); err == nil {
-		require.NoError(t, ln.Close())
-		first, ferr := freeInstancePort(ctx, nil)
-		require.NoError(t, ferr)
-		assert.Equal(t, instancePortMin, first, "a free range hands out its lowest port")
-	}
-
-	// Occupy the first two range ports (foreign holders count too).
-	occupied := map[int]bool{}
-	var listeners []net.Listener
-	for p := instancePortMin; p < instancePortMin+2; p++ {
-		if ln, lerr := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p))); lerr == nil {
-			listeners = append(listeners, ln)
-			occupied[p] = true
-		}
-	}
-	defer func() {
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
-	}()
-
-	next, err := freeInstancePort(ctx, nil)
-	require.NoError(t, err)
-	assert.NotContains(t, occupied, next, "occupied ports must be skipped, never handed out")
-	assert.GreaterOrEqual(t, next, instancePortMin)
-	assert.LessOrEqual(t, next, instancePortMax)
-	handCheck, herr := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(next)))
-	require.NoError(t, herr, "a handed-out port must actually be bindable")
-	listeners = append(listeners, handCheck) // stays occupied through the exhaustion step
-
-	// Exhaust the rest of the range: the scan must fail loud, not stall.
-	// Foreign-held ports (anything already bound outside this test) count as
-	// occupied too — the invariant under test is "no bindable port ⇒ loud
-	// error", whatever holds the port.
-	for p := next + 1; p <= instancePortMax; p++ {
-		if ln, lerr := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p))); lerr == nil {
-			listeners = append(listeners, ln)
-		}
-	}
-	_, err = freeInstancePort(ctx, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no free port")
-}
-
-// TestFreeInstancePortNeverReissuesWithinABatch pins the batch-allocation
-// contract: two consecutive scans for ONE batch must never return the same
-// port. The bind-probe closes each candidate before returning, so an
-// unconditioned second scan re-finds the just-released port free and a
-// 2-outbound batch rendered TWO inbounds on ONE port — real xray dies on the
-// second bind (EADDRINUSE) and every multi-outbound batch failed during
-// startup (diag-proved on the flaking boot-death test: every failing boot
-// carried ports=[P P]).
-func TestFreeInstancePortNeverReissuesWithinABatch(t *testing.T) {
-	ctx := context.Background()
-	used := map[int]struct{}{}
-
-	first, ferr := freeInstancePort(ctx, used)
-	require.NoError(t, ferr)
-	used[first] = struct{}{}
-
-	second, serr := freeInstancePort(ctx, used)
-	require.NoError(t, serr)
-	assert.NotEqual(t, first, second,
-		"consecutive allocations for one batch must hand out distinct ports — "+
-			"a duplicate inbound port kills the real core at bind time")
-	used[second] = struct{}{}
-
-	third, terr := freeInstancePort(ctx, used)
-	require.NoError(t, terr)
-	assert.NotEqual(t, first, third)
-	assert.NotEqual(t, second, third, "the used-set excludes every port the batch already claimed")
 }
 
 // The suite constructs temp instances ONLY inside the disjoint test band —

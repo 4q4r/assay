@@ -48,9 +48,10 @@ import (
 //     post-activation health deterministic and hermetic, and T2's own suite
 //     already covers the healthy-leg machinery with a loopback server.
 const (
-	cliFakeModeEnv   = "ASSAY_CLI_COREFAKE"
-	cliFakeModeServe = "serve"
-	cliFakeGateFail  = "CLI_COREFAKE_GATE_FAIL"
+	cliFakeModeEnv      = "ASSAY_CLI_COREFAKE"
+	cliFakeModeServe    = "serve"
+	cliFakeModeServeAll = "serve_all" // binds EVERY inbound port (for multi-inbound probe batch tests)
+	cliFakeGateFail     = "CLI_COREFAKE_GATE_FAIL"
 	// cliFakeVersionEnv overrides the fake's `version` banner (the status
 	// core block reads the same banner contract xrayupdate.CurrentVersion
 	// parses).
@@ -58,12 +59,16 @@ const (
 )
 
 // TestMain doubles as the fake-core entrypoint: when the test binary is
-// re-executed with ASSAY_CLI_COREFAKE=serve, it plays xray and NEVER runs
-// the tests.
+// re-executed with ASSAY_CLI_COREFAKE=serve or serve_all, it plays xray and
+// NEVER runs the tests.
 func TestMain(m *testing.M) {
-	if os.Getenv(cliFakeModeEnv) == cliFakeModeServe {
-		runCliFakeCore()
+	switch os.Getenv(cliFakeModeEnv) {
+	case cliFakeModeServe:
+		runCliFakeCore(false)
 		return // killed by the manager's exact-PID Stop; never runs the tests
+	case cliFakeModeServeAll:
+		runCliFakeCore(true)
+		return
 	}
 	os.Exit(m.Run())
 }
@@ -72,7 +77,7 @@ func TestMain(m *testing.M) {
 // prints the banner (no -c, no ports — the internal/core fake's contract),
 // `-test` somewhere in argv = the gate; otherwise the long-lived serve
 // child.
-func runCliFakeCore() {
+func runCliFakeCore(bindAll bool) {
 	for _, a := range os.Args {
 		if a == "version" {
 			ver := os.Getenv(cliFakeVersionEnv)
@@ -105,14 +110,15 @@ func runCliFakeCore() {
 			os.Exit(0)
 		}
 	}
-	cliFakeServe(raw)
+	cliFakeServe(raw, bindAll)
 }
 
-// cliFakeServe binds the config's first inbound port (a bind collision dies
+// cliFakeServe binds the config's inbound port(s) (first inbound only when
+// bindAll is false; every inbound when bindAll is true — a bind collision dies
 // exit 1 like a real xray) and serves a socks5 loop until killed. Every
 // CONNECT is refused with reply 0x05 (connection refused) — the always-dead
 // outbound class described above.
-func cliFakeServe(raw []byte) {
+func cliFakeServe(raw []byte, bindAll bool) {
 	// Parent-death containment (termination-audit P2-2): see the checker
 	// fake's identical belt — a hard-killed parent must not leave a serve
 	// child holding the test band.
@@ -125,18 +131,34 @@ func cliFakeServe(raw []byte) {
 	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.Inbounds) == 0 {
 		os.Exit(2)
 	}
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp",
-		net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Inbounds[0].Port)))
-	if err != nil {
-		os.Exit(1)
+	inbounds := cfg.Inbounds[:1]
+	if bindAll {
+		inbounds = cfg.Inbounds
 	}
-	for {
-		conn, err := ln.Accept()
+	listeners := make([]net.Listener, 0, len(inbounds))
+	for _, ib := range inbounds {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp",
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(ib.Port)))
 		if err != nil {
-			return
+			for _, open := range listeners {
+				_ = open.Close()
+			}
+			os.Exit(1)
 		}
-		go func() { _ = cliFakeSocksConn(conn) }()
+		listeners = append(listeners, ln)
 	}
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func() { _ = cliFakeSocksConn(conn) }()
+			}
+		}(ln)
+	}
+	select {}
 }
 
 // cliFakeSocksConn handles one socks5 client: greeting (no auth), then a
@@ -190,6 +212,15 @@ func cliFakeSocksConn(conn net.Conn) error {
 func cliFakeBinary(t *testing.T) string {
 	t.Helper()
 	t.Setenv(cliFakeModeEnv, cliFakeModeServe)
+	return os.Args[0]
+}
+
+// cliFakeBinaryAll puts the test process into multi-inbound fake-core mode so
+// every inbound port of a temp probe batch is really bound (a bind collision
+// exits 1, just like real xray).
+func cliFakeBinaryAll(t *testing.T) string {
+	t.Helper()
+	t.Setenv(cliFakeModeEnv, cliFakeModeServeAll)
 	return os.Args[0]
 }
 

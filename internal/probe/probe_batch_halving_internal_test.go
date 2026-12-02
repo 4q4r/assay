@@ -138,6 +138,7 @@ func TestAdaptiveBatchHalvingRecoversBootFailure(t *testing.T) {
 			opts.BatchConcurrency = 50
 			opts.ExitProbe = falsePtr()
 			opts.Attempts = 1
+			opts.portBandSize = func() int { return 2048 } // band large enough for the 1000/1024-node halving fixtures
 			var log strings.Builder
 			opts.Progress = &log
 
@@ -194,6 +195,7 @@ func TestAdaptiveBatchHalvingFloorCarriesOverWithoutVerdict(t *testing.T) {
 			opts.BatchSize = tt.batch
 			opts.ExitProbe = falsePtr()
 			opts.Attempts = 1
+			opts.portBandSize = func() int { return 2048 } // band large enough for the 1024-node floor ladder
 			var log strings.Builder
 			opts.Progress = &log
 
@@ -352,6 +354,7 @@ func TestBigBatchRunsAsSingleBatch(t *testing.T) {
 			opts.BatchConcurrency = 50
 			opts.ExitProbe = falsePtr()
 			opts.Attempts = 1
+			opts.portBandSize = func() int { return 2048 } // band holds 1000 ports: single-batch upper bound is exercised
 			var log strings.Builder
 			opts.Progress = &log
 
