@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strconv"
 	"sync"
 	"time"
 )
+
+// loopbackIPv4 is reused across bind-tests so take avoids per-port string
+// formatting, IP parsing, and resolver lookups.
+var loopbackIPv4 = net.IPv4(127, 0, 0, 1)
 
 // Port reservation ledger for the temporary instances (owner ruling
 // 2026-11-30, item 3: ports are allocated for the real batch size).
@@ -48,6 +51,7 @@ type PortWaitStats struct {
 type portAllocator struct {
 	mu       sync.Mutex
 	min, max int
+	next     int // rotating scan cursor inside [min, max]
 	// reserved maps every port held by a live temp instance to the time it
 	// was taken (the leak diagnostic names the oldest holder).
 	reserved map[int]time.Time
@@ -59,7 +63,7 @@ type portAllocator struct {
 
 func newPortAllocator(minPort, maxPort int) *portAllocator {
 	return &portAllocator{
-		min: minPort, max: maxPort,
+		min: minPort, max: maxPort, next: minPort,
 		reserved: make(map[int]time.Time),
 		changed:  make(chan struct{}),
 	}
@@ -70,7 +74,7 @@ func newPortAllocator(minPort, maxPort int) *portAllocator {
 func (a *portAllocator) setBand(minPort, maxPort int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.min, a.max = minPort, maxPort
+	a.min, a.max, a.next = minPort, maxPort, minPort
 	a.broadcastLocked()
 }
 
@@ -111,23 +115,19 @@ func (a *portAllocator) release(ports []int) {
 }
 
 type takeResult struct {
-	ports   []int
-	free    int
-	held    int
-	oldest  time.Duration
-	changed <-chan struct{}
-	err     error
+	ports    []int
+	free     int
+	held     int
+	oldest   time.Duration
+	changed  <-chan struct{}
+	shortage bool // true when fewer than n ports were available right now
+	err      error
 }
 
-// take is ONE scan attempt under the mutex: it bind-tests the band's
-// unreserved ports in order and takes up to n of them. It returns the
-// taken ports (exactly n on success), the number of bindable free ports it
-// saw when it could not (a full scan in that case), the ports held by
-// other instances, the oldest holder's age, and the channel to wait on.
-func (a *portAllocator) take(ctx context.Context, n int) takeResult {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	changed := a.changed
+// heldInBandLocked counts reserved ports inside [a.min, a.max] and finds the
+// oldest holder's reservation timestamp. Called ONLY on the shortage slow
+// path so the common fast path never iterates the map.
+func (a *portAllocator) heldInBandLocked() (int, time.Time) {
 	held := 0
 	var oldestAt time.Time
 	for p, at := range a.reserved {
@@ -138,53 +138,105 @@ func (a *portAllocator) take(ctx context.Context, n int) takeResult {
 			}
 		}
 	}
-	if size := a.max - a.min + 1; n > size {
+	return held, oldestAt
+}
+
+// take is ONE scan attempt under the mutex: it bind-tests the band's
+// unreserved ports from the rotating cursor and takes up to n of them. On the
+// common fast path it allocates only the returned port slice — no map
+// iteration, no string/resolver formatting, no error formatting.
+func (a *portAllocator) take(n int) takeResult {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	changed := a.changed
+	size := a.max - a.min + 1
+	if n > size {
+		held, _ := a.heldInBandLocked()
 		return takeResult{
-			held: held, changed: changed,
+			held: held, changed: changed, shortage: true,
 			err: fmt.Errorf(
 				"%w: a batch of %d nodes needs %d ports but the band [%d,%d] has %d — "+
 					"lower [probe].batch_size or widen [probe].instance_port_band",
 				ErrPortBandExhausted, n, n, a.min, a.max, size),
 		}
 	}
-	var lc net.ListenConfig
+	// Fast contention reject: if the band has fewer than n unreserved slots
+	// right now AND in-process holders already hold at least n ports inside
+	// the band, waiting is guaranteed to be transient (free+held >= held >= n)
+	// and scanning or bind-testing sockets under the mutex would only stall
+	// the release path.
+	if size-len(a.reserved) < n {
+		held, oldestAt := a.heldInBandLocked()
+		if size-held < n && held >= n {
+			return takeResult{
+				free: 0, held: held, oldest: time.Since(oldestAt),
+				changed: changed, shortage: true,
+			}
+		}
+	}
 	taken := make([]int, 0, n)
+	addr := net.TCPAddr{IP: loopbackIPv4}
+	p := a.next
+	if p < a.min || p > a.max {
+		p = a.min
+	}
+	for range size {
+		if len(taken) == n {
+			break
+		}
+		if _, isReserved := a.reserved[p]; !isReserved {
+			addr.Port = p
+			ln, lerr := net.ListenTCP("tcp4", &addr)
+			if lerr == nil {
+				_ = ln.Close()
+				taken = append(taken, p)
+			}
+		}
+		p++
+		if p > a.max {
+			p = a.min
+		}
+	}
+	a.next = p
 	now := time.Now()
-	for p := a.min; p <= a.max && len(taken) < n; p++ {
-		if _, isReserved := a.reserved[p]; isReserved {
-			continue
-		}
-		ln, lerr := lc.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
-		if lerr != nil {
-			continue // held by another process (or not bindable): never handed out
-		}
-		_ = ln.Close()
-		taken = append(taken, p)
-	}
 	if len(taken) == n {
-		for _, p := range taken {
-			a.reserved[p] = now
+		for _, port := range taken {
+			a.reserved[port] = now
 		}
-		return takeResult{ports: taken, held: held, changed: changed}
+		return takeResult{ports: taken, changed: changed}
 	}
-	free := len(taken)
+	// Slow path: fewer than n bindable unreserved ports right now.
+	return a.shortageLocked(n, size, len(taken), now, changed)
+}
+
+func (a *portAllocator) shortageLocked(
+	n, size, free int, now time.Time, changed <-chan struct{},
+) takeResult {
+	held, oldestAt := a.heldInBandLocked()
+	if free+held >= n {
+		// Transient contention: reserve will wait on changed, so skip
+		// formatting an error message that would be discarded immediately.
+		return takeResult{
+			free: free, held: held, oldest: now.Sub(oldestAt),
+			changed: changed, shortage: true,
+		}
+	}
 	if oldestAt.IsZero() {
 		return takeResult{
-			free: free, held: held, changed: changed,
+			free: free, held: held, changed: changed, shortage: true,
 			err: fmt.Errorf(
 				"%w: a batch of %d nodes needs %d ports but only %d are bindable and free and no temp "+
 					"instance of this process holds one (band [%d,%d], %d ports) — the rest is held by other "+
 					"processes; free them, widen or repoint [probe].instance_port_band, or lower [probe].batch_size",
-				ErrPortBandExhausted, n, n, free, a.min, a.max, a.max-a.min+1),
+				ErrPortBandExhausted, n, n, free, a.min, a.max, size),
 		}
 	}
 	return takeResult{
-		free: free, held: held, oldest: now.Sub(oldestAt), changed: changed,
+		free: free, held: held, oldest: now.Sub(oldestAt), changed: changed, shortage: true,
 		err: fmt.Errorf(
 			"%w: a batch of %d nodes needs %d ports; %d are bindable and free and %d are held by live temp "+
-				"instances of this process (band [%d,%d]) — the holders release their ports when they close, "+
-				"so a batch that lacks ports WAITS; to stop the contention for good, widen or repoint "+
-				"[probe].instance_port_band",
+				"instances of this process (band [%d,%d]) — the rest is held by other processes; free them, "+
+				"widen or repoint [probe].instance_port_band, or lower [probe].batch_size",
 			ErrPortBandExhausted, n, n, free, held, a.min, a.max),
 	}
 }
@@ -199,18 +251,24 @@ func (a *portAllocator) reserve(ctx context.Context, n int) ([]int, time.Duratio
 	if n <= 0 {
 		return nil, 0, fmt.Errorf("checker: a temp instance needs at least one port (asked for %d)", n)
 	}
-	timer := time.NewTimer(portWaitBound)
-	defer timer.Stop()
-	var waitStart time.Time // set when the first wait begins
-	waited := false
+	var (
+		timer     *time.Timer // allocated lazily on the first wait only
+		waitStart time.Time
+		waited    bool
+	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
 			// The caller is gone: no point scanning or waiting.
 			return nil, waitedFor(waited, waitStart), fmt.Errorf(
 				"checker: waiting for %d instance ports: %w", n, ctx.Err())
 		}
-		res := a.take(ctx, n)
-		if res.err == nil {
+		res := a.take(n)
+		if !res.shortage {
 			wait := waitedFor(waited, waitStart)
 			a.recordWait(waited, wait)
 			return res.ports, wait, nil
@@ -227,6 +285,7 @@ func (a *portAllocator) reserve(ctx context.Context, n int) ([]int, time.Duratio
 		if !waited {
 			waited = true
 			waitStart = time.Now()
+			timer = time.NewTimer(portWaitBound)
 			a.mu.Lock()
 			a.stats.Waits++
 			a.mu.Unlock()
