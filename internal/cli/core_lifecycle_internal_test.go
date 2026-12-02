@@ -174,8 +174,16 @@ func TestCoreAutoUpdateStageRefusesUnderFlock(t *testing.T) {
 // managed core removal paths are exactly the D4 product dirs (bin/xray +
 // share/xray under the data dir) — nothing else in the data dir is touched
 // without --purge (the install-package twin pins the details).
+//
+// The cobra seam resolves the uninstall defaults (~/.config/systemd/user on
+// linux, ~/Library/LaunchAgents on darwin) through os.UserHomeDir, so the
+// home MUST be pinned: with the ambient $HOME this test removed the REAL
+// unit files of whoever ran it.
 func TestInstallUninstallCoreSurfacePinned(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
 	dataDir := filepath.Join(home, "data")
 	managedCoreFixture(t, dataDir)
@@ -185,11 +193,12 @@ func TestInstallUninstallCoreSurfacePinned(t *testing.T) {
 	installExecutor = func() install.Executor { return ex }
 	t.Cleanup(func() { installExecutor = orig })
 
+	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	root := newTestRoot()
 	buf := &strings.Builder{}
 	root.SetOut(buf)
 	root.SetErr(buf)
-	root.SetArgs([]string{"--config", cfgPath, "uninstall"})
+	root.SetArgs([]string{"--config", cfgPath, "uninstall", "--unit-dir", unitDir})
 	require.NoError(t, root.Execute(), "cobra-level uninstall with a config: %s", buf.String())
 
 	_, err := os.Stat(filepath.Join(dataDir, "bin", "xray"))

@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +26,11 @@ import (
 
 	"assay/internal/config"
 	"assay/internal/core"
+	"assay/internal/platform"
 	"assay/internal/testproc"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,15 +60,87 @@ const (
 	cliFakeVersionEnv = "ASSAY_CLI_COREFAKE_VERSION"
 )
 
-// TestMain doubles as the fake-core entrypoint: when the test binary is
-// re-executed with ASSAY_CLI_COREFAKE=serve, it plays xray and NEVER runs
-// the tests.
+var (
+	// testMainOrigHome and testMainTempHome record the pre-redirect and
+	// per-process temp home set up by TestMain so TestTestMainIsolatesHomeAndXDG
+	// can pin the safety-net contract.
+	testMainOrigHome string
+	testMainTempHome string
+)
+
+// TestMain doubles as the fake-core entrypoint and as a package-level safety
+// net: when the test binary is re-executed with ASSAY_CLI_COREFAKE=serve, it
+// plays xray and NEVER runs the tests (inheriting the already-redirected env);
+// otherwise it redirects HOME/USERPROFILE to a per-process temp dir and clears
+// XDG_DATA_HOME/XDG_CONFIG_HOME/LOCALAPPDATA so a forgotten per-test override
+// can never read or mutate the developer's real home. XDG_RUNTIME_DIR is left
+// alone because systemd session tests pin it explicitly.
 func TestMain(m *testing.M) {
 	if os.Getenv(cliFakeModeEnv) == cliFakeModeServe {
 		runCliFakeCore()
 		return // killed by the manager's exact-PID Stop; never runs the tests
 	}
-	os.Exit(m.Run())
+	testMainOrigHome, _ = os.UserHomeDir()
+	tmpHome, err := os.MkdirTemp("", "assay-cli-testhome-")
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: create temp home: %v\n", err)
+		os.Exit(1)
+	}
+	testMainTempHome = tmpHome
+	for _, kv := range [][2]string{
+		{"HOME", tmpHome},
+		{"USERPROFILE", tmpHome},
+	} {
+		if serr := os.Setenv(kv[0], kv[1]); serr != nil {
+			_ = os.RemoveAll(tmpHome)
+			_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: set %s: %v\n", kv[0], serr)
+			os.Exit(1)
+		}
+	}
+	for _, key := range []string{"XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA"} {
+		if uerr := os.Unsetenv(key); uerr != nil {
+			_ = os.RemoveAll(tmpHome)
+			_, _ = fmt.Fprintf(os.Stderr, "cli TestMain: unset %s: %v\n", key, uerr)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(tmpHome)
+	os.Exit(code)
+}
+
+// TestTestMainIsolatesHomeAndXDG pins the package-level safety net: without
+// any per-test override, default-resolved paths (UserHomeDir, ExpandHome,
+// statusInstallDirs, DefaultDataDir) all land inside the per-process temp home
+// rather than the caller's real home.
+func TestTestMainIsolatesHomeAndXDG(t *testing.T) {
+	require.NotEmpty(t, testMainTempHome, "TestMain must create a per-process temp home")
+	if testMainOrigHome != "" {
+		assert.NotEqual(t, testMainOrigHome, testMainTempHome, "temp home must differ from the caller's real home")
+	}
+
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	assert.Equal(t, testMainTempHome, home, "os.UserHomeDir must resolve to the TestMain temp home")
+	assert.Empty(t, os.Getenv("XDG_DATA_HOME"), "XDG_DATA_HOME must be cleared so fallbacks stay under the temp home")
+	assert.Empty(t, os.Getenv("XDG_CONFIG_HOME"), "XDG_CONFIG_HOME must be cleared so fallbacks stay under the temp home")
+	assert.Empty(t, os.Getenv("LOCALAPPDATA"), "LOCALAPPDATA must be cleared so windows fallbacks stay under the temp home")
+
+	withinTempHome := func(p string) bool {
+		rel, rerr := filepath.Rel(testMainTempHome, p)
+		return rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+
+	expanded := config.ExpandHome("~/.config/systemd/user")
+	assert.True(t, withinTempHome(expanded), "ExpandHome(~/.config/systemd/user) = %q must land inside %q", expanded, testMainTempHome)
+
+	binDir, unitDir := statusInstallDirs(newStatusCommand(new(string)))
+	assert.True(t, withinTempHome(binDir), "default status binDir = %q must land inside %q", binDir, testMainTempHome)
+	assert.True(t, withinTempHome(unitDir), "default status unitDir = %q must land inside %q", unitDir, testMainTempHome)
+
+	dataDir, ok := platform.DefaultDataDir(runtime.GOOS, home)
+	require.True(t, ok)
+	assert.True(t, withinTempHome(dataDir), "default dataDir = %q must land inside %q", dataDir, testMainTempHome)
 }
 
 // runCliFakeCore walks argv exactly like the real core sees it: `version`

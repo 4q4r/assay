@@ -177,6 +177,7 @@ func TestInstallLinuxSameSchedulerReinstallIsIdempotent(t *testing.T) {
 func TestInstallLinuxForegroundPrintsExactInstructions(t *testing.T) {
 	home := t.TempDir()
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
+	stubInstallBootstrap(t) // the D4 bootstrap never reaches the real user-local spot or the network
 	fg := &fakeScheduler{
 		name: "foreground", available: true,
 		installRes: install.Result{
@@ -260,6 +261,7 @@ func TestInstallNoSchedulerOnLinuxStillCopiesBinaryAndMaterializes(t *testing.T)
 	home := t.TempDir()
 	binDir := filepath.Join(home, ".local", "bin")
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
+	stubInstallBootstrap(t) // the D4 bootstrap never reaches the real user-local spot or the network
 	withLinuxScheduler(t, func(string) (install.Scheduler, string, string) {
 		return &fakeScheduler{name: "runit", available: true}, "", ""
 	})
