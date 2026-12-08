@@ -298,6 +298,7 @@ type outcome struct {
 	checks      int
 	total       int
 	failureKind string
+	completed   bool // the attempt sequence finished without parent cancellation
 }
 
 // runJobs executes every job under the concurrency throttle, preserving the
@@ -444,7 +445,7 @@ func runBatchJobAdaptive(
 	}
 	out := make([]*outcome, len(jobs))
 	copy(out, outcomes) // outcomes is nil after a boot failure — out stays all-unprobed
-	unprobed := unprobedIdxs(ctx, out)
+	unprobed := unprobedIdxs(out)
 	if len(unprobed) == 0 {
 		return out // every node holds a standing outcome despite the batch-level event
 	}
@@ -599,15 +600,12 @@ func classifyAliveNodes(ctx context.Context, opts Options, jobs []*probeJob, add
 	}
 }
 
-// unprobedIdxs returns the positions lacking a trustworthy outcome: never-
-// probed (nil) always; additionally, once the batch context has ended, a
-// failed outcome is a context artifact and counts as unprobed (alive
-// outcomes completed before the cancellation and stand).
-func unprobedIdxs(ctx context.Context, out []*outcome) []int {
-	ctxDead := ctx.Err() != nil
+// unprobedIdxs returns never-started or interrupted failures. Completed
+// failures stand even when a sibling's work was canceled later.
+func unprobedIdxs(out []*outcome) []int {
 	var idxs []int
 	for i, o := range out {
-		if o == nil || o.carried() || (ctxDead && !o.alive) {
+		if o == nil || o.carried() || (!o.completed && !o.alive) {
 			idxs = append(idxs, i)
 		}
 	}
@@ -625,11 +623,19 @@ func carryOver(out []*outcome, idxs []int, jobs []*probeJob, class string, err e
 
 // probeNode probes a single node through the given address.
 func probeNode(ctx context.Context, addr string, job *probeJob, opts Options) *outcome {
-	o := &outcome{host: job.host}
+	o := &outcome{host: job.host, completed: true}
 	var ttfbs, totals []float64
 	tc := checker.NewTunnelClient(addr, opts.Timeout)
 	for range opts.Attempts {
+		if ctx.Err() != nil {
+			o.completed = false
+			break
+		}
 		attempt, aerr := tc.Get(ctx, opts.URL)
+		if cerr := ctx.Err(); cerr != nil && errors.Is(aerr, cerr) {
+			o.completed = false
+			break
+		}
 		if aerr != nil && attempt.Verdict == "" {
 			attempt.Verdict = checker.VerdictFor(aerr, attempt.ConnectMS > 0)
 		}
@@ -677,10 +683,9 @@ func runJob(ctx context.Context, f Factory, job *probeJob, opts Options) *outcom
 	// The same attempt loop, aggregation and alive-only anchors as the
 	// batch path's probeNode — one verdict implementation.
 	o := probeNode(ctx, inst.Addr(), job, opts)
-	if ctx.Err() != nil && !o.alive {
-		// The wave context ended mid-probe: a failed outcome here is the
-		// cancellation's artifact, not the node's (the batch path makes the
-		// same call in unprobedIdxs). An alive outcome stands.
+	if !o.completed && !o.alive {
+		// Cancellation interrupted this node's attempts. A completed failure
+		// cannot be reclassified by a later parent cancellation.
 		return &outcome{
 			host: job.host, carryClass: carryWaveEnded,
 			reason: oneLine("wave context ended mid-probe: " + ctx.Err().Error()),
