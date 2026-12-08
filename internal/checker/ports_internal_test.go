@@ -281,6 +281,49 @@ func TestBatchInstanceBootFailureReleasesReservation(t *testing.T) {
 	assert.Empty(t, entries, "and leaves no temp config dir")
 }
 
+func TestReadinessFailureDoesNotReleaseReplacementReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{name: "single", n: 1},
+		{name: "batch", n: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, SetPortBand(ledgerTestMin, ledgerTestMin+tc.n-1))
+			t.Cleanup(func() { _ = SetPortBand(testPortBandMin, testPortBandMax) })
+			bin := fakeBin(t, checkFakeModeExit)
+			remove := removeInstanceDir
+			t.Cleanup(func() { removeInstanceDir = remove })
+			var replacement []int
+			var replacementErr error
+			removeInstanceDir = func(dir string) error {
+				// Close released the failed child's ports. Reserve them before
+				// cleanup returns to the factory and its outer defer runs.
+				replacement, _, replacementErr = instancePorts.reserve(t.Context(), tc.n)
+				return remove(dir)
+			}
+			t.Cleanup(func() { instancePorts.release(replacement) })
+			var err error
+			if tc.n == 1 {
+				_, err = StartTempXray(t.Context(), bin, t.TempDir(), freedomOutbound())
+			} else {
+				_, err = StartTempXrayBatch(t.Context(), bin, t.TempDir(), []map[string]any{
+					freedomOutbound(), freedomOutbound(),
+				})
+			}
+			require.Error(t, err)
+			require.NoError(t, replacementErr)
+			require.Len(t, replacement, tc.n, "replacement was taken inside failed-readiness Close")
+			assert.Equal(t, tc.n, ReservedInstancePorts(), "factory return preserves the replacement's ownership")
+			third := instancePorts.take(tc.n)
+			t.Cleanup(func() { instancePorts.release(third.ports) })
+			assert.Empty(t, third.ports, "unreleased replacement ports must never be handed out again")
+			assert.True(t, third.shortage)
+		})
+	}
+}
+
 // TestExhaustedBandErrorNamesTheBand: a band whose every port is held by
 // another process refuses at once with the ErrPortBandExhausted sentinel
 // naming the band — the loud, named failure the engine classes as no-port.

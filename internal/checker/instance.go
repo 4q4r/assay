@@ -61,6 +61,9 @@ const (
 // teardown.
 var instanceReapBound = instanceKillDelay
 
+// removeInstanceDir is the cleanup seam for failed-boot ownership tests.
+var removeInstanceDir = os.RemoveAll
+
 // instanceReapWaitBounded waits for the instance's reaper close signal at
 // most bound long and returns the loud unreapable-truth error on expiry
 // (the internal/core reapWaitBounded twin — the checker package does not
@@ -228,7 +231,7 @@ func (x *xrayInstance) Close() error {
 			x.closeErr = err
 			return
 		}
-		x.closeErr = os.RemoveAll(x.dir)
+		x.closeErr = removeInstanceDir(x.dir)
 	})
 	return x.closeErr
 }
@@ -335,11 +338,11 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start %s: %w", xrayBin, err)
 	}
+	keep = true // Close owns the reservation, including readiness failures.
 	if err := inst.awaitReadiness(ctx, stderr); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
-	keep = true // the instance owns the reservation from here (its Close releases it)
 	return inst, nil
 }
 
@@ -468,12 +471,12 @@ func StartTempXrayBatch(
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start %s: %w", xrayBin, err)
 	}
+	keep = true // Close owns the reservation, including readiness failures.
 	// Wait for ALL inbounds to be ready
 	if err := inst.awaitReadiness(ctx, stderr); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
-	keep = true // the instance owns the reservation from here (its Close releases it)
 	return inst, nil
 }
 
@@ -565,7 +568,7 @@ func (b *batchXrayInstance) Close() error {
 			b.closeErr = err
 			return
 		}
-		b.closeErr = os.RemoveAll(b.dir)
+		b.closeErr = removeInstanceDir(b.dir)
 	})
 	return b.closeErr
 }
