@@ -209,9 +209,13 @@ func scaleResetOnClose(conn net.Conn) {
 // EVERY response take that long — the probe target rides a dedicated slow
 // upstream via addRoute, so the probe phase takes real time while the
 // classification battery (unrouted targets) stays fast.
-func scaleUpstream(t *testing.T, slowDelay time.Duration) *httptest.Server {
+func scaleUpstream(t *testing.T, slowDelay time.Duration, active *atomic.Int64) *httptest.Server {
 	t.Helper()
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if active != nil {
+			active.Add(1)
+			defer active.Add(-1)
+		}
 		if strings.Contains(req.URL.Path, "generate_204") || strings.Contains(req.URL.Path, "connecttest") {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -348,6 +352,7 @@ type scaleWaveTimings struct {
 	classification time.Duration // longest batch's classification phase
 	total          time.Duration // complete wave wall time (batches overlap)
 	phaseOverlap   bool          // one batch entered classification before its sibling finished probing
+	requestOverlap bool          // classifier entered while a real probe HTTP request was in flight
 }
 
 // The failed macOS wave completed in 53.6s, dominated by the real battery.
@@ -361,6 +366,7 @@ const scaleWaveTimeout = 5 * time.Minute
 // count exceeds one batch).
 func runScaleWave(
 	t *testing.T, nodes []*model.Node, relay *scaleRelay, slowURL, fastURL string, hook bool, threads int,
+	activeProbes *atomic.Int64,
 ) ([]store.ProbeResult, scaleWaveTimings) {
 	t.Helper()
 	// Synthetic instances share one relay, but formation must still see enough
@@ -369,6 +375,7 @@ func runScaleWave(
 	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	var mu sync.Mutex
 	var instances []*scaleBatchInstance
+	var requestOverlap bool
 	byNode := make(map[string]*scaleBatchInstance, len(nodes))
 	factory := func(_ context.Context, batch []*model.Node) (probe.BatchSocksInstance, error) {
 		addrs := make([]string, len(batch))
@@ -407,6 +414,9 @@ func runScaleWave(
 			// a sibling is still probing through the same relay.
 			inst.finishProbing()
 			mu.Lock()
+			if activeProbes.Load() > 0 {
+				requestOverlap = true
+			}
 			if inst.classifyStart.IsZero() {
 				inst.classifyStart = time.Now()
 			}
@@ -418,7 +428,7 @@ func runScaleWave(
 	defer cancel()
 	start := time.Now()
 	out, err := probe.RunWithBatchFactory(ctx, nodes, nil, factory, opts, "")
-	timings := scaleWaveTimings{total: time.Since(start)}
+	timings := scaleWaveTimings{total: time.Since(start), requestOverlap: requestOverlap}
 	require.NoError(t, err)
 	require.Len(t, out, len(nodes))
 	sizes := make([]int, 0, len(instances))
@@ -475,16 +485,17 @@ func TestClassifierScaleParity1000NodeBatch(t *testing.T) {
 		t.Skip("production-scale parity wave — skipped in -short")
 	}
 	const n = 1000
-	slow := scaleUpstream(t, 60*time.Millisecond) // slow-but-alive probe target
-	fast := scaleUpstream(t, 0)                   // battery targets answer instantly
+	var activeProbes atomic.Int64
+	slow := scaleUpstream(t, 60*time.Millisecond, &activeProbes) // slow-but-alive probe target
+	fast := scaleUpstream(t, 0, nil)                             // battery targets answer instantly
 	relay := newScaleRelay(t, fast.Listener.Addr().String())
 	slowHostPort := strings.TrimPrefix(slow.URL, "http://")
 	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("parity", n)
-	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 1)
+	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 1, &activeProbes)
 	relayConnectsBeforeBattery := relay.connects.Load()
-	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 1)
+	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 1, &activeProbes)
 
 	alive := scaleParity(t, plain, classified)
 	require.Equal(t, n, alive, "every slow-but-alive tunnel must pass with the hook ON — a collapse here is the wave-58 repro")
@@ -519,15 +530,16 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 		t.Skip("cross-batch load envelope exceeds windows CI runner capacity; pinned on linux+darwin")
 	}
 	const n = 1500 // 1000-node batch + 500-node sibling at Threads=2
-	slow := scaleUpstream(t, 60*time.Millisecond)
-	fast := scaleUpstream(t, 0)
+	var activeProbes atomic.Int64
+	slow := scaleUpstream(t, 60*time.Millisecond, &activeProbes)
+	fast := scaleUpstream(t, 0, nil)
 	relay := newScaleRelay(t, fast.Listener.Addr().String())
 	slowHostPort := strings.TrimPrefix(slow.URL, "http://")
 	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("overlap", n)
-	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 2)
-	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 2)
+	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 2, &activeProbes)
+	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 2, &activeProbes)
 
 	alive := scaleParity(t, plain, classified)
 	require.Equal(t, n, alive, "every tunnel must pass with the hook ON under cross-batch classification load")
@@ -537,4 +549,5 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 	assert.Less(t, hookTiming.probe, 3*plainTiming.probe,
 		"probe phase must stay bounded — with hook %s vs probe-only %s", hookTiming.probe, plainTiming.probe)
 	assert.True(t, hookTiming.phaseOverlap, "classification of one batch must start before its sibling finishes probing")
+	assert.True(t, hookTiming.requestOverlap, "classifier entry must overlap an actual in-flight probe HTTP request")
 }
