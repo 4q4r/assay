@@ -38,10 +38,11 @@ const checkUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 
 // TunnelClient drives HTTP through one node's temp SOCKS5 instance.
 type TunnelClient struct {
-	socksAddr string
-	timeout   time.Duration
-	dohURL    string         // test seam; empty = dohEndpoint
-	tlsRoots  *x509.CertPool // test seam; nil = system roots
+	socksAddr  string
+	timeout    time.Duration
+	dohURL     string         // test seam; empty = dohEndpoint
+	tlsRoots   *x509.CertPool // test seam; nil = system roots
+	httpClient *http.Client   // test seam; nil = tunnel client
 }
 
 // NewTunnelClient returns a client whose ONLY transport path is the SOCKS5
@@ -73,6 +74,9 @@ func (t *TunnelClient) dialer() (proxy.ContextDialer, error) {
 // of the owner's shell must never hijack check traffic through the live
 // client — every dial goes through the temp instance, resolution at the exit.
 func (t *TunnelClient) client(chain *redirectChain) (*http.Client, error) {
+	if t.httpClient != nil {
+		return t.httpClient, nil
+	}
 	dialer, err := t.dialer()
 	if err != nil {
 		return nil, err
