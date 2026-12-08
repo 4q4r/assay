@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"assay/internal/checker"
 	"assay/internal/config"
 	"assay/internal/geo"
 	"assay/internal/model"
@@ -320,6 +321,8 @@ type scaleBatchInstance struct {
 	addrs         []string
 	started       time.Time
 	probeDone     sync.Once
+	probeEnded    time.Time
+	classifyStart time.Time
 	probeDuration time.Duration
 	totalDuration time.Duration
 }
@@ -328,7 +331,10 @@ func (f *scaleBatchInstance) Addr() string    { return f.addrs[0] }
 func (f *scaleBatchInstance) Addrs() []string { return f.addrs }
 
 func (f *scaleBatchInstance) finishProbing() {
-	f.probeDone.Do(func() { f.probeDuration = time.Since(f.started) })
+	f.probeDone.Do(func() {
+		f.probeEnded = time.Now()
+		f.probeDuration = f.probeEnded.Sub(f.started)
+	})
 }
 
 func (f *scaleBatchInstance) Close() error {
@@ -341,6 +347,7 @@ type scaleWaveTimings struct {
 	probe          time.Duration // longest batch's probe phase
 	classification time.Duration // longest batch's classification phase
 	total          time.Duration // complete wave wall time (batches overlap)
+	phaseOverlap   bool          // one batch entered classification before its sibling finished probing
 }
 
 // The failed macOS wave completed in 53.6s, dominated by the real battery.
@@ -356,6 +363,10 @@ func runScaleWave(
 	t *testing.T, nodes []*model.Node, relay *scaleRelay, slowURL, fastURL string, hook bool, threads int,
 ) ([]store.ProbeResult, scaleWaveTimings) {
 	t.Helper()
+	// Synthetic instances share one relay, but formation must still see enough
+	// capacity for both intended batches. No listener binds this fixture band.
+	require.NoError(t, checker.SetPortBand(24000, 25999))
+	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	var mu sync.Mutex
 	var instances []*scaleBatchInstance
 	byNode := make(map[string]*scaleBatchInstance, len(nodes))
@@ -395,6 +406,11 @@ func runScaleWave(
 			// The first hook marks that batch's end of probing, even while
 			// a sibling is still probing through the same relay.
 			inst.finishProbing()
+			mu.Lock()
+			if inst.classifyStart.IsZero() {
+				inst.classifyStart = time.Now()
+			}
+			mu.Unlock()
 			clf.ClassifyNode(ctx, node, addr, exitIP, rttMs)
 		}
 	}
@@ -405,12 +421,25 @@ func runScaleWave(
 	timings := scaleWaveTimings{total: time.Since(start)}
 	require.NoError(t, err)
 	require.Len(t, out, len(nodes))
+	sizes := make([]int, 0, len(instances))
 	for _, inst := range instances {
+		sizes = append(sizes, len(inst.addrs))
 		timings.probe = max(timings.probe, inst.probeDuration)
 		if hook {
 			timings.classification = max(timings.classification, inst.totalDuration-inst.probeDuration)
+			for _, sibling := range instances {
+				if inst != sibling && !inst.classifyStart.IsZero() &&
+					!inst.classifyStart.Before(sibling.started) && inst.classifyStart.Before(sibling.probeEnded) {
+					timings.phaseOverlap = true
+				}
+			}
 		}
 	}
+	expectedSizes := []int{1000}
+	if len(nodes) == 1500 {
+		expectedSizes = []int{1000, 500}
+	}
+	require.ElementsMatch(t, expectedSizes, sizes, "the scale wave must preserve its intended shared-instance load")
 	t.Logf("scale wave hook=%t: probe=%s classification=%s total=%s", hook,
 		timings.probe, timings.classification, timings.total)
 	assert.Less(t, timings.total, scaleWaveTimeout, "the complete scale wave must finish within its hang bound")
@@ -504,9 +533,8 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 	require.Equal(t, n, alive, "every tunnel must pass with the hook ON under cross-batch classification load")
 	// Measure the longest batch's probing, including time spent contending
 	// with a sibling's classification; exclude only the battery after its
-	// own probes. Parity and peakLoad still pin real work and overlap.
+	// own probes. Per-batch lifecycle times prove the two phases overlap.
 	assert.Less(t, hookTiming.probe, 3*plainTiming.probe,
 		"probe phase must stay bounded — with hook %s vs probe-only %s", hookTiming.probe, plainTiming.probe)
-	assert.Greater(t, relay.peakLoad.Load(), int64(8),
-		"the shared relay must have carried overlapping battery+probe load")
+	assert.True(t, hookTiming.phaseOverlap, "classification of one batch must start before its sibling finishes probing")
 }
