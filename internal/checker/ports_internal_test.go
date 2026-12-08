@@ -95,20 +95,32 @@ func TestPortLedgerWaitsForInProcessRelease(t *testing.T) {
 	a := ledgerAllocator(ledgerTestMin + 2) // three ports
 	held, _, err := a.reserve(context.Background(), 3)
 	require.NoError(t, err)
+	t.Cleanup(func() { a.release(held) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var got []int
+	var waited time.Duration
 	go func() {
-		time.Sleep(150 * time.Millisecond)
-		a.release(held)
+		defer close(done)
+		got, waited, err = a.reserve(ctx, 3)
 	}()
-
-	start := time.Now()
-	got, waited, err := a.reserve(context.Background(), 3)
+	// The counter increments only after a shortage has entered the wait path.
+	assert.Eventually(t, func() bool { return a.snapshot().Waits == 1 }, 5*time.Second, time.Millisecond)
+	select {
+	case <-done:
+		t.Error("waiter returned before the held reservation was released")
+	default:
+	}
+	a.release(held)
+	<-done
 	require.NoError(t, err)
+	t.Cleanup(func() { a.release(got) })
 	assert.Len(t, got, 3)
-	assert.GreaterOrEqual(t, waited, 100*time.Millisecond, "the request waited for the release")
-	assert.Less(t, time.Since(start), 5*time.Second, "and returned promptly after it")
+	assert.Positive(t, waited, "the request waited for the release")
 	stats := a.snapshot()
 	assert.Equal(t, 1, stats.Waits)
-	assert.GreaterOrEqual(t, stats.Longest, 100*time.Millisecond)
+	assert.Equal(t, waited, stats.Longest)
 }
 
 // TestPortLedgerFailsFastWhenWaitingCannotHelp: with nobody in this
