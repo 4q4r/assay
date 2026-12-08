@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -189,10 +190,14 @@ func (m *Manager) pollWarmup(
 		if channelClosed(childDone) {
 			return m.abortWarmupChildExit(gen, start, lastErr)
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !isDeadlineArtifact(err) {
 			lastErr = err
 		}
 	}
+}
+
+func isDeadlineArtifact(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 func (m *Manager) waitWarmupTick(

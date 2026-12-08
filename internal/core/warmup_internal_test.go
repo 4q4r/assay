@@ -1,7 +1,11 @@
 package core
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"testing"
 	"time"
 
@@ -152,4 +156,25 @@ func TestWrapChildExitErrFallbackOnGenerationAdvance(t *testing.T) {
 		require.ErrorIs(t, err, lastErr)
 		assert.NotErrorIs(t, err, waitErr)
 	})
+}
+
+func TestIsDeadlineArtifact(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "wrapped context deadline", err: fmt.Errorf("probe: %w", context.DeadlineExceeded), want: true},
+		{name: "wrapped socket deadline", err: fmt.Errorf("probe: %w", os.ErrDeadlineExceeded), want: true},
+		{name: "wrapped EOF", err: fmt.Errorf("probe: %w", io.EOF), want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, isDeadlineArtifact(tc.err))
+		})
+	}
 }

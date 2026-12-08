@@ -95,7 +95,7 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 		require.Error(t, err, "strike %d: blackholed catch-all must still fail after window", strike)
 		// Closing a socket with unread request bytes can surface as FIN
 		// ("unexpected EOF") or RST ("connection reset by peer") depending on
-		// kernel timing; assert the stable leg-2 wrapper prefix (manager.go:917).
+		// kernel timing. A final socket deadline must not replace the leg-2 error.
 		assert.Contains(t, err.Error(), "outbound fetch: no HTTP response")
 		rolled := m.RecordHealth(err)
 		if strike < 3 {
