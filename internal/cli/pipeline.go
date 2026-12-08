@@ -960,7 +960,7 @@ func runProbe(
 	// (AppendProbeResults): any journal entry the wave cached before the
 	// write is stale — drop it so later consumers read the post-write truth.
 	r.InvalidateProbe()
-	if cfg.Probe.CalibrationEnabled {
+	if cfg.Probe.CalibrationEnabled && report.Probed > 0 {
 		// The calibration sees only the nodes that reached a probe: a
 		// pre-filter verdict never did (owner ruling «А» (e)), so it is not
 		// a sample and not a timeout — Aggregate skips it by kind, and the

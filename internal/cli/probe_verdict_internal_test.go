@@ -470,6 +470,42 @@ func TestKnownAliveSetIgnoresBothFailureKinds(t *testing.T) {
 	assert.Contains(t, ka, pfKey)
 }
 
+func TestUnprobedWavePreservesCalibrationBytes(t *testing.T) {
+	for _, mode := range []string{"infrastructure-carry", "prefilter-drop"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRulingAFixture(t)
+			port := rulingARefusedPort(t)
+			if mode == "infrastructure-carry" {
+				port = f.site.Listener.Addr().(*net.TCPAddr).Port
+				for p := f.band[0]; p <= f.band[1]; p++ {
+					ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp",
+						net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = ln.Close() })
+				}
+			}
+			f.node("unprobed", port)
+			f.seed(nil)
+			require.True(t, f.cfg.Probe.CalibrationEnabled)
+			require.NoError(t, timeoutcal.Update(f.p.dataDir, "probe", timeoutcal.Observation{
+				Key: "global", Total: 100, RTTsMs: []float64{100, 200}, At: time.Now().UTC(),
+			}))
+			path := filepath.Join(f.p.dataDir, "timeout-calibration.json")
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+			out := f.wave(t)
+			if mode == "infrastructure-carry" {
+				requireCompleteLine(t, out, 0, 1, 0, 1, 0, "none")
+			} else {
+				requireCompleteLine(t, out, 0, 1, 1, 0, 0, "refused 1")
+			}
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "a wave with no real probes must not write a calibration observation")
+		})
+	}
+}
+
 func TestFlushClassifierPreservesFreshPassBesideCarriedFailure(t *testing.T) {
 	f := newRulingAFixture(t)
 	port := f.site.Listener.Addr().(*net.TCPAddr).Port
