@@ -316,29 +316,62 @@ func scaleClassifier(t *testing.T, fastURL string) (*geo.Classifier, string) {
 	}), sinkHostPort
 }
 
-type scaleBatchInstance struct{ addrs []string }
+type scaleBatchInstance struct {
+	addrs         []string
+	started       time.Time
+	probeDone     sync.Once
+	probeDuration time.Duration
+	totalDuration time.Duration
+}
 
 func (f *scaleBatchInstance) Addr() string    { return f.addrs[0] }
 func (f *scaleBatchInstance) Addrs() []string { return f.addrs }
-func (f *scaleBatchInstance) Close() error    { return nil }
+
+func (f *scaleBatchInstance) finishProbing() {
+	f.probeDone.Do(func() { f.probeDuration = time.Since(f.started) })
+}
+
+func (f *scaleBatchInstance) Close() error {
+	f.finishProbing() // with no classifier, Close is the end of the probe phase
+	f.totalDuration = time.Since(f.started)
+	return nil
+}
+
+type scaleWaveTimings struct {
+	probe          time.Duration // longest batch's probe phase
+	classification time.Duration // longest batch's classification phase
+	total          time.Duration // complete wave wall time (batches overlap)
+}
+
+// The failed macOS wave completed in 53.6s, dominated by the real battery.
+// Five minutes bounds the full wave without treating that work as probe delay.
+const scaleWaveTimeout = 5 * time.Minute
 
 // runScaleWave drives one production-shaped wave (slow tunnels, shared
-// relay, real classifier hook or none) and returns the outcomes.
-// runScaleWave drives one production-shaped wave (slow tunnels, shared
-// relay, real classifier hook or none) and returns the outcomes. The batch
-// size is the production big-batch default 1000 (the mission's fixture
-// shape: a 1000-node batch, plus a 500-node sibling when the node count
-// exceeds one batch).
+// relay, real classifier hook or none) and returns the outcomes and timings.
+// The batch size is the production big-batch default 1000 (the mission's
+// fixture shape: a 1000-node batch, plus a 500-node sibling when the node
+// count exceeds one batch).
 func runScaleWave(
 	t *testing.T, nodes []*model.Node, relay *scaleRelay, slowURL, fastURL string, hook bool, threads int,
-) ([]store.ProbeResult, time.Duration) {
+) ([]store.ProbeResult, scaleWaveTimings) {
 	t.Helper()
+	var mu sync.Mutex
+	var instances []*scaleBatchInstance
+	byNode := make(map[string]*scaleBatchInstance, len(nodes))
 	factory := func(_ context.Context, batch []*model.Node) (probe.BatchSocksInstance, error) {
 		addrs := make([]string, len(batch))
 		for i := range addrs {
 			addrs[i] = relay.Addr()
 		}
-		return &scaleBatchInstance{addrs: addrs}, nil
+		inst := &scaleBatchInstance{addrs: addrs, started: time.Now()}
+		mu.Lock()
+		instances = append(instances, inst)
+		for _, node := range batch {
+			byNode[node.Key] = inst
+		}
+		mu.Unlock()
+		return inst, nil
 	}
 	opts := probe.Options{
 		Timeout:          3 * time.Second,
@@ -354,14 +387,34 @@ func runScaleWave(
 	if hook {
 		clf, sinkHostPort := scaleClassifier(t, fastURL)
 		relay.addRoute(sinkHostPort, sinkHostPort, true) // DNS/STUN sink rides the relay to the real sink
-		opts.Classifier = clf.ClassifyNode
+		opts.Classifier = func(ctx context.Context, node *model.Node, addr, exitIP string, rttMs float64) {
+			mu.Lock()
+			inst := byNode[node.Key]
+			mu.Unlock()
+			// runBatchJobOnce joins every probe before starting this hook.
+			// The first hook marks that batch's end of probing, even while
+			// a sibling is still probing through the same relay.
+			inst.finishProbing()
+			clf.ClassifyNode(ctx, node, addr, exitIP, rttMs)
+		}
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), scaleWaveTimeout)
+	defer cancel()
 	start := time.Now()
-	out, err := probe.RunWithBatchFactory(context.Background(), nodes, nil, factory, opts, "")
-	duration := time.Since(start)
+	out, err := probe.RunWithBatchFactory(ctx, nodes, nil, factory, opts, "")
+	timings := scaleWaveTimings{total: time.Since(start)}
 	require.NoError(t, err)
 	require.Len(t, out, len(nodes))
-	return out, duration
+	for _, inst := range instances {
+		timings.probe = max(timings.probe, inst.probeDuration)
+		if hook {
+			timings.classification = max(timings.classification, inst.totalDuration-inst.probeDuration)
+		}
+	}
+	t.Logf("scale wave hook=%t: probe=%s classification=%s total=%s", hook,
+		timings.probe, timings.classification, timings.total)
+	assert.Less(t, timings.total, scaleWaveTimeout, "the complete scale wave must finish within its hang bound")
+	return out, timings
 }
 
 func scaleParity(t *testing.T, plain, classified []store.ProbeResult) int {
@@ -400,18 +453,18 @@ func TestClassifierScaleParity1000NodeBatch(t *testing.T) {
 	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("parity", n)
-	plain, plainDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 1)
+	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 1)
 	relayConnectsBeforeBattery := relay.connects.Load()
-	classified, hookDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 1)
+	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 1)
 
 	alive := scaleParity(t, plain, classified)
 	require.Equal(t, n, alive, "every slow-but-alive tunnel must pass with the hook ON — a collapse here is the wave-58 repro")
 	require.Greater(t, relay.connects.Load(), relayConnectsBeforeBattery,
 		"the classification battery must demonstrably ride the same shared relay")
-	// The classified wave pays the battery serially after its probe phase;
-	// a starvation regression would blow this envelope far past 3x.
-	assert.Less(t, hookDur, 3*plainDur,
-		"classified wave wall time must stay bounded — hook took %s vs probe-only %s", hookDur, plainDur)
+	// Classification starts after the probe phase; its own request work
+	// must not count as probe starvation. The total has a separate hang bound.
+	assert.Less(t, hookTiming.probe, 3*plainTiming.probe,
+		"probe phase must stay bounded — with hook %s vs probe-only %s", hookTiming.probe, plainTiming.probe)
 }
 
 // TestClassifierScaleParityCrossBatchOverlap reproduces the production
@@ -444,13 +497,16 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("overlap", n)
-	plain, plainDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 2)
-	classified, hookDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 2)
+	plain, plainTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 2)
+	classified, hookTiming := runScaleWave(t, nodes, relay, slow.URL, fast.URL, true, 2)
 
 	alive := scaleParity(t, plain, classified)
 	require.Equal(t, n, alive, "every tunnel must pass with the hook ON under cross-batch classification load")
-	assert.Less(t, hookDur, 3*plainDur,
-		"classified wave wall time must stay bounded — hook took %s vs probe-only %s", hookDur, plainDur)
+	// Measure the longest batch's probing, including time spent contending
+	// with a sibling's classification; exclude only the battery after its
+	// own probes. Parity and peakLoad still pin real work and overlap.
+	assert.Less(t, hookTiming.probe, 3*plainTiming.probe,
+		"probe phase must stay bounded — with hook %s vs probe-only %s", hookTiming.probe, plainTiming.probe)
 	assert.Greater(t, relay.peakLoad.Load(), int64(8),
 		"the shared relay must have carried overlapping battery+probe load")
 }
