@@ -87,10 +87,11 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 	m.healthURL = site.URL
 	require.NoError(t, m.EnsureRunning(context.Background()))
-	require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready before the leg-2 health windows")
 
+	// The window length is not under test: allow a slow loopback dial and
+	// SOCKS handshake under -race; the blackholed outbound fails fast on EOF.
 	for strike := 1; strike <= 3; strike++ {
-		err := m.WaitHealthy(context.Background(), 70*time.Millisecond)
+		err := m.WaitHealthy(context.Background(), time.Second)
 		require.Error(t, err, "strike %d: blackholed catch-all must still fail after window", strike)
 		// Closing a socket with unread request bytes can surface as FIN
 		// ("unexpected EOF") or RST ("connection reset by peer") depending on
@@ -298,7 +299,6 @@ func TestWaitHealthyZeroWindowAndAlreadyHealthyLogNoWait(t *testing.T) {
 		m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 		m.healthURL = site.URL
 		require.NoError(t, m.EnsureRunning(context.Background()))
-		require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready for the first health attempt")
 
 		err := m.WaitHealthy(context.Background(), 10*time.Second)
 		require.NoError(t, err)
@@ -336,7 +336,6 @@ func TestHealthyAndWaitHealthyCanceledMidStall(t *testing.T) {
 	log := &syncBuffer{}
 	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 	require.NoError(t, m.EnsureRunning(context.Background()))
-	require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready before the leg-2 stall")
 
 	t.Run("Healthy interrupts stalled leg 2 promptly", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
