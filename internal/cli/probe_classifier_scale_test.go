@@ -110,7 +110,8 @@ func (r *scaleRelay) serve() {
 }
 
 func (r *scaleRelay) handle(conn net.Conn) {
-	defer closeScaleConn(conn)
+	scaleResetOnClose(conn)
+	defer func() { _ = conn.Close() }()
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(conn, head); err != nil || head[0] != 5 {
 		return
@@ -167,6 +168,7 @@ func (r *scaleRelay) handle(conn net.Conn) {
 		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	scaleResetOnClose(up)
 	r.connects.Add(1)
 	cur := r.inFlight.Add(1)
 	for {
@@ -177,7 +179,7 @@ func (r *scaleRelay) handle(conn net.Conn) {
 	}
 	defer r.inFlight.Add(-1)
 	_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-	defer closeScaleConn(up)
+	defer func() { _ = up.Close() }()
 	copied := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(up, conn)
@@ -190,16 +192,19 @@ func (r *scaleRelay) handle(conn net.Conn) {
 	<-copied
 }
 
-// closeScaleConn resets a completed test tunnel instead of retaining tens of
+// scaleResetOnClose resets a completed test tunnel instead of retaining tens of
 // thousands of loopback tuples in TIME_WAIT across later tests on Windows.
 // handle joins both copies first: an HTTP client closes after consuming the
 // complete response, so the reset cannot truncate the body under test. Raw
 // DNS/STUN channels receive a write-side EOF before the join.
-func closeScaleConn(conn net.Conn) {
+// Set the option while connected: macOS rejects it after a peer's teardown.
+func scaleResetOnClose(conn net.Conn) {
+	if runtime.GOOS != "windows" {
+		return
+	}
 	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
 		panic(fmt.Sprintf("scale relay: set abortive close: %v", err))
 	}
-	_ = conn.Close()
 }
 
 // scaleUpstream builds the double the relay forwards to. slowDelay > 0 makes
