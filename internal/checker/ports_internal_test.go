@@ -112,6 +112,12 @@ func TestPortLedgerWaitsForInProcessRelease(t *testing.T) {
 		t.Error("waiter returned before the held reservation was released")
 	default:
 	}
+	// The waiter measures its release-to-wake latency with time.Since. On a
+	// coarse monotonic clock (Windows: one ~15.6 ms system tick) releasing at
+	// once can be observed as zero elapsed time and flake the Positive
+	// assertion below. Holding longer than the worst-case tick makes the
+	// measured wait provably positive whenever the wait path actually ran.
+	time.Sleep(50 * time.Millisecond)
 	a.release(held)
 	<-done
 	require.NoError(t, err)
