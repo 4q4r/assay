@@ -193,15 +193,12 @@ func (r *scaleRelay) handle(conn net.Conn) {
 }
 
 // scaleResetOnClose resets a completed test tunnel instead of retaining tens of
-// thousands of loopback tuples in TIME_WAIT across later tests on Windows.
+// thousands of loopback tuples in TIME_WAIT across later tests.
 // handle joins both copies first: an HTTP client closes after consuming the
 // complete response, so the reset cannot truncate the body under test. Raw
 // DNS/STUN channels receive a write-side EOF before the join.
 // Set the option while connected: macOS rejects it after a peer's teardown.
 func scaleResetOnClose(conn net.Conn) {
-	if runtime.GOOS != "windows" {
-		return
-	}
 	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
 		panic(fmt.Sprintf("scale relay: set abortive close: %v", err))
 	}
