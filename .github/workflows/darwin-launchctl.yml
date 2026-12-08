@@ -80,6 +80,29 @@ jobs:
           uid=$(id -u)
           echo "### launchctl end-to-end (uid $uid)" >> "$GITHUB_STEP_SUMMARY"
 
+          # launchd may report xpcproxy before its asynchronous exec finishes.
+          wait_for_running() {
+            local phase="$1" _
+            for _ in $(seq 1 100); do
+              if out=$(launchctl print "gui/$uid/assay-watch" 2>&1) &&
+                printf '%s\n' "$out" |
+                  grep -E '^[[:space:]]*state = running$' >/dev/null &&
+                printf '%s\n' "$out" |
+                  grep -E '^[[:space:]]*pid = [0-9]+$' >/dev/null; then
+                return 0
+              fi
+              sleep 0.2
+            done
+            echo "::error::agent not running after $phase" \
+              "(20s bounded wait)"
+            printf '%s\n' "$out"
+            tail -n 80 \
+              "$HOME/Library/Application Support/assay/logs/watch.err.log" \
+              "$HOME/Library/Application Support/assay/logs/watch.out.log" \
+              2>&1 || true
+            return 1
+          }
+
           ./assay install
           plist="$HOME/Library/LaunchAgents/assay-watch.plist"
           test -f "$plist" || { echo "::error::plist not rendered at $plist"; exit 1; }
@@ -87,19 +110,15 @@ jobs:
           [ "$mode" = "600" ] || { echo "::error::plist mode is $mode, must be 600"; exit 1; }
           echo "plist rendered at $plist (mode $mode)" >> "$GITHUB_STEP_SUMMARY"
 
-          # print asserts a PID (the install's own verify loop already did;
-          # assert independently here).
-          out=$(launchctl print "gui/$uid/assay-watch")
-          echo "$out" | grep -E 'state = running' || { echo "::error::agent not running after install"; echo "$out"; exit 1; }
+          # The install's own verify loop already checked; assert independently.
+          wait_for_running install
           pid=$(echo "$out" | sed -n 's/.*pid = \([0-9]*\).*/\1/p' | head -1)
           [ -n "$pid" ] || { echo "::error::no pid line in launchctl print"; exit 1; }
           echo "agent running, pid $pid" >> "$GITHUB_STEP_SUMMARY"
 
           # kickstart -k restarts (the pinned restart shape).
           launchctl kickstart -k "gui/$uid/assay-watch"
-          sleep 2
-          launchctl print "gui/$uid/assay-watch" | grep -E 'state = running' \
-            || { echo "::error::agent not running after kickstart"; exit 1; }
+          wait_for_running kickstart
           echo "kickstart -k OK" >> "$GITHUB_STEP_SUMMARY"
 
           # uninstall boots out and removes the plist. launchctl bootout can
