@@ -253,6 +253,16 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 	}
 	t.Logf("filter replay: input=%d kept=%d dropped=%d classes=%v unrenderable=%v elapsed=%s",
 		len(nodes), len(kept), len(dropped), dropClasses, unrenderableReasons, filterDur.Round(time.Millisecond))
+	require.NotEmpty(t, kept, "the replay must exercise real candidates")
+	if corpusPath == "" {
+		require.Len(t, kept, 240)
+		require.Len(t, dropped, 60)
+		assert.Equal(t, map[string]int{filter.ClassUnrenderable: 60}, dropClasses)
+		assert.Equal(t, map[string]int{
+			string(render.RefusalRealityNetwork): 30,
+			string(render.RefusalRealityKey):     30,
+		}, unrenderableReasons)
+	}
 
 	// Every kept node MUST render cleanly (Item 2 invariant).
 	for _, n := range kept {
@@ -277,16 +287,38 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 	if corpusPath != "" && len(waveNodes) > 35000 {
 		waveNodes = waveNodes[:35000]
 	}
+	// Independently pin assignments and 20-node formation before the factory
+	// runs; a wrong batch size cannot redefine which tunnels should be alive.
+	expectedKeys := make(map[string]bool, len(waveNodes))
+	aliveKeys := make(map[string]bool)
+	var expectedSizes []int
+	for i, n := range waveNodes {
+		require.NotContains(t, expectedKeys, n.Key, "replay candidates must have unique identities")
+		expectedKeys[n.Key] = true
+		if i%10 == 0 {
+			aliveKeys[n.Key] = true
+		}
+		if i%20 == 0 {
+			expectedSizes = append(expectedSizes, min(20, len(waveNodes)-i))
+		}
+	}
+	if corpusPath == "" {
+		require.Len(t, expectedKeys, 240)
+		require.Len(t, aliveKeys, 24)
+		require.Len(t, expectedSizes, 12)
+	}
 
 	// Keep the checker band disjoint from production (use 27500-27999 = 500 ports).
 	require.NoError(t, checker.SetPortBand(27500, 27999))
 	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 
 	var (
-		livePorts atomic.Int64
-		peakPorts atomic.Int64
-		batches   atomic.Int64
-		refused   atomic.Int64
+		livePorts  atomic.Int64
+		peakPorts  atomic.Int64
+		batches    atomic.Int64
+		refused    atomic.Int64
+		batchMu    sync.Mutex
+		batchSizes []int
 	)
 	bf := func(_ context.Context, batch []*model.Node) (probe.BatchSocksInstance, error) {
 		// Verify real batch outbound rendering succeeds for every chunk (zero Item 2 refusals).
@@ -297,6 +329,9 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 			}
 		}
 		batches.Add(1)
+		batchMu.Lock()
+		batchSizes = append(batchSizes, len(batch))
+		batchMu.Unlock()
 		n := int64(len(batch))
 		cur := livePorts.Add(n)
 		for {
@@ -306,8 +341,8 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 			}
 		}
 		addrs := make([]string, len(batch))
-		for i := range batch {
-			if i%10 == 0 {
+		for i, node := range batch {
+			if aliveKeys[node.Key] {
 				addrs[i] = aliveAddr
 			} else {
 				addrs[i] = deadAddr
@@ -339,12 +374,7 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 	require.NoError(t, err)
 	probeDur := time.Since(probeStart)
 
-	failedWithoutProbe := 0
-	for _, r := range results {
-		if !r.Alive && r.FailureKind != probe.FailureKindPrefilter && r.TotalChecks == 0 {
-			failedWithoutProbe++
-		}
-	}
+	failedWithoutProbe := assertReplayResults(t, results, expectedKeys, aliveKeys)
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	t.Logf("probe replay: candidates=%d really_probed=%d alive=%d carried=%d failed_without_probe=%d "+
@@ -354,6 +384,9 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 		float64(ms.HeapAlloc)/(1024*1024))
 
 	assert.Zero(t, refused.Load(), "zero render refusals reach batching")
+	assert.Equal(t, len(aliveKeys), rep.ProbedAlive)
+	assert.ElementsMatch(t, expectedSizes, batchSizes, "the complete formed batch multiset is required")
+	assert.Equal(t, int64(len(expectedSizes)), batches.Load())
 	assert.Zero(t, failedWithoutProbe, "failed-without-probe MUST be zero")
 	assert.Equal(t, len(waveNodes), rep.Probed, "100%% of filtered candidates really probed")
 	assert.Zero(t, rep.CarriedOver)
@@ -361,4 +394,25 @@ func TestHermeticProductionShapeReplayCLI(t *testing.T) {
 	assert.Zero(t, livePorts.Load())
 	assert.NotContains(t, log.String(), "adaptive halving")
 	assert.NotContains(t, log.String(), "halving floor")
+}
+
+func assertReplayResults(t *testing.T, results []store.ProbeResult, expectedKeys, aliveKeys map[string]bool) int {
+	t.Helper()
+	seen := make(map[string]bool, len(results))
+	failedWithoutProbe := 0
+	for _, r := range results {
+		assert.Contains(t, expectedKeys, r.Key)
+		assert.NotContains(t, seen, r.Key, "each candidate gets exactly one result")
+		seen[r.Key] = true
+		assert.Equal(t, aliveKeys[r.Key], r.Alive, "liveness must match the preassigned tunnel for %s", r.Key)
+		assert.Equal(t, 1, r.TotalChecks)
+		if aliveKeys[r.Key] {
+			assert.Equal(t, 1, r.Checks, "healthy tunnels must complete a successful check")
+		}
+		if !r.Alive && r.FailureKind != probe.FailureKindPrefilter && r.TotalChecks == 0 {
+			failedWithoutProbe++
+		}
+	}
+	assert.Equal(t, expectedKeys, seen)
+	return failedWithoutProbe
 }
