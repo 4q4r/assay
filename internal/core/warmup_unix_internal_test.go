@@ -87,6 +87,7 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 	m.healthURL = site.URL
 	require.NoError(t, m.EnsureRunning(context.Background()))
+	require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready before the leg-2 health windows")
 
 	for strike := 1; strike <= 3; strike++ {
 		err := m.WaitHealthy(context.Background(), 70*time.Millisecond)
@@ -297,6 +298,7 @@ func TestWaitHealthyZeroWindowAndAlreadyHealthyLogNoWait(t *testing.T) {
 		m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 		m.healthURL = site.URL
 		require.NoError(t, m.EnsureRunning(context.Background()))
+		require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready for the first health attempt")
 
 		err := m.WaitHealthy(context.Background(), 10*time.Second)
 		require.NoError(t, err)
@@ -334,6 +336,7 @@ func TestHealthyAndWaitHealthyCanceledMidStall(t *testing.T) {
 	log := &syncBuffer{}
 	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
 	require.NoError(t, m.EnsureRunning(context.Background()))
+	require.NoError(t, waitPortAccepted(port), "the SOCKS listener must be ready before the leg-2 stall")
 
 	t.Run("Healthy interrupts stalled leg 2 promptly", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
