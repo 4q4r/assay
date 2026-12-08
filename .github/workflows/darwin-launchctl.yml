@@ -82,14 +82,22 @@ jobs:
 
           # launchd may report xpcproxy before its asynchronous exec finishes.
           wait_for_running() {
-            local phase="$1" _
+            local phase="$1" previous_pid="${2:-}" current_pid _
             for _ in $(seq 1 100); do
               if out=$(launchctl print "gui/$uid/assay-watch" 2>&1) &&
                 printf '%s\n' "$out" |
                   grep -E '^[[:space:]]*state = running$' >/dev/null &&
                 printf '%s\n' "$out" |
                   grep -E '^[[:space:]]*pid = [0-9]+$' >/dev/null; then
-                return 0
+                if [ -z "$previous_pid" ]; then
+                  return 0
+                fi
+                current_pid=$(printf '%s\n' "$out" |
+                  sed -En 's/^[[:space:]]*pid = ([0-9]+)$/\1/p' |
+                  head -1)
+                if [ "$current_pid" != "$previous_pid" ]; then
+                  return 0
+                fi
               fi
               sleep 0.2
             done
@@ -117,8 +125,9 @@ jobs:
           echo "agent running, pid $pid" >> "$GITHUB_STEP_SUMMARY"
 
           # kickstart -k restarts (the pinned restart shape).
+          previous_pid="$pid"
           launchctl kickstart -k "gui/$uid/assay-watch"
-          wait_for_running kickstart
+          wait_for_running kickstart "$previous_pid"
           echo "kickstart -k OK" >> "$GITHUB_STEP_SUMMARY"
 
           # uninstall boots out and removes the plist. launchctl bootout can
