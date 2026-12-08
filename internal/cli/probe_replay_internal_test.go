@@ -11,8 +11,10 @@ package cli
 // dials, zero credentials logged).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -84,29 +86,35 @@ func replaySocksServer(t *testing.T, targetAddr string) (string, func()) {
 func serveReplaySocks(conn net.Conn, targetAddr string) {
 	defer func() { _ = conn.Close() }()
 	buf := make([]byte, 258)
-	if _, err := conn.Read(buf[:2]); err != nil || buf[0] != 0x05 {
+	if _, err := io.ReadFull(conn, buf[:2]); err != nil || buf[0] != 0x05 || buf[1] == 0 {
 		return
 	}
 	nMethods := int(buf[1])
-	if nMethods > 0 {
-		if _, err := conn.Read(buf[:nMethods]); err != nil {
-			return
-		}
-	}
-	_, _ = conn.Write([]byte{0x05, 0x00})
-	if _, err := conn.Read(buf[:4]); err != nil {
+	if _, err := io.ReadFull(conn, buf[:nMethods]); err != nil || !bytes.Contains(buf[:nMethods], []byte{0}) {
 		return
 	}
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	if _, err := io.ReadFull(conn, buf[:4]); err != nil || buf[0] != 5 || buf[1] != 1 || buf[2] != 0 {
+		return
+	}
+	var addressLen int
 	switch buf[3] {
 	case 0x01:
-		_, _ = conn.Read(buf[:6])
+		addressLen = 6
 	case 0x04:
-		_, _ = conn.Read(buf[:18])
+		addressLen = 18
 	case 0x03:
-		if _, err := conn.Read(buf[:1]); err != nil {
+		if _, err := io.ReadFull(conn, buf[:1]); err != nil || buf[0] == 0 {
 			return
 		}
-		_, _ = conn.Read(buf[:int(buf[0])+2])
+		addressLen = int(buf[0]) + 2
+	default:
+		return
+	}
+	if _, err := io.ReadFull(conn, buf[:addressLen]); err != nil {
+		return
 	}
 	if targetAddr == "" {
 		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -138,6 +146,46 @@ func serveReplaySocks(conn net.Conn, targetAddr string) {
 	go cp(up, conn)
 	go cp(conn, up)
 	<-done
+}
+
+func TestReplaySocksFragmentedHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		address []byte
+	}{
+		{name: "ipv4", address: []byte{1, 127, 0, 0, 1, 0, 80}},
+		{name: "ipv6", address: append([]byte{4}, make([]byte, 18)...)},
+		{name: "domain", address: []byte{3, 3, 'a', '.', 'b', 0, 80}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close() })
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				serveReplaySocks(server, "")
+			}()
+			t.Cleanup(func() { _ = client.Close(); <-done })
+			require.NoError(t, client.SetDeadline(time.Now().Add(2*time.Second)))
+			writeFragments := func(frame []byte) {
+				t.Helper()
+				for _, b := range frame {
+					_, err := client.Write([]byte{b})
+					require.NoError(t, err, "each TCP read may contain only one frame byte")
+				}
+			}
+			writeFragments([]byte{5, 1, 0})
+			var greeting [2]byte
+			_, err := io.ReadFull(client, greeting[:])
+			require.NoError(t, err)
+			assert.Equal(t, [2]byte{5, 0}, greeting)
+			writeFragments(append([]byte{5, 1, 0}, tc.address...))
+			var reply [10]byte
+			_, err = io.ReadFull(client, reply[:])
+			require.NoError(t, err)
+			assert.Equal(t, byte(5), reply[1], "a complete request reaches the intentional dead-upstream reply")
+		})
+	}
 }
 
 type replayBatchInstance struct {
