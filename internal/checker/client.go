@@ -38,10 +38,11 @@ const checkUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 
 // TunnelClient drives HTTP through one node's temp SOCKS5 instance.
 type TunnelClient struct {
-	socksAddr string
-	timeout   time.Duration
-	dohURL    string         // test seam; empty = dohEndpoint
-	tlsRoots  *x509.CertPool // test seam; nil = system roots
+	socksAddr  string
+	timeout    time.Duration
+	dohURL     string         // test seam; empty = dohEndpoint
+	tlsRoots   *x509.CertPool // test seam; nil = system roots
+	httpClient *http.Client   // test seam; nil = tunnel client
 }
 
 // NewTunnelClient returns a client whose ONLY transport path is the SOCKS5
@@ -73,6 +74,9 @@ func (t *TunnelClient) dialer() (proxy.ContextDialer, error) {
 // of the owner's shell must never hijack check traffic through the live
 // client — every dial goes through the temp instance, resolution at the exit.
 func (t *TunnelClient) client(chain *redirectChain) (*http.Client, error) {
+	if t.httpClient != nil {
+		return t.httpClient, nil
+	}
 	dialer, err := t.dialer()
 	if err != nil {
 		return nil, err
@@ -142,30 +146,40 @@ func (t *TunnelClient) getFull(ctx context.Context, rawURL string) (Attempt, []b
 		attempt.Verdict, attempt.Err = VerdictError, err.Error()
 		return attempt, nil, err
 	}
+	t0 := time.Now()
 	var (
-		t0           = time.Now()
-		connectStart time.Time
-		tlsStart     time.Time
-		connected    atomic.Bool // the tunnel CONNECT completed (phase for VerdictFor);
-		// the trace callbacks run on the DIAL goroutine (net's happy-eyeballs
-		// dialSingle/dialParallel internals), the read happens on the request
-		// goroutine after client.Do — the flag MUST be atomic (-race-proven).
+		connectStartNS    atomic.Int64
+		connectStarted    atomic.Bool
+		connectDurationNS atomic.Int64
+		tlsStartNS        atomic.Int64
+		tlsStarted        atomic.Bool
+		tlsDurationNS     atomic.Int64
+		ttfbDurationNS    atomic.Int64
+		connected         atomic.Bool // the tunnel CONNECT completed (phase for VerdictFor)
 	)
 	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) { connectStart = time.Now() },
+		ConnectStart: func(_, _ string) {
+			connectStartNS.Store(time.Since(t0).Nanoseconds())
+			connectStarted.Store(true)
+		},
 		ConnectDone: func(_, _ string, err error) {
-			if err == nil && !connectStart.IsZero() {
-				attempt.ConnectMS = msSince(connectStart)
+			if err == nil && connectStarted.Load() {
+				connectDurationNS.Store(time.Since(t0).Nanoseconds() - connectStartNS.Load())
 				connected.Store(true)
 			}
 		},
-		TLSHandshakeStart: func() { tlsStart = time.Now() },
+		TLSHandshakeStart: func() {
+			tlsStartNS.Store(time.Since(t0).Nanoseconds())
+			tlsStarted.Store(true)
+		},
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
-			if err == nil && !tlsStart.IsZero() {
-				attempt.TLSMS = msSince(tlsStart)
+			if err == nil && tlsStarted.Load() {
+				tlsDurationNS.Store(time.Since(t0).Nanoseconds() - tlsStartNS.Load())
 			}
 		},
-		GotFirstResponseByte: func() { attempt.TTFBMS = msSince(t0) },
+		GotFirstResponseByte: func() {
+			ttfbDurationNS.Store(time.Since(t0).Nanoseconds())
+		},
 	}
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(ctx, trace), http.MethodGet, rawURL, nil)
@@ -176,6 +190,9 @@ func (t *TunnelClient) getFull(ctx context.Context, rawURL string) (Attempt, []b
 	req.Header.Set("User-Agent", checkUserAgent)
 
 	resp, err := client.Do(req)
+	attempt.ConnectMS = float64(time.Duration(connectDurationNS.Load()).Microseconds()) / 1000.0
+	attempt.TLSMS = float64(time.Duration(tlsDurationNS.Load()).Microseconds()) / 1000.0
+	attempt.TTFBMS = float64(time.Duration(ttfbDurationNS.Load()).Microseconds()) / 1000.0
 	if err != nil {
 		attempt.TotalMS = msSince(t0)
 		attempt.Verdict = VerdictFor(err, connected.Load())
