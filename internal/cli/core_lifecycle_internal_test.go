@@ -4,6 +4,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +22,28 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// inertLaunchctl is a test double for install.Launchctl: reports not-registered
+// on `print` and refuses every write verb loud so darwin runs of this
+// unix-tagged file exercise LaunchdScheduler's real managed-core teardown and
+// purge inside temp dirs without ever spawning launchctl.
+type inertLaunchctl struct{}
+
+func (inertLaunchctl) Launchctl(args ...string) (string, error) {
+	if len(args) > 0 && args[0] == "print" {
+		return "", errors.New("Could not find service")
+	}
+	return "", fmt.Errorf("unexpected launchctl call in test: %v", args)
+}
+
+func stubLaunchdUninstall(t *testing.T) {
+	t.Helper()
+	orig := launchdSchedulerFactory
+	launchdSchedulerFactory = func() scheduler {
+		return install.NewLaunchdScheduler(inertLaunchctl{})
+	}
+	t.Cleanup(func() { launchdSchedulerFactory = orig })
+}
 
 // managedCoreFixture plants the managed core artifacts (the D4 download
 // layout) plus one user-data file in the config's data dir.
@@ -103,6 +127,7 @@ func TestInstallCoreBootstrapFailureIsLoudNonFatal(t *testing.T) {
 // keeping the rest of the data dir; --purge remains the explicit opt-in
 // that ALSO removes the config + the whole data dir.
 func TestUninstallRemovesCore(t *testing.T) {
+	stubLaunchdUninstall(t)
 	home := t.TempDir()
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
 	cfg := mustLoad(t, cfgPath)
@@ -133,6 +158,7 @@ func TestUninstallRemovesCore(t *testing.T) {
 // no known data dir — the plain uninstall completes without guessing paths
 // (and without failing).
 func TestUninstallWithoutConfigSkipsCoreRemoval(t *testing.T) {
+	stubLaunchdUninstall(t)
 	buf := &strings.Builder{}
 	require.NoError(t, runUninstall(buf, nil, "",
 		uninstallOptions{unitDir: t.TempDir(), exec: &fakeCtl{}}),
@@ -174,8 +200,17 @@ func TestCoreAutoUpdateStageRefusesUnderFlock(t *testing.T) {
 // managed core removal paths are exactly the D4 product dirs (bin/xray +
 // share/xray under the data dir) — nothing else in the data dir is touched
 // without --purge (the install-package twin pins the details).
+//
+// The cobra seam resolves the uninstall defaults (~/.config/systemd/user on
+// linux, ~/Library/LaunchAgents on darwin) through os.UserHomeDir, so the
+// home MUST be pinned: with the ambient $HOME this test removed the REAL
+// unit files of whoever ran it.
 func TestInstallUninstallCoreSurfacePinned(t *testing.T) {
+	stubLaunchdUninstall(t)
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
 	dataDir := filepath.Join(home, "data")
 	managedCoreFixture(t, dataDir)
@@ -185,11 +220,12 @@ func TestInstallUninstallCoreSurfacePinned(t *testing.T) {
 	installExecutor = func() install.Executor { return ex }
 	t.Cleanup(func() { installExecutor = orig })
 
+	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	root := newTestRoot()
 	buf := &strings.Builder{}
 	root.SetOut(buf)
 	root.SetErr(buf)
-	root.SetArgs([]string{"--config", cfgPath, "uninstall"})
+	root.SetArgs([]string{"--config", cfgPath, "uninstall", "--unit-dir", unitDir})
 	require.NoError(t, root.Execute(), "cobra-level uninstall with a config: %s", buf.String())
 
 	_, err := os.Stat(filepath.Join(dataDir, "bin", "xray"))

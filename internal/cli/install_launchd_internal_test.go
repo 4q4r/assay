@@ -234,6 +234,7 @@ func TestInstallFlagSanityOnDarwin(t *testing.T) {
 
 	cfg, dir := launchdTestConfig(t)
 	out := &bytes.Buffer{}
+	stubInstallBootstrap(t) // the NoSystemd flow still runs the D4 bootstrap: never the real user-local spot
 	opts := installOptions{
 		binDir:          filepath.Join(dir, "bin"),
 		noSystemd:       true,

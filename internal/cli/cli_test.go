@@ -36,6 +36,12 @@ func TestMaintainWithoutConfigFailsLoud(t *testing.T) {
 // cold base.
 func TestStatusShowsFoldedTraffic(t *testing.T) {
 	dir := t.TempDir()
+	// Package cli_test shares package cli's test binary and TestMain safety net
+	// (temp HOME/USERPROFILE, cleared XDG/LOCALAPPDATA, default inert scheduler
+	// seams); pin HOME/XDG here to this test's own temp dir.
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cfgPath := filepath.Join(dir, "config.toml")
 	require.NoError(t, os.WriteFile(cfgPath, []byte(fmt.Sprintf(`
 data_dir = %q
