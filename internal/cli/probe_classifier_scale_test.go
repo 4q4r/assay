@@ -51,6 +51,7 @@ type scaleRelay struct {
 	ln       net.Listener
 	mu       sync.Mutex
 	routes   map[string]string // CONNECT host:port -> upstream dial target
+	rawRoute map[string]bool   // raw channels need EOF to finish their read
 	upstream string            // default dial target (unrouted CONNECTs)
 	closers  []io.Closer
 	wg       sync.WaitGroup
@@ -65,7 +66,7 @@ func newScaleRelay(t *testing.T, defaultUpstream string) *scaleRelay {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	r := &scaleRelay{ln: ln, routes: map[string]string{}, upstream: defaultUpstream}
+	r := &scaleRelay{ln: ln, routes: map[string]string{}, rawRoute: map[string]bool{}, upstream: defaultUpstream}
 	r.wg.Add(1)
 	go r.serve()
 	t.Cleanup(func() { _ = r.Close() })
@@ -74,10 +75,11 @@ func newScaleRelay(t *testing.T, defaultUpstream string) *scaleRelay {
 
 func (r *scaleRelay) Addr() string { return r.ln.Addr().String() }
 
-func (r *scaleRelay) addRoute(hostport, upstream string) {
+func (r *scaleRelay) addRoute(hostport, upstream string, raw bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.routes[hostport] = upstream
+	r.rawRoute[hostport] = raw
 }
 
 func (r *scaleRelay) Close() error {
@@ -108,7 +110,7 @@ func (r *scaleRelay) serve() {
 }
 
 func (r *scaleRelay) handle(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
+	defer closeScaleConn(conn)
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(conn, head); err != nil || head[0] != 5 {
 		return
@@ -152,7 +154,9 @@ func (r *scaleRelay) handle(conn net.Conn) {
 	portNum := int(port[0])<<8 | int(port[1])
 
 	r.mu.Lock()
-	target := r.routes[net.JoinHostPort(host, strconv.Itoa(portNum))]
+	hostport := net.JoinHostPort(host, strconv.Itoa(portNum))
+	target := r.routes[hostport]
+	raw := r.rawRoute[hostport]
 	if target == "" {
 		target = r.upstream
 	}
@@ -173,9 +177,29 @@ func (r *scaleRelay) handle(conn net.Conn) {
 	}
 	defer r.inFlight.Add(-1)
 	_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-	defer func() { _ = up.Close() }()
-	go func() { _, _ = io.Copy(up, conn) }()
+	defer closeScaleConn(up)
+	copied := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(up, conn)
+		close(copied)
+	}()
 	_, _ = io.Copy(conn, up)
+	if raw {
+		_ = conn.(*net.TCPConn).CloseWrite()
+	}
+	<-copied
+}
+
+// closeScaleConn resets a completed test tunnel instead of retaining tens of
+// thousands of loopback tuples in TIME_WAIT across later tests on Windows.
+// handle joins both copies first: an HTTP client closes after consuming the
+// complete response, so the reset cannot truncate the body under test. Raw
+// DNS/STUN channels receive a write-side EOF before the join.
+func closeScaleConn(conn net.Conn) {
+	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+		panic(fmt.Sprintf("scale relay: set abortive close: %v", err))
+	}
+	_ = conn.Close()
 }
 
 // scaleUpstream builds the double the relay forwards to. slowDelay > 0 makes
@@ -327,7 +351,7 @@ func runScaleWave(
 	}
 	if hook {
 		clf, sinkHostPort := scaleClassifier(t, fastURL)
-		relay.addRoute(sinkHostPort, sinkHostPort) // DNS/STUN sink rides the relay to the real sink
+		relay.addRoute(sinkHostPort, sinkHostPort, true) // DNS/STUN sink rides the relay to the real sink
 		opts.Classifier = clf.ClassifyNode
 	}
 	start := time.Now()
@@ -371,7 +395,7 @@ func TestClassifierScaleParity1000NodeBatch(t *testing.T) {
 	fast := scaleUpstream(t, 0)                   // battery targets answer instantly
 	relay := newScaleRelay(t, fast.Listener.Addr().String())
 	slowHostPort := strings.TrimPrefix(slow.URL, "http://")
-	relay.addRoute(slowHostPort, slowHostPort)
+	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("parity", n)
 	plain, plainDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 1)
@@ -415,7 +439,7 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 	fast := scaleUpstream(t, 0)
 	relay := newScaleRelay(t, fast.Listener.Addr().String())
 	slowHostPort := strings.TrimPrefix(slow.URL, "http://")
-	relay.addRoute(slowHostPort, slowHostPort)
+	relay.addRoute(slowHostPort, slowHostPort, false)
 
 	nodes := scaleNodes("overlap", n)
 	plain, plainDur := runScaleWave(t, nodes, relay, slow.URL, fast.URL, false, 2)
