@@ -57,6 +57,7 @@ const (
 	cliFakeModeServe    = "serve"
 	cliFakeModeServeAll = "serve_all" // binds EVERY inbound port (for multi-inbound probe batch tests)
 	cliFakeGateFail     = "CLI_COREFAKE_GATE_FAIL"
+	cliFakeProbeGateEnv = "ASSAY_CLI_COREFAKE_PROBE_GATE"
 	// cliFakeVersionEnv overrides the fake's `version` banner (the status
 	// core block reads the same banner contract xrayupdate.CurrentVersion
 	// parses).
@@ -441,6 +442,10 @@ func cliFakeServe(raw []byte, bindAll bool) {
 	// fake's identical belt — a hard-killed parent must not leave a serve
 	// child holding the test band.
 	testproc.WatchParent()
+	if err := cliFakeAwaitProbeRelease(); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "CLIFAKE: probe boot barrier: %v\n", err)
+		os.Exit(2)
+	}
 	var cfg struct {
 		Inbounds []struct {
 			Port int `json:"port"`
@@ -458,12 +463,16 @@ func cliFakeServe(raw []byte, bindAll bool) {
 		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp",
 			net.JoinHostPort("127.0.0.1", strconv.Itoa(ib.Port)))
 		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "CLIFAKE: bind inbound %d: %v\n", ib.Port, err)
 			for _, open := range listeners {
 				_ = open.Close()
 			}
 			os.Exit(1)
 		}
 		listeners = append(listeners, ln)
+		if bindAll {
+			_, _ = fmt.Fprintf(os.Stderr, "CLIFAKE: listening on inbound %d\n", ib.Port)
+		}
 	}
 	for _, ln := range listeners {
 		go func(l net.Listener) {
@@ -477,6 +486,32 @@ func cliFakeServe(raw []byte, bindAll bool) {
 		}(ln)
 	}
 	select {}
+}
+
+// cliFakeAwaitProbeRelease is a test-only cross-process barrier. It runs
+// before binding so no per-node probe timeout starts while the parent proves
+// that all four available ports are reserved and another worker is waiting.
+func cliFakeAwaitProbeRelease() error {
+	addr := os.Getenv(cliFakeProbeGateEnv)
+	if addr == "" {
+		return nil
+	}
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
+		return err
+	}
+	if ack[0] != 1 {
+		return fmt.Errorf("unexpected release byte %d", ack[0])
+	}
+	return nil
 }
 
 // cliFakeSocksConn handles one socks5 client: greeting (no auth), then a

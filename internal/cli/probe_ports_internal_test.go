@@ -7,12 +7,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"assay/internal/checker"
 	"assay/internal/config"
@@ -77,6 +80,53 @@ instance_port_band = "%d-%d"
 	return cfg, p
 }
 
+// probeBootGate holds the first fake core before it binds, while its real
+// checker reservation remains live. Another worker reserves the remaining two
+// ports before blocking on the boot mutex; the third must enter the real
+// ledger wait path. Later children pass immediately once release is closed.
+func probeBootGate(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Setenv(cliFakeProbeGateEnv, ln.Addr().String())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	done := make(chan error, 1)
+	go func() {
+		done <- serveProbeBootGate(ln, entered, release)
+	}()
+	t.Cleanup(func() {
+		unblock()
+		_ = ln.Close()
+		assert.NoError(t, <-done, "fake-core boot barrier")
+	})
+	return entered, unblock
+}
+
+func serveProbeBootGate(ln net.Listener, entered chan<- struct{}, release <-chan struct{}) error {
+	first := true
+	for {
+		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if first {
+			close(entered)
+			first = false
+		}
+		<-release
+		_, err = conn.Write([]byte{1})
+		_ = conn.Close()
+		if err != nil {
+			return err
+		}
+	}
+}
+
 // TestProbeWavePortAwareFormationWaitsAndNeverLeaks drives real multi-inbound
 // boots where 3 concurrent workers demand 6 ports (chunks of 2) while 4 of the
 // 8 band ports are held by foreign listeners (leaving only 4 bindable ports):
@@ -93,12 +143,34 @@ func TestProbeWavePortAwareFormationWaitsAndNeverLeaks(t *testing.T) {
 		t.Cleanup(func() { _ = ln.Close() })
 	}
 
-	cfg, _ := probePortsFixture(t, 12, 3, 2, bandLo, bandHi)
+	cfg, p := probePortsFixture(t, 12, 3, 2, bandLo, bandHi)
+	entered, release := probeBootGate(t)
 	out := &syncBuffer{}
 	cmd := &cobra.Command{}
 	cmd.SetOut(out)
 
-	require.NoError(t, runProbe(cmd, cfg, 0, false, nil, nil))
+	waitsBefore := checker.PortWaitSnapshot().Waits
+	finished := make(chan struct{})
+	var waveErr error
+	go func() {
+		waveErr = runProbe(cmd, cfg, 0, false, nil, nil)
+		close(finished)
+	}()
+	t.Cleanup(func() {
+		release()
+		<-finished
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake core never reached the boot barrier")
+	}
+	require.Eventually(t, func() bool {
+		return checker.PortWaitSnapshot().Waits > waitsBefore && checker.ReservedInstancePorts() == 4
+	}, 5*time.Second, time.Millisecond, "third worker must wait while the first two own all four bindable ports")
+	release()
+	<-finished
+	require.NoError(t, waveErr)
 	wave := out.String()
 
 	assert.Contains(t, wave,
@@ -111,6 +183,12 @@ func TestProbeWavePortAwareFormationWaitsAndNeverLeaks(t *testing.T) {
 	assert.NotContains(t, wave, "adaptive halving")
 	assert.NotContains(t, wave, "halving floor")
 	assert.Zero(t, checker.ReservedInstancePorts(), "every batch released its ports")
+	results, err := store.ReadProbeResults(p.probeResults)
+	require.NoError(t, err)
+	require.Len(t, results, 12, "every candidate has a real persisted probe verdict")
+	for _, result := range results {
+		assert.Equal(t, 1, result.TotalChecks, "node %s reached its probe attempt", result.Key)
+	}
 }
 
 // TestProbeWavePermanentPortShortageCarriesOverWithoutVerdict: when foreign
