@@ -1123,6 +1123,78 @@ func TestSuperviseRevivesKilledChildWithoutStrikes(t *testing.T) {
 		"the supervision path runs no health check and feeds no strike")
 }
 
+// TestEnsureRunningWaitsForDeadChildReaper (G1 reaper/spawn race): the test
+// holds the reaper after the child exits. EnsureRunning must not replace that
+// generation's child state until the reaper completes, then leave exactly one
+// replacement child serving.
+func TestEnsureRunningWaitsForDeadChildReaper(t *testing.T) {
+	dataDir := t.TempDir()
+	const port = 22977
+	writeLiveFixture(t, dataDir, port, "")
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	origPoll := adoptedStopPoll
+	adoptedStopPoll = 100 * time.Millisecond
+	t.Cleanup(func() { adoptedStopPoll = origPoll })
+	reaperStarted := make(chan struct{})
+	reaperRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	var hookOnce sync.Once
+	origHook := waitDoneBeforeCloseHook
+	waitDoneBeforeCloseHook = func() {
+		hookOnce.Do(func() {
+			close(reaperStarted)
+			<-reaperRelease
+		})
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(reaperRelease) })
+		waitDoneBeforeCloseHook = origHook
+	})
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	m.mu.Lock()
+	oldPID := m.cmd.Process.Pid
+	m.mu.Unlock()
+	require.NoError(t, syscall.Kill(oldPID, syscall.SIGKILL))
+	require.Eventually(t, func() bool {
+		return !PIDAlive(oldPID)
+	}, time.Second, 10*time.Millisecond, "the first child must exit")
+	require.Eventually(t, func() bool {
+		select {
+		case <-reaperStarted:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond, "the old reaper must be in flight")
+
+	err := m.EnsureRunning(context.Background())
+	require.Error(t, err, "an unreapable previous child must block a second spawn")
+	require.Contains(t, err.Error(), "refusing to spawn another child")
+	require.Contains(t, err.Error(), strconv.Itoa(oldPID), "the loud error names the unreaped child")
+	require.Contains(t, err.Error(), "unreapable", "the loud error names the D-state class")
+
+	m.mu.Lock()
+	currentPID := m.cmd.Process.Pid
+	m.mu.Unlock()
+	require.Equal(t, oldPID, currentPID, "failed replacement must preserve the old child state")
+	releaseOnce.Do(func() { close(reaperRelease) })
+	waitDoneBeforeCloseHook = nil
+	writeLiveFixture(t, dataDir, port, "")
+	require.NoError(t, m.EnsureRunning(context.Background()))
+	m.mu.Lock()
+	newPID := m.cmd.Process.Pid
+	m.mu.Unlock()
+	require.NotEqual(t, oldPID, newPID, "replacement must be a new child")
+	require.False(t, PIDAlive(oldPID), "the dead generation must not remain alive")
+	require.True(t, PIDAlive(newPID), "the replacement generation must be alive")
+	require.Equal(t, 2, strings.Count(log.String(), "core: spawned pid "),
+		"the lifecycle must spawn exactly one replacement child")
+	require.NoError(t, waitPortAccepted(port), "exactly one replacement child must serve")
+}
+
 // TestNewManagerPreservesRollbackRecordAcrossRestarts (T7 fix round 1, I-1):
 // a daemon restart resets the D8 STREAK (it lives in the counting process)
 // but must NOT clobber the rollback record — the restore really happened on
