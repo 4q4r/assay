@@ -2,7 +2,10 @@ package probe
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,4 +63,29 @@ func TestBatchCancellationKeepsCompletedFailureVerdict(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "failed", latest[nodes[0].Key].Status, "completed failure replaces its old PASS")
 	assert.NotContains(t, latest, nodes[1].Key, "interrupted sibling writes no verdict")
+}
+
+func TestInterruptedSequencePreservesSuccessfulAttemptAccounting(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var requests atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) > 1 {
+			cancel()
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(site.Close)
+	socks := newSocksServer(t, site.Listener.Addr().String())
+	n := node(t, "partial-cancel")
+	o := probeNode(ctx, socks.Addr(), &probeJob{node: n, host: n.Host}, Options{
+		URL: site.URL, Timeout: time.Second, Attempts: 3, ExitProbe: falsePtr(),
+	})
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	assert.False(t, o.completed)
+	assert.True(t, o.alive, "successful evidence survives an interrupted later attempt")
+	assert.Equal(t, "semi-passed", o.status)
+	assert.Equal(t, 1, o.checks)
+	assert.Equal(t, 3, o.total, "retain the existing configured-attempt accounting")
 }

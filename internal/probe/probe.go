@@ -629,12 +629,10 @@ func probeNode(ctx context.Context, addr string, job *probeJob, opts Options) *o
 	for range opts.Attempts {
 		if ctx.Err() != nil {
 			o.completed = false
-			break
 		}
 		attempt, aerr := tc.Get(ctx, opts.URL)
 		if cerr := ctx.Err(); cerr != nil && errors.Is(aerr, cerr) {
 			o.completed = false
-			break
 		}
 		if aerr != nil && attempt.Verdict == "" {
 			attempt.Verdict = checker.VerdictFor(aerr, attempt.ConnectMS > 0)
