@@ -15,7 +15,6 @@ package render
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -1223,29 +1222,78 @@ const (
 // the W6 render knobs, defaults preserved). It returns the names of link
 // params that could NOT be placed in the outbound, so the caller can surface
 // them instead of dropping silently.
-func buildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []string, error) {
-	consumed := map[string]bool{}
-	stream, err := buildStreamSettings(n, consumed, cfg)
-	if err != nil {
-		return nil, nil, err
-	}
-	settings, err := buildDialSettings(n, consumed)
-	if err != nil {
-		return nil, nil, err
-	}
-	dropped := make([]string, 0)
-	for k := range n.Params {
-		if !consumed[k] {
-			if materialParams[k] {
-				return nil, nil, fmt.Errorf(
-					"render: outbound %s (%s): link param %q=%q is not renderable for security=%q network=%q "+
-						"and changes transport behavior — refusing the silent drop (L9)",
-					tag, n.Host, k, n.Params[k], stream["security"], stream["network"])
-			}
-			dropped = append(dropped, k)
+// paramSet tracks consumed link-parameter names without a heap allocation for
+// the common case (every rendered protocol consumes at most ~10 parameters).
+type paramSet struct {
+	small    [16]string
+	n        int
+	overflow map[string]bool
+}
+
+func (s *paramSet) mark(k string) {
+	for i := range s.n {
+		if s.small[i] == k {
+			return
 		}
 	}
-	sort.Strings(dropped)
+	if s.n < len(s.small) {
+		s.small[s.n] = k
+		s.n++
+		return
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[string]bool)
+	}
+	s.overflow[k] = true
+}
+
+func (s *paramSet) has(k string) bool {
+	for i := range s.n {
+		if s.small[i] == k {
+			return true
+		}
+	}
+	return s.overflow[k]
+}
+
+func buildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []string, error) {
+	return buildOutboundMode(n, tag, cfg, true)
+}
+
+// buildOutboundMode is THE single outbound builder shared by live rendering,
+// probe batches, and ValidateOutbound. When emit is false (validation mode),
+// every check, refusal class/message, and consumed-param mark executes along
+// the exact same path, skipping only the throwaway map/slice allocations.
+func buildOutboundMode(n *model.Node, tag string, cfg Config, emit bool) (map[string]any, []string, error) {
+	var consumed paramSet
+	stream, network, security, err := buildStreamSettings(n, &consumed, cfg, emit)
+	if err != nil {
+		return nil, nil, err
+	}
+	settings, err := buildDialSettings(n, &consumed, emit)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dropped []string
+	for k := range n.Params {
+		if !consumed.has(k) {
+			if materialParams[k] {
+				return nil, nil, refuse(RefusalMaterialParam,
+					"render: outbound %s (%s): link param %q=%q is not renderable for security=%q network=%q "+
+						"and changes transport behavior — refusing the silent drop (L9)",
+					tag, n.Host, k, n.Params[k], security, network)
+			}
+			if emit {
+				dropped = append(dropped, k)
+			}
+		}
+	}
+	if !emit {
+		return nil, nil, nil
+	}
+	if len(dropped) > 1 {
+		sort.Strings(dropped)
+	}
 	return map[string]any{
 		"tag":            tag,
 		"protocol":       protocolName(n.Scheme),
@@ -1262,6 +1310,60 @@ func buildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []str
 // outbound tag; no pool/proxy namespace applies to throwaway instances).
 func BuildOutbound(n *model.Node, tag string, cfg Config) (map[string]any, []string, error) {
 	return buildOutbound(n, tag, cfg)
+}
+
+// RefusalClass names why the renderer refused a link. A refusal means the
+// link cannot be expressed by this core without silently changing the wire:
+// the builder fails loud instead of dropping the param. The class is the
+// per-reason breakdown the filter stage reports (owner ruling 2026-11-30,
+// item 2) — read from the type, never matched on the message.
+type RefusalClass string
+
+// The refusal classes, one per builder check that can refuse a link.
+const (
+	RefusalRealityNetwork  RefusalClass = "reality-network"  // security=reality on a network the core refuses
+	RefusalRealityKey      RefusalClass = "reality-no-pbk"   // reality without a public key
+	RefusalMaterialParam   RefusalClass = "material-param"   // a transport-changing param the builder cannot place
+	RefusalTransportType   RefusalClass = "transport-type"   // type= names a transport this core does not render
+	RefusalTransportOption RefusalClass = "transport-option" // a transport option the core cannot express
+	RefusalMKCP            RefusalClass = "mkcp"             // mKCP header/seed: removed from the core
+	RefusalAuthMaterial    RefusalClass = "auth-material"    // credential material missing or unparsable
+	RefusalEndpoint        RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
+	RefusalScheme          RefusalClass = "scheme"           // a scheme the builder does not render
+)
+
+// RefusalError is the builder's link-content refusal: the class plus the error
+// the builder has always produced. Error() returns that message unchanged,
+// so every existing error-text pin holds; Unwrap exposes the inner error.
+type RefusalError struct {
+	Class RefusalClass
+	Err   error
+}
+
+func (r *RefusalError) Error() string { return r.Err.Error() }
+func (r *RefusalError) Unwrap() error { return r.Err }
+
+// RefusalClass reports the class behind the consumer-defined seam the
+// filter stage reads (it never imports this package).
+func (r *RefusalError) RefusalClass() string { return string(r.Class) }
+
+// refuse builds a typed refusal with the builder's message.
+func refuse(class RefusalClass, format string, args ...any) *RefusalError {
+	return &RefusalError{Class: class, Err: fmt.Errorf(format, args...)}
+}
+
+// ValidateOutbound is the pre-batch validation seam (owner ruling
+// 2026-11-30, item 2): it reports whether the production outbound renderer
+// accepts the node. nil = renderable — non-material warnings are NOT a
+// refusal, a link whose only issue is a drop-report entry passes; a
+// *RefusalError otherwise. It IS the renderer: the same buildOutbound the live
+// config, the temp instances and the probe batches call, never a second
+// implementation. The hardening knobs cannot refuse a link (they only fill
+// sockopt and fingerprint values), so the verdict is knob-independent; cfg
+// is taken so a call site passes the very knobs its batches will use.
+func ValidateOutbound(n *model.Node, cfg Config) error {
+	_, _, err := buildOutboundMode(n, "link", cfg, false)
+	return err
 }
 
 // protocolName maps the link scheme onto the xray outbound protocol name
@@ -1283,44 +1385,54 @@ func protocolName(scheme string) string {
 // upgrade/kcp/tcp-header) carry the link's own params verbatim. Every param
 // consulted is recorded in consumed so unrendered params surface in the drop
 // report.
-func buildStreamSettings(n *model.Node, consumed map[string]bool, cfg Config) (map[string]any, error) {
+func buildStreamSettings(
+	n *model.Node, consumed *paramSet, cfg Config, emit bool,
+) (map[string]any, string, string, error) {
 	// hysteria2 is scheme-driven, not param-driven: the transport is ALWAYS
 	// hysteria (QUIC) and security is ALWAYS tls — the QUIC dialer errors
 	// "tls config is nil" at runtime otherwise (dialer.go Dial), while -test
 	// would happily pass a no-TLS variant. Rendered below, bypassing the
 	// param-driven network/security resolution.
 	if n.Scheme == "hysteria2" {
-		return buildHysteria2StreamSettings(n, consumed, cfg), nil
+		return buildHysteria2StreamSettings(n, consumed, cfg, emit), "hysteria", "tls", nil
 	}
 	network, err := networkOf(n, consumed)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	security := securityOf(n, consumed)
 	if security == "reality" && !realityNetworks[network] {
-		return nil, fmt.Errorf(
+		return nil, "", "", refuse(RefusalRealityNetwork,
 			"render: outbound with security=reality requires network tcp/xhttp/grpc (core restriction), got %q — "+
 				"the param cannot render, refusing the silent drop (L9)", network)
 	}
-	stream := map[string]any{
-		"network":  network,
-		"security": security,
-		"sockopt":  map[string]any{"tcpMaxSeg": cfg.TCPMaxSeg},
+	var stream map[string]any
+	if emit {
+		stream = map[string]any{
+			"network":  network,
+			"security": security,
+			"sockopt":  map[string]any{"tcpMaxSeg": cfg.TCPMaxSeg},
+		}
 	}
 	switch security {
 	case "tls":
-		stream["tlsSettings"] = buildTLSSettings(n.Params, consumed, cfg.TLSFingerprint)
-	case "reality":
-		rs, err := buildRealitySettings(n.Params, consumed, cfg.TLSFingerprint)
-		if err != nil {
-			return nil, err
+		tls := buildTLSSettings(n.Params, consumed, cfg.TLSFingerprint, emit)
+		if emit {
+			stream["tlsSettings"] = tls
 		}
-		stream["realitySettings"] = rs
+	case "reality":
+		rs, err := buildRealitySettings(n.Params, consumed, cfg.TLSFingerprint, emit)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if emit {
+			stream["realitySettings"] = rs
+		}
 	}
-	if err := applyNetworkSettings(stream, n.Params, consumed); err != nil {
-		return nil, err
+	if err := applyNetworkSettings(stream, network, n.Params, consumed); err != nil {
+		return nil, "", "", err
 	}
-	return stream, nil
+	return stream, network, security, nil
 }
 
 // buildHysteria2StreamSettings renders the verified hysteria2 construct
@@ -1335,8 +1447,11 @@ func buildStreamSettings(n *model.Node, consumed map[string]bool, cfg Config) (m
 // emission would be inert noise, and hysteria2 is not stream-based.
 // The auth credential is the link's userinfo (may be empty — the official
 // URI spec marks it optional; never fabricated).
-func buildHysteria2StreamSettings(n *model.Node, consumed map[string]bool, cfg Config) map[string]any {
-	tls := buildTLSSettings(n.Params, consumed, cfg.TLSFingerprint)
+func buildHysteria2StreamSettings(n *model.Node, consumed *paramSet, cfg Config, emit bool) map[string]any {
+	tls := buildTLSSettings(n.Params, consumed, cfg.TLSFingerprint, emit)
+	if !emit {
+		return nil
+	}
 	return map[string]any{
 		"network":          "hysteria",
 		"security":         "tls",
@@ -1345,30 +1460,41 @@ func buildHysteria2StreamSettings(n *model.Node, consumed map[string]bool, cfg C
 	}
 }
 
-func buildTLSSettings(p map[string]string, consumed map[string]bool, fingerprint string) map[string]any {
-	tls := map[string]any{"fingerprint": fingerprint}
+func buildTLSSettings(p map[string]string, consumed *paramSet, fingerprint string, emit bool) map[string]any {
+	var tls map[string]any
+	if emit {
+		tls = map[string]any{"fingerprint": fingerprint}
+	}
 	// The link's own fp is the same datum (TLS fingerprint) with a mandated
 	// value: the owner override to firefox is deliberate policy, not a drop.
-	consumed["fp"] = true
+	consumed.mark("fp")
 	if v := p["sni"]; v != "" {
-		consumed["sni"] = true
-		tls["serverName"] = v
+		consumed.mark("sni")
+		if emit {
+			tls["serverName"] = v
+		}
 	}
 	if v := p["alpn"]; v != "" {
-		consumed["alpn"] = true
-		tls["alpn"] = strings.Split(v, ",")
+		consumed.mark("alpn")
+		if emit {
+			tls["alpn"] = strings.Split(v, ",")
+		}
 	}
 	// pinSHA256 (hysteria2) → pinnedPeerCertSha256: the SAME datum (hex or
 	// OpenSSL colon-hex, core strips colons, must decode to 32 bytes). An
 	// invalid value fails the xray -test gate loud.
 	if v := p["pinsha256"]; v != "" {
-		consumed["pinsha256"] = true
-		tls["pinnedPeerCertSha256"] = v
+		consumed.mark("pinsha256")
+		if emit {
+			tls["pinnedPeerCertSha256"] = v
+		}
 	}
 	// ech → echConfigList: the same base64 ECH-config-list datum.
 	if v := p["ech"]; v != "" {
-		consumed["ech"] = true
-		tls["echConfigList"] = v
+		consumed.mark("ech")
+		if emit {
+			tls["echConfigList"] = v
+		}
 	}
 	// allowInsecure/insecure are deliberately NOT consumed: this core removed
 	// the feature (config build errors; migrated to pinnedPeerCertSha256), so
@@ -1379,29 +1505,44 @@ func buildTLSSettings(p map[string]string, consumed map[string]bool, fingerprint
 	return tls
 }
 
-func buildRealitySettings(p map[string]string, consumed map[string]bool, fingerprint string) (map[string]any, error) {
-	rs := map[string]any{"fingerprint": fingerprint}
-	consumed["fp"] = true // owner-mandated firefox override, same datum (see buildTLSSettings)
+func buildRealitySettings(
+	p map[string]string, consumed *paramSet, fingerprint string, emit bool,
+) (map[string]any, error) {
+	var rs map[string]any
+	if emit {
+		rs = map[string]any{"fingerprint": fingerprint}
+	}
+	consumed.mark("fp") // owner-mandated firefox override, same datum (see buildTLSSettings)
 	if v := p["sni"]; v != "" {
-		consumed["sni"] = true
-		rs["serverName"] = v
+		consumed.mark("sni")
+		if emit {
+			rs["serverName"] = v
+		}
 	}
 	if p["pbk"] == "" {
-		return nil, errors.New("render: reality node has no pbk (auth material missing)")
+		return nil, refuse(RefusalRealityKey, "render: reality node has no pbk (auth material missing)")
 	}
-	consumed["pbk"] = true
-	rs["publicKey"] = p["pbk"]
+	consumed.mark("pbk")
+	if emit {
+		rs["publicKey"] = p["pbk"]
+	}
 	if v := p["sid"]; v != "" {
-		consumed["sid"] = true
-		rs["shortId"] = v
+		consumed.mark("sid")
+		if emit {
+			rs["shortId"] = v
+		}
 	}
 	if v := p["spx"]; v != "" {
-		consumed["spx"] = true
-		rs["spiderX"] = v
+		consumed.mark("spx")
+		if emit {
+			rs["spiderX"] = v
+		}
 	}
 	if v := p["pqv"]; v != "" {
-		consumed["pqv"] = true
-		rs["mldsa65Verify"] = v
+		consumed.mark("pqv")
+		if emit {
+			rs["mldsa65Verify"] = v
+		}
 	}
 	return rs, nil
 }
@@ -1419,8 +1560,8 @@ func buildRealitySettings(p map[string]string, consumed map[string]bool, fingerp
 //     mkcp-original / mkcp-aes128gcm) — links carrying them fail loud;
 //   - xhttp: mode/path/host plus an extra JSON-object passthrough;
 //   - http/h2/h3/quic/unknown: refused loud with the param named.
-func applyNetworkSettings(stream map[string]any, p map[string]string, consumed map[string]bool) error {
-	switch stream["network"] {
+func applyNetworkSettings(stream map[string]any, network string, p map[string]string, consumed *paramSet) error {
+	switch network {
 	case networkTCP:
 		return applyTCPSettings(stream, p, consumed)
 	case networkWS:
@@ -1437,50 +1578,61 @@ func applyNetworkSettings(stream map[string]any, p map[string]string, consumed m
 	return nil
 }
 
-func applyTCPSettings(stream map[string]any, p map[string]string, consumed map[string]bool) error {
+func applyTCPSettings(stream map[string]any, p map[string]string, consumed *paramSet) error {
 	headerType := strings.ToLower(p["headerType"])
-	consumed["headerType"] = true
+	consumed.mark("headerType")
 	switch headerType {
 	case "", "none":
 		return nil
 	case "http":
-		stream["tcpSettings"] = map[string]any{"header": tcpHTTPObfuscation(p["host"], p["path"])}
-		consumed["host"] = true
-		consumed["path"] = true
+		if stream != nil {
+			stream["tcpSettings"] = map[string]any{"header": tcpHTTPObfuscation(p["host"], p["path"])}
+		}
+		consumed.mark("host")
+		consumed.mark("path")
 		return nil
 	default:
-		return fmt.Errorf(
+		return refuse(RefusalTransportOption,
 			"render: tcp header type %q is not renderable (xray supports none|http) — "+
 				"refusing the silent drop of param headerType=%q (L9)", headerType, p["headerType"])
 	}
 }
 
-func applyWSSettings(stream map[string]any, p map[string]string, consumed map[string]bool) error {
-	ws := map[string]any{}
+func applyWSSettings(stream map[string]any, p map[string]string, consumed *paramSet) error {
+	var ws map[string]any
+	if stream != nil {
+		ws = map[string]any{}
+	}
 	if v := p["path"]; v != "" {
-		consumed["path"] = true
-		ws["path"] = v
+		consumed.mark("path")
+		if ws != nil {
+			ws["path"] = v
+		}
 	}
 	if v := p["ed"]; v != "" {
-		consumed["ed"] = true
-		base := ws["path"]
-		if s, ok := base.(string); !ok || s == "" {
-			base = "/"
+		consumed.mark("ed")
+		if ws != nil {
+			base := ws["path"]
+			if s, ok := base.(string); !ok || s == "" {
+				base = "/"
+			}
+			ws["path"] = appendEarlyData(base.(string), v)
 		}
-		ws["path"] = appendEarlyData(base.(string), v)
 	}
 	if v := p["ehs"]; v != "" {
-		consumed["ehs"] = true
+		consumed.mark("ehs")
 		if v != wsEarlyDataHeader {
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: ws earlyDataHeaderName %q is not renderable — the xray websocket transport always uses "+
 					"the fixed %q header (no config field); a different value would change semantics, refusing (L9)",
 				v, wsEarlyDataHeader)
 		}
 	}
 	if v := p["host"]; v != "" {
-		consumed["host"] = true
-		ws["host"] = v
+		consumed.mark("host")
+		if ws != nil {
+			ws["host"] = v
+		}
 	}
 	if len(ws) > 0 {
 		stream["wsSettings"] = ws
@@ -1488,31 +1640,40 @@ func applyWSSettings(stream map[string]any, p map[string]string, consumed map[st
 	return nil
 }
 
-func applyHTTPUpgradeSettings(stream map[string]any, p map[string]string, consumed map[string]bool) error {
-	hu := map[string]any{}
+func applyHTTPUpgradeSettings(stream map[string]any, p map[string]string, consumed *paramSet) error {
+	var hu map[string]any
+	if stream != nil {
+		hu = map[string]any{}
+	}
 	if v := p["path"]; v != "" {
-		consumed["path"] = true
-		hu["path"] = v
+		consumed.mark("path")
+		if hu != nil {
+			hu["path"] = v
+		}
 	}
 	if v := p["ed"]; v != "" {
-		consumed["ed"] = true
-		base := hu["path"]
-		if s, ok := base.(string); !ok || s == "" {
-			base = "/"
+		consumed.mark("ed")
+		if hu != nil {
+			base := hu["path"]
+			if s, ok := base.(string); !ok || s == "" {
+				base = "/"
+			}
+			hu["path"] = appendEarlyData(base.(string), v)
 		}
-		hu["path"] = appendEarlyData(base.(string), v)
 	}
 	if v := p["ehs"]; v != "" {
-		consumed["ehs"] = true
+		consumed.mark("ehs")
 		if v != wsEarlyDataHeader {
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: httpupgrade earlyDataHeaderName %q is not renderable — the core always uses %q; refusing (L9)",
 				v, wsEarlyDataHeader)
 		}
 	}
 	if v := p["host"]; v != "" {
-		consumed["host"] = true
-		hu["host"] = v
+		consumed.mark("host")
+		if hu != nil {
+			hu["host"] = v
+		}
 	}
 	if len(hu) > 0 {
 		stream["httpupgradeSettings"] = hu
@@ -1520,22 +1681,29 @@ func applyHTTPUpgradeSettings(stream map[string]any, p map[string]string, consum
 	return nil
 }
 
-func applyGRPCSettings(stream map[string]any, p map[string]string, consumed map[string]bool) error {
-	gs := map[string]any{}
+func applyGRPCSettings(stream map[string]any, p map[string]string, consumed *paramSet) error {
+	var gs map[string]any
+	if stream != nil {
+		gs = map[string]any{}
+	}
 	if v := p["serviceName"]; v != "" {
-		consumed["serviceName"] = true
-		gs["serviceName"] = v
+		consumed.mark("serviceName")
+		if gs != nil {
+			gs["serviceName"] = v
+		}
 	}
 	if v := p["mode"]; v != "" {
-		consumed["mode"] = true
+		consumed.mark("mode")
 		switch strings.ToLower(v) {
 		case "multi":
-			gs["multiMode"] = true
+			if gs != nil {
+				gs["multiMode"] = true
+			}
 		case "gun":
 			// gun is the default (multiMode=false) — the datum renders as the
 			// absence of multiMode.
 		default:
-			return fmt.Errorf(
+			return refuse(RefusalTransportOption,
 				"render: grpc mode %q is not renderable (xray grpc modes: gun|multi) — refusing the silent drop (L9)", v)
 		}
 	}
@@ -1551,10 +1719,10 @@ func applyGRPCSettings(stream map[string]any, p map[string]string, consumed map[
 // mkcp-original & mkcp-aes128gcm") — a link carrying them cannot be expressed
 // by this core and must fail loud instead of rendering a silently different
 // transport.
-func applyKCPSettings(p map[string]string, _ map[string]bool) error {
+func applyKCPSettings(p map[string]string, _ *paramSet) error {
 	for _, k := range []string{"seed", "headerType"} {
 		if v := p[k]; v != "" {
-			return fmt.Errorf(
+			return refuse(RefusalMKCP,
 				"render: mKCP param %s=%q is not renderable — the feature was removed from xray 26.3.27 "+
 					"(migrated to finalmask/udp header-* & mkcp-original & mkcp-aes128gcm), refusing the silent drop (L9)",
 				k, v)
@@ -1563,12 +1731,17 @@ func applyKCPSettings(p map[string]string, _ map[string]bool) error {
 	return nil
 }
 
-func applyXHTTPSettings(stream map[string]any, p map[string]string, consumed map[string]bool) {
-	xs := map[string]any{}
+func applyXHTTPSettings(stream map[string]any, p map[string]string, consumed *paramSet) {
+	var xs map[string]any
+	if stream != nil {
+		xs = map[string]any{}
+	}
 	for _, k := range []string{"host", "path", "mode"} {
 		if v := p[k]; v != "" {
-			consumed[k] = true
-			xs[k] = v
+			consumed.mark(k)
+			if xs != nil {
+				xs[k] = v
+			}
 		}
 	}
 	if v := p["extra"]; v != "" {
@@ -1577,11 +1750,13 @@ func applyXHTTPSettings(stream map[string]any, p map[string]string, consumed map
 		// `null` — still not an object, still behavior-changing material:
 		// leave it unconsumed so materialParams fails the render loud (M-2).
 		if err := json.Unmarshal([]byte(v), &extra); err == nil && extra != nil {
-			consumed["extra"] = true
+			consumed.mark("extra")
 			// Parsed into a map so the deterministic sorted-key marshal
 			// applies; a JSON object passthrough is what xhttpSettings.extra
 			// expects (json.RawMessage field in the core's SplitHTTPConfig).
-			xs["extra"] = extra
+			if xs != nil {
+				xs["extra"] = extra
+			}
 		}
 		// An extra value that is not a JSON object stays unconsumed → it
 		// fails the render loud via materialParams (M-2), it is never
@@ -1593,20 +1768,20 @@ func applyXHTTPSettings(stream map[string]any, p map[string]string, consumed map
 }
 
 // buildDialSettings renders the protocol-specific dial block.
-func buildDialSettings(n *model.Node, consumed map[string]bool) (map[string]any, error) {
+func buildDialSettings(n *model.Node, consumed *paramSet, emit bool) (map[string]any, error) {
 	switch n.Scheme {
 	case "vless":
-		return buildVLESSDial(n, consumed), nil
+		return buildVLESSDial(n, consumed, emit), nil
 	case "trojan":
-		return buildTrojanDial(n), nil
+		return buildTrojanDial(n, emit), nil
 	case "vmess":
-		return buildVMESSDial(n, consumed)
+		return buildVMESSDial(n, consumed, emit)
 	case "ss":
-		return buildSSDial(n, consumed)
+		return buildSSDial(n, consumed, emit)
 	case "hysteria2":
-		return buildHysteria2Dial(n)
+		return buildHysteria2Dial(n, emit)
 	default:
-		return nil, fmt.Errorf("render: unsupported scheme %q", n.Scheme)
+		return nil, refuse(RefusalScheme, "render: unsupported scheme %q", n.Scheme)
 	}
 }
 
@@ -1616,10 +1791,13 @@ func buildDialSettings(n *model.Node, consumed map[string]bool) (map[string]any,
 // empty-host guard is defensive: a record with a lost host would hit the
 // core's own nil-pointer PANIC (HysteriaClientConfig.Build → Address.Build,
 // probed 2026-10-28: SIGSEGV) — the renderer refuses loud instead.
-func buildHysteria2Dial(n *model.Node) (map[string]any, error) {
+func buildHysteria2Dial(n *model.Node, emit bool) (map[string]any, error) {
 	if n.Host == "" {
-		return nil, errors.New(
+		return nil, refuse(RefusalEndpoint,
 			"render: hysteria2 outbound has an empty host — refusing: the core's own builder panics on a nil address (L9)")
+	}
+	if !emit {
+		return nil, nil
 	}
 	return map[string]any{"version": 2, keyAddress: n.Host, keyPort: n.Port}, nil
 }
@@ -1630,21 +1808,24 @@ func buildHysteria2Dial(n *model.Node) (map[string]any, error) {
 // cannot be expressed by this core and fails loud instead of rendering a
 // silently different transport). Method and password are auth material: an
 // empty one fails the render (M-f precedent).
-func buildSSDial(n *model.Node, consumed map[string]bool) (map[string]any, error) {
+func buildSSDial(n *model.Node, consumed *paramSet, emit bool) (map[string]any, error) {
 	if v := n.Params["plugin"]; v != "" {
-		return nil, fmt.Errorf(
+		return nil, refuse(RefusalTransportOption,
 			"render: shadowsocks outbound %s: link param %q=%q is not renderable — the xray 26.3.27 "+
 				"shadowsocks outbound has no SIP003 plugin support (no plugin/pluginOpts config fields), "+
 				"and dropping the plugin would silently change the transport; refusing (L9)", n.Host, "plugin", v)
 	}
 	method := n.Params["method"]
-	consumed["method"] = true
+	consumed.mark("method")
 	password := n.Params["password"]
-	consumed["password"] = true
+	consumed.mark("password")
 	if method == "" || password == "" {
-		return nil, fmt.Errorf(
+		return nil, refuse(RefusalAuthMaterial,
 			"render: shadowsocks outbound %s: method/password missing from the link record — "+
 				"auth material, refusing to render an empty credential (L9)", n.Host)
+	}
+	if !emit {
+		return nil, nil
 	}
 	return map[string]any{"servers": []any{map[string]any{
 		keyAddress: n.Host,
@@ -1654,11 +1835,17 @@ func buildSSDial(n *model.Node, consumed map[string]bool) (map[string]any, error
 	}}}, nil
 }
 
-func buildVLESSDial(n *model.Node, consumed map[string]bool) map[string]any {
+func buildVLESSDial(n *model.Node, consumed *paramSet, emit bool) map[string]any {
+	flow := n.Params["flow"]
+	if flow != "" {
+		consumed.mark("flow")
+	}
+	if !emit {
+		return nil
+	}
 	user := map[string]any{"id": n.UUID, "encryption": "none"}
-	if v := n.Params["flow"]; v != "" {
-		consumed["flow"] = true
-		user["flow"] = v
+	if flow != "" {
+		user["flow"] = flow
 	}
 	return map[string]any{"vnext": []any{map[string]any{
 		keyAddress: n.Host,
@@ -1667,7 +1854,10 @@ func buildVLESSDial(n *model.Node, consumed map[string]bool) map[string]any {
 	}}}
 }
 
-func buildTrojanDial(n *model.Node) map[string]any {
+func buildTrojanDial(n *model.Node, emit bool) map[string]any {
+	if !emit {
+		return nil
+	}
 	return map[string]any{"servers": []any{map[string]any{
 		keyAddress: n.Host,
 		keyPort:    n.Port,
@@ -1675,7 +1865,7 @@ func buildTrojanDial(n *model.Node) map[string]any {
 	}}}
 }
 
-func buildVMESSDial(n *model.Node, consumed map[string]bool) (map[string]any, error) {
+func buildVMESSDial(n *model.Node, consumed *paramSet, emit bool) (map[string]any, error) {
 	aid := 0
 	if v := n.Params["aid"]; v != "" {
 		parsed, err := strconv.Atoi(v)
@@ -1684,18 +1874,21 @@ func buildVMESSDial(n *model.Node, consumed map[string]bool) (map[string]any, er
 			// the render loud (L9) — silently rendering alterId 0 would break
 			// the handshake in the field. Consumed only on success, so an
 			// unplaced aid can never vanish from the reporting path.
-			return nil, fmt.Errorf(
+			return nil, refuse(RefusalAuthMaterial,
 				"render: vmess outbound %s: link param %q=%q is not a number — refusing silent alterId 0 (L9)",
 				n.Host, "aid", v)
 		}
-		consumed["aid"] = true
+		consumed.mark("aid")
 		aid = parsed
 	}
 	security := n.Params["scy"]
 	if security == "" {
 		security = "auto"
 	} else {
-		consumed["scy"] = true
+		consumed.mark("scy")
+	}
+	if !emit {
+		return nil, nil
 	}
 	return map[string]any{"vnext": []any{map[string]any{
 		keyAddress: n.Host,
@@ -1709,24 +1902,24 @@ func buildVMESSDial(n *model.Node, consumed map[string]bool) (map[string]any, er
 // param named — removed transports (http/h2/h3/quic on 26.3.27) carry their
 // upstream migration note, unknown values a plain unsupported error (L9: the
 // network choice IS transport behavior; a silent fallback would change it).
-func networkOf(n *model.Node, consumed map[string]bool) (string, error) {
+func networkOf(n *model.Node, consumed *paramSet) (string, error) {
 	raw := n.Params["type"]
 	if raw == "" {
 		raw = n.Params["net"]
 	}
-	consumed["type"] = true
-	consumed["net"] = true
+	consumed.mark("type")
+	consumed.mark("net")
 	if raw == "" {
 		return networkTCP, nil
 	}
 	canonical, ok := networkAliases[strings.ToLower(raw)]
 	if !ok {
 		if reason, removed := removedNetworks[strings.ToLower(raw)]; removed {
-			return "", fmt.Errorf(
+			return "", refuse(RefusalTransportType,
 				"render: outbound (host %s): link param type=%q is not renderable — %s, "+
 					"refusing the silent drop (L9)", n.Host, raw, reason)
 		}
-		return "", fmt.Errorf(
+		return "", refuse(RefusalTransportType,
 			"render: outbound %s: link param type=%q names a transport the renderer does not support "+
 				"(supported: tcp/raw, ws/websocket, httpupgrade, grpc, kcp/mkcp, xhttp/splithttp) — refusing (L9)",
 			n.Host, raw)
@@ -1734,21 +1927,21 @@ func networkOf(n *model.Node, consumed map[string]bool) (string, error) {
 	return canonical, nil
 }
 
-func securityOf(n *model.Node, consumed map[string]bool) string {
+func securityOf(n *model.Node, consumed *paramSet) string {
 	if n.Security == "tls" || n.Security == "reality" {
 		// Both spellings feed NewNode's security resolution (params.security,
 		// params.tls, trojan-is-tls) — the same datum either way.
-		consumed["security"] = true
-		consumed["tls"] = true
+		consumed.mark("security")
+		consumed.mark("tls")
 		return n.Security
 	}
 	if n.Scheme == "trojan" {
-		consumed["security"] = true
-		consumed["tls"] = true
+		consumed.mark("security")
+		consumed.mark("tls")
 		return "tls" // trojan is TLS by definition
 	}
-	consumed["security"] = true
-	consumed["tls"] = true
+	consumed.mark("security")
+	consumed.mark("tls")
 	return "none"
 }
 

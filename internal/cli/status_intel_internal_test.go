@@ -1119,10 +1119,11 @@ func TestStatusJSONGolden(t *testing.T) {
 }
 
 // TestStatusJSONOverlapComposition pins that both flags compose: --json
-// --overlap emits the SAME JSON document (the matrix is always included).
+// --overlap emits the SAME payload (the matrix is always included). Only
+// generated_at changes independently with each command's wall clock.
 func TestStatusJSONOverlapComposition(t *testing.T) {
 	cfgPath := statusIntelFixture(t)
-	run := func(overlap bool) string {
+	run := func(overlap bool) map[string]json.RawMessage {
 		out := &bytes.Buffer{}
 		cmd := newStatusCommand(&cfgPath)
 		cmd.SetOut(out)
@@ -1131,7 +1132,15 @@ func TestStatusJSONOverlapComposition(t *testing.T) {
 			require.NoError(t, cmd.Flags().Set("overlap", "true"))
 		}
 		require.NoError(t, runStatus(cmd, explicitResolved(t, cfgPath)))
-		return out.String()
+		var doc map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(out.Bytes(), &doc))
+		require.Contains(t, doc, "generated_at")
+		var generatedAt string
+		require.NoError(t, json.Unmarshal(doc["generated_at"], &generatedAt))
+		_, err := time.Parse(time.RFC3339, generatedAt)
+		require.NoError(t, err)
+		delete(doc, "generated_at")
+		return doc
 	}
 	assert.Equal(t, run(false), run(true),
 		"--overlap must not change the JSON payload (the matrix is always part of it)")

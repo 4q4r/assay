@@ -470,8 +470,8 @@ func (f *fakeBatchInstance) Close() error    { return nil }
 
 // TestRunWithBatchFactoryTCPPrefilterWave pins the fixture-level integration:
 // the pre-filter runs BEFORE batching — dead endpoints never reach the batch
-// factory nor the results file (their previous probe history stays untouched
-// — no fake writes), alive endpoints and UDP bypasses do.
+// factory and get the pre-filter FAILED verdict (owner ruling «А»: the cheap
+// dial is a check), alive endpoints and UDP bypasses reach the real probe.
 func TestRunWithBatchFactoryTCPPrefilterWave(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("OK — the tunnel reached the target."))
@@ -517,25 +517,25 @@ func TestRunWithBatchFactoryTCPPrefilterWave(t *testing.T) {
 	assert.ElementsMatch(t, []string{alive.Key, hy.Key}, batchedKeys,
 		"dead endpoint never reaches the batch factory; hysteria2 arrives despite a dead TCP endpoint")
 
-	require.Len(t, results, 2, "the excluded node produces NO wave record (no fake writes)")
-	gotKeys := map[string]bool{}
+	require.Len(t, results, 3, "every node ends the wave with a record")
+	byKey := map[string]store.ProbeResult{}
 	for _, r := range results {
-		gotKeys[r.Key] = true
+		byKey[r.Key] = r
 	}
-	assert.Contains(t, gotKeys, alive.Key)
-	assert.Contains(t, gotKeys, hy.Key)
-	assert.NotContains(t, gotKeys, dead.Key)
-	for _, r := range results {
-		if r.Key == alive.Key {
-			assert.True(t, r.Alive, "alive node probed through the batch instance")
-		}
-	}
+	assert.True(t, byKey[alive.Key].Alive, "alive node probed through the batch instance")
+	assert.NotEqual(t, FailureKindPrefilter, byKey[hy.Key].FailureKind,
+		"the UDP bypass reaches the real probe")
+	assert.Equal(t, FailureKindPrefilter, byKey[dead.Key].FailureKind,
+		"the pre-filtered node carries the pre-filter failed verdict")
+	assert.False(t, byKey[dead.Key].Alive)
 
 	stored, err := store.ReadProbeResults(resultsPath)
 	require.NoError(t, err)
-	assert.Len(t, stored, 2, "the probe log carries exactly the probed nodes")
+	assert.Len(t, stored, 3, "the probe log carries the two probes and the pre-filter verdict")
 	for _, r := range stored {
-		assert.NotEqual(t, dead.Key, r.Key, "no probe-log write for the pre-filtered node")
+		if r.Key == dead.Key {
+			assert.Equal(t, FailureKindPrefilter, r.FailureKind)
+		}
 	}
 }
 
