@@ -854,11 +854,11 @@ func classifierFor(cfg *config.Config, p paths, progress io.Writer) *geo.Classif
 // file (audit F1 write-invalidation contract).
 func flushClassifier(
 	clf *geo.Classifier, cmd *cobra.Command, p paths, nodes []*model.Node, started time.Time, r *waveRecordCache,
+	results []store.ProbeResult,
 ) {
-	probeByKey, err := r.ReadLatestProbe(p.probeResults)
-	if err != nil {
-		outf(cmd.OutOrStdout(), "ERROR: classification flush skipped — probe store read failed: %v\n", err)
-		return
+	probeByKey := make(map[string]store.ProbeResult, len(results))
+	for _, result := range results {
+		probeByKey[result.Key] = result
 	}
 	wave := uint64(0)
 	if ws, werr := store.ReadWaveState(p.waveState); werr == nil {
@@ -945,18 +945,20 @@ func runProbe(
 	// unlock battery v2 — through the SAME hot xray instance the probe just
 	// passed, before that instance is torn down. [geo].unlock_probes is the
 	// explicit-off escape hatch: false = probe-only wave (no classification).
-	if clf := classifierFor(cfg, p, cmd.OutOrStdout()); clf != nil {
+	clf := classifierFor(cfg, p, cmd.OutOrStdout())
+	if clf != nil {
 		opts.Classifier = clf.ClassifyNode
-		defer flushClassifier(clf, cmd, p, nodes, classifyStart, r)
 	}
 	results, err := probe.RunWithBatchFactory(context.Background(), nodes, factory, batchFactory, opts, p.probeResults)
 	if err != nil {
 		return err
 	}
+	if clf != nil {
+		defer flushClassifier(clf, cmd, p, nodes, classifyStart, r, results)
+	}
 	// probe.Run rewrote the probe journal inside the store layer
 	// (AppendProbeResults): any journal entry the wave cached before the
-	// write is stale — drop it so the deferred flush (and every later
-	// consumer) reads the post-write truth (audit F1 write-invalidation).
+	// write is stale — drop it so later consumers read the post-write truth.
 	r.InvalidateProbe()
 	if cfg.Probe.CalibrationEnabled {
 		// The calibration sees only the nodes that reached a probe: a

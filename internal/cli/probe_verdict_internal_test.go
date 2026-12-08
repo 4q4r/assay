@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 
 	"assay/internal/checker"
 	"assay/internal/config"
+	"assay/internal/geo"
 	"assay/internal/model"
 	"assay/internal/probe"
 	"assay/internal/prune"
@@ -227,35 +229,11 @@ func rulingALinesByKey(t *testing.T, path string, keyOf func(string) (string, er
 	return out
 }
 
-// assertLivenessUntouched pins what "stored state unchanged" means for a
-// geo record of a node that was not probed this wave: every liveness field
-// (alive, last_probe, rtt, speed) is byte-for-byte the previous one. The
-// flush still refreshes the bookkeeping stamps of any node whose journal
-// record is a PASS, probed this wave or not (base behaviour,
-// geo.mergeGeoRecords): last_seen, alive_streak, alive_wave_seq and
-// last_alive_at may move — that is recorded in the report (section 10, the
-// stale-evidence question), not changed here.
+// assertLivenessUntouched requires the entire row to survive an unprobed
+// wave, including bookkeeping: old evidence cannot count as a new PASS.
 func assertLivenessUntouched(t *testing.T, role, before, after string) {
 	t.Helper()
-	var b, a map[string]any
-	require.NoError(t, json.Unmarshal([]byte(before), &b))
-	require.NoError(t, json.Unmarshal([]byte(after), &a))
-	for _, field := range []string{"alive", "last_probe", "rtt_ms", "speed_bps", "country", "tag", "host", "port"} {
-		assert.Equal(t, b[field], a[field], "role %s: geo field %q unchanged", role, field)
-	}
-	allowed := map[string]bool{"last_seen": true, "alive_streak": true, "last_alive_at": true, "alive_wave_seq": true}
-	for field := range a {
-		if !equalJSON(b[field], a[field]) {
-			assert.True(t, allowed[field], "role %s: unexpected geo change in %q: %v -> %v",
-				role, field, b[field], a[field])
-		}
-	}
-}
-
-func equalJSON(a, b any) bool {
-	ab, _ := json.Marshal(a)
-	bb, _ := json.Marshal(b)
-	return string(ab) == string(bb)
+	assert.Equal(t, before, after, "role %s: unprobed geo row stays byte-identical", role)
 }
 
 var rulingACompleteLine = regexp.MustCompile(
@@ -270,7 +248,7 @@ var rulingACompleteLine = regexp.MustCompile(
 // refusal wave reads at a glance. reasons is the expected split text
 // ("refused 1", or "none" when nothing was dropped).
 func requireCompleteLine(
-	t *testing.T, out string, alive, probed, candidates, dropped, carried, skipped int, reasons string,
+	t *testing.T, out string, probed, candidates, dropped, carried, skipped int, reasons string,
 ) {
 	t.Helper()
 	m := rulingACompleteLine.FindStringSubmatch(out)
@@ -282,7 +260,7 @@ func requireCompleteLine(
 		require.NoError(t, err)
 		got = append(got, n)
 	}
-	assert.Equal(t, []int{alive, probed, probed, candidates, dropped, carried, skipped}, got)
+	assert.Equal(t, []int{0, probed, probed, candidates, dropped, carried, skipped}, got)
 	assert.Equal(t, reasons, m[6], "the per-reason split of the cheap-dial drop")
 	assert.Equal(t, probed+dropped+carried+skipped, candidates,
 		"the four rows sum to the candidate count")
@@ -320,7 +298,7 @@ func TestPrefilterVerdictFollowsProbeFailurePath(t *testing.T) {
 	out := f.wave(t)
 
 	// (f) the summary line, with the cheap-dial drop reason on the same line.
-	requireCompleteLine(t, out, 0, 1, 4, 1, 0, 2, "refused 1")
+	requireCompleteLine(t, out, 1, 4, 1, 0, 2, "refused 1")
 	assert.Contains(t, out, "probe carry-over: 0 nodes carried over without a verdict "+
 		"(no real probe outcome this wave; stored state unchanged): no-port 0, instance-boot 0, wave-ended 0")
 
@@ -447,7 +425,7 @@ func TestCarryOverNoPortKeepsNodeSelectable(t *testing.T) {
 
 	out := f.wave(t)
 
-	requireCompleteLine(t, out, 0, 0, 1, 0, 1, 0, "none")
+	requireCompleteLine(t, out, 0, 1, 0, 1, 0, "none")
 	assert.Contains(t, out, "probe carry-over: 1 nodes carried over without a verdict "+
 		"(no real probe outcome this wave; stored state unchanged): no-port 1, instance-boot 0, wave-ended 0")
 	assert.Contains(t, out, "[probe].instance_port_band", "the remedy is named")
@@ -490,4 +468,59 @@ func TestKnownAliveSetIgnoresBothFailureKinds(t *testing.T) {
 	assert.Equal(t, 5, ka[pfKey].AliveStreak, "the pre-filter verdict follows the same path: no eviction")
 	assert.Contains(t, ka, rdKey)
 	assert.Contains(t, ka, pfKey)
+}
+
+func TestFlushClassifierPreservesFreshPassBesideCarriedFailure(t *testing.T) {
+	f := newRulingAFixture(t)
+	port := f.site.Listener.Addr().(*net.TCPAddr).Port
+	a, b := f.node("sibling-a", port), f.node("sibling-b", port)
+	if a.Key > b.Key {
+		a, b = b, a
+	}
+	nodes := []*model.Node{a, b}
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-time.Hour)
+	previous := &model.GeoRecord{
+		Tag: "pool-de-sibling", Source: a.Source, Scheme: a.Scheme, Host: a.Host, Port: a.Port,
+		Country: "de", Alive: true, LastProbe: old.Format(time.RFC3339), RTTMs: 150,
+	}
+	require.NoError(t, store.WriteNodes(f.p.filtered, nodes))
+	require.NoError(t, store.WriteGeoSorted(f.p.geoBase, []*model.GeoRecord{previous}))
+	require.NoError(t, store.AppendProbeResults(f.p.probeResults, []store.ProbeResult{
+		{Key: b.Key, Host: b.Host, Alive: false, Status: "failed", CheckedAt: old},
+	}))
+	aliveAddr, stop := replaySocksServer(t, f.site.Listener.Addr().String())
+	defer stop()
+	factory := func(_ context.Context, n *model.Node) (checker.SocksInstance, error) {
+		if n.Key == b.Key {
+			return nil, errors.New("fixture: sibling failed to boot")
+		}
+		return &replayBatchInstance{addrs: []string{aliveAddr}}, nil
+	}
+	off := false
+	var report probe.WaveReport
+	results, err := probe.Run(t.Context(), nodes, factory, probe.Options{
+		Timeout: time.Second, Threads: 1, URL: f.site.URL, Attempts: 1,
+		ExitProbe: &off, TCPPrefilter: &off, Now: func() time.Time { return now }, Report: &report,
+	}, f.p.probeResults)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.True(t, results[0].Alive)
+	require.Equal(t, 1, report.CarriedOver)
+	journalBefore := f.journalLines(t)[b.Key]
+	cmd := &cobra.Command{}
+	cmd.SetOut(&bytes.Buffer{})
+	clf := geo.NewClassifier(geo.ClassifyInput{DataDir: f.p.dataDir})
+	flushClassifier(clf, cmd, f.p, nodes, now, nil, results)
+	records, err := store.ReadGeo(f.p.geoBase)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.True(t, records[0].Alive, "historical failure of carried B cannot overwrite fresh PASS of A")
+	assert.Equal(t, now.Format(time.RFC3339), records[0].LastProbe)
+	assert.Equal(t, journalBefore, f.journalLines(t)[b.Key], "carried historical journal row stays unchanged")
+	require.NoError(t, runSelect(cmd, f.cfg, nil))
+	selection, err := store.ReadSelection(f.p.selection)
+	require.NoError(t, err)
+	require.Len(t, selection.Nodes, 1)
+	assert.Equal(t, a.Key, selection.Nodes[0].Key)
 }
