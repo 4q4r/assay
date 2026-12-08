@@ -211,8 +211,10 @@ func TestPortLedgerStressNoDoubleReservation(t *testing.T) {
 			}
 		}(w)
 	}
-	wg.Wait()
-	close(errs)
+	go func() {
+		wg.Wait()
+		close(errs)
+	}()
 	for err := range errs {
 		t.Error(err)
 	}

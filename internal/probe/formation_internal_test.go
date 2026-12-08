@@ -17,6 +17,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -222,8 +223,15 @@ func TestPortAwareFormationThreadsExceedBandFloorsAtOne(t *testing.T) {
 	portSem := make(chan struct{}, 3) // simulates a 3-port ledger with wait
 	var peak atomic.Int64
 	var live atomic.Int64
+	var sizesMu sync.Mutex
+	var sizes []int
 	bf := func(ctx context.Context, batch []*model.Node) (BatchSocksInstance, error) {
-		require.Len(t, batch, 1, "when threads > band, every chunk holds one node")
+		sizesMu.Lock()
+		sizes = append(sizes, len(batch))
+		sizesMu.Unlock()
+		if len(batch) != 1 {
+			return nil, fmt.Errorf("when threads > band, expected one node per chunk, got %d", len(batch))
+		}
 		select {
 		case portSem <- struct{}{}:
 		case <-ctx.Done():
@@ -258,6 +266,7 @@ func TestPortAwareFormationThreadsExceedBandFloorsAtOne(t *testing.T) {
 
 	results, err := RunWithBatchFactory(context.Background(), nodes, nil, bf, opts, "")
 	require.NoError(t, err)
+	assert.Equal(t, []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, sizes)
 	require.Len(t, results, 12)
 	for _, r := range results {
 		assert.True(t, r.Alive)
