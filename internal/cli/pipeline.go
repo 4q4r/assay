@@ -2509,25 +2509,36 @@ const daemonOwnsCoreMessage = "the daemon owns the core — restart the unit or 
 //
 //	-test gate via [core].xray_bin (S1) → dated backup under the C1 name
 //	(backups/config.json.bak-<ts>) → atomic replace of live.json →
-//	manager.Restart → Healthy → RecordHealth (D8 strikes, post-activation
+//	manager.Restart → WaitHealthy (bounded observatory warm-up wait,
+//	interruptible by stop) → RecordHealth (D8 strikes, post-activation
 //	ONLY per C3).
 //
 // No-op shapes stay loud and touch nothing: a byte-identical candidate is
 // "no changes" (and revives a dead core — the minimal crash-recovery seam
 // between waves); a missing candidate means the render leg skipped the wave
-// (empty pool / not run). The replace→restart→health sequence is ONE
-// non-interruptible step (the W17 contract — the shutdown checkpoint fires
-// only between wave stages).
+// (empty pool / not run). The replace→restart sequence is non-interruptible
+// (the W17 contract — the shutdown checkpoint fires only between wave
+// stages); the post-restart health warm-up wait reacts promptly to the
+// wave's stop signal without recording a strike.
 func runActivateStage(cmd *cobra.Command, cfg *config.Config) error {
 	// The one-shot entry: a transient manager (S3 — refuses loud under the
 	// daemon's flock, spawns transiently when daemon-less).
-	return runActivateStageWithManager(cmd, cfg, nil)
+	return runActivateStageWithStop(cmd, cfg, nil, nil)
 }
 
 // runActivateStageWithManager is the stage with the manager injected: the
 // watch daemon passes ITS long-lived manager (the strike counter's home
 // across waves — D8); nil creates a transient one (one-shot semantics).
 func runActivateStageWithManager(cmd *cobra.Command, cfg *config.Config, mgr *core.Manager) error {
+	return runActivateStageWithStop(cmd, cfg, mgr, nil)
+}
+
+// runActivateStageWithStop is runActivateStageWithManager with the daemon's
+// stop channel bound to the post-activation health warm-up wait (never to
+// Restart — C4 keeps the spawned core on a non-canceling context).
+func runActivateStageWithStop(
+	cmd *cobra.Command, cfg *config.Config, mgr *core.Manager, stop <-chan struct{},
+) error {
 	out := cmd.OutOrStdout()
 	p := newPaths(cfg)
 	// Loud stage boundary (W12, keyed on the Configless marker since the
@@ -2614,10 +2625,50 @@ func runActivateStageWithManager(cmd *cobra.Command, cfg *config.Config, mgr *co
 
 	// D8: the strike counter eats ONLY post-activation health checks (C3) —
 	// K consecutive failures roll back to the newest dated backup through
-	// the manager. A failed health is report-only: the wave completes (the
-	// rollback, not the wave, is the remedy).
-	herr := mgr.Healthy(context.Background())
-	rolled := mgr.RecordHealth(herr)
+	// the manager. WaitHealthy gives the restarted core's observatory its
+	// source-derived warm-up window (bounded, interruptible by stop) before
+	// declaring a failure. A failed health is report-only: the wave completes
+	// (the rollback, not the wave, is the remedy).
+	runPostActivateHealth(cmd, out, mgr, candidate, stop)
+	return nil
+}
+
+// postActivateHealthChecker is the consumer-side seam for the post-activation
+// health check (*core.Manager satisfies it; tests can inject a recorded
+// double).
+type postActivateHealthChecker interface {
+	WaitHealthy(ctx context.Context, window time.Duration) error
+	RecordHealth(err error) bool
+}
+
+// postActivateWarmupWindow derives the bounded warm-up window from the
+// activated candidate JSON's observatory.probeInterval (the exact config
+// loaded by the restarted core; 0 when no observatory is present).
+func postActivateWarmupWindow(candidate []byte) time.Duration {
+	interval, ok := core.EffectiveObservatoryInterval(candidate)
+	if !ok {
+		return 0
+	}
+	return core.HealthWarmupWindow(interval)
+}
+
+// runPostActivateHealth waits for the restarted core to warm up inside the
+// observatory-derived window and feeds the verdict to RecordHealth. A stop
+// signal interrupts the wait promptly without recording a D8 strike or
+// triggering a rollback mid-shutdown.
+func runPostActivateHealth(
+	cmd *cobra.Command, out io.Writer, checker postActivateHealthChecker, candidate []byte, stop <-chan struct{},
+) {
+	window := postActivateWarmupWindow(candidate)
+	waitCtx, cancel := stopBoundContext(cmd.Context(), stop)
+	defer cancel()
+
+	herr := checker.WaitHealthy(waitCtx, window)
+	if waitCtx.Err() != nil {
+		outf(out, "activate: post-activation health wait interrupted by stop signal (no strike recorded)\n")
+		return
+	}
+	rolled := checker.RecordHealth(herr)
 	if herr != nil {
 		outf(out, "WARNING: the post-activation health check FAILED: %v\n", herr)
 	}
@@ -2626,7 +2677,38 @@ func runActivateStageWithManager(cmd *cobra.Command, cfg *config.Config, mgr *co
 			"activation ROLLED BACK — the newest pre-activate backup was restored and the core restarted on it",
 			stageColor(cmd)), stageColor(cmd)))
 	}
-	return nil
+}
+
+// stopBoundContext derives a cancelable context that cancels promptly when
+// either parent is done or stop closes. The returned cancel func waits for
+// the watcher goroutine (if any) to exit before returning — zero leaks.
+func stopBoundContext(parent context.Context, stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if stop == nil {
+		return ctx, cancel
+	}
+	select {
+	case <-stop:
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
+	}
 }
 
 // acquireStageManager creates the transient one-shot manager (S3 — refuses
