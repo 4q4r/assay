@@ -126,6 +126,58 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs, "core: ROLLBACK"), "rollback must happen exactly once")
 }
 
+// TestWaitHealthyRetainsSubstantiveFailureAcrossDeadlineStall pins the
+// call-site retention contract through the real WaitHealthy -> pollWarmup ->
+// attemptHealth -> Healthy path: attempt 1 fails fast with the blackhole
+// leg-2 error, and the retry stalls until the attempt deadline fires at the
+// socket level. The returned (and recorded) error must stay the substantive
+// first failure, not the later socket-deadline artifact.
+func TestWaitHealthyRetainsSubstantiveFailureAcrossDeadlineStall(t *testing.T) {
+	overrideWarmupPoll(t, 15*time.Millisecond)
+	dataDir := t.TempDir()
+	const port = 22926
+	// First CONNECT gets the blackhole EOF; every later CONNECT is forwarded.
+	writeWarmupLiveFixture(t, dataDir, port, 1, 0, "warmup-retain-first-failure")
+
+	stalled := make(chan struct{}, 1)
+	site := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		stalled <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer site.Close()
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
+	m.healthURL = site.URL
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	err := m.WaitHealthy(context.Background(), time.Second)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outbound fetch: no HTTP response",
+		"the returned error must be the first substantive leg-2 failure")
+	assert.NotContains(t, err.Error(), "i/o timeout",
+		"a socket-deadline artifact must not replace the substantive failure")
+	assert.False(t, isDeadlineArtifact(err), "the retained error is not a deadline artifact")
+
+	select {
+	case <-stalled:
+	default:
+		t.Fatal("pollWarmup never retried into the stalled handler")
+	}
+
+	assert.False(t, m.RecordHealth(err), "the first strike must not roll back")
+	h, herr := ReadHealthState(dataDir)
+	require.NoError(t, herr)
+	require.NotNil(t, h)
+	assert.Equal(t, 1, h.Strikes, "the exhausted window must count as exactly one strike")
+	assert.Equal(t, err.Error(), h.LastError, "the strike must record the retained error")
+
+	logs := log.String()
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up waiting"))
+	assert.Equal(t, 1, strings.Count(logs, "core: health warm-up exhausted"))
+}
+
 func TestWaitHealthyCanceledPromptlyByContext(t *testing.T) {
 	// Keep the inter-poll sleep far above the promptness bound (5s vs <500ms)
 	// so removing `case <-ctx.Done():` in waitWarmupTick deterministically fails.
