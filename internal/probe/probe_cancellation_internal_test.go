@@ -69,9 +69,13 @@ func TestInterruptedSequencePreservesSuccessfulAttemptAccounting(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var requests atomic.Int32
-	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if requests.Add(1) > 1 {
 			cancel()
+			// Returning here without a write would send an empty 200 that can
+			// reach the client before cancellation propagates, making this
+			// attempt look successful. Wait for the connection to be torn down.
+			<-r.Context().Done()
 			return
 		}
 		_, _ = w.Write([]byte("ok"))
@@ -82,6 +86,9 @@ func TestInterruptedSequencePreservesSuccessfulAttemptAccounting(t *testing.T) {
 	o := probeNode(ctx, socks.Addr(), &probeJob{node: n, host: n.Host}, Options{
 		URL: site.URL, Timeout: time.Second, Attempts: 3, ExitProbe: falsePtr(),
 	})
+	// The test SOCKS relay does not forward the client's close upstream, so
+	// unblock the waiting handler by closing the server side explicitly.
+	site.CloseClientConnections()
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	assert.False(t, o.completed)
 	assert.True(t, o.alive, "successful evidence survives an interrupted later attempt")
