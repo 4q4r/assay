@@ -73,7 +73,10 @@ local SCHEMES = {
 }
 
 local function ingestible(line)
-  local scheme = line:match("^(%w+)://")
+  -- %s* lets the raw (untrimmed) line pass: Go owns normalization
+  -- downstream (node construction and the parser both trim), so the
+  -- per-line trim pass is not worth two allocations per line here.
+  local scheme = line:match("^%s*(%w+)://")
   return scheme ~= nil and SCHEMES[scheme] == true
 end
 
@@ -104,7 +107,6 @@ local function harvest(nodes, path, content)
   -- Plain-local call in the for-in header (assign-then-iterate contract —
   -- see the dialect note in the header).
   for line in src:gmatch("([^\r\n]+)") do
-    line = line:gsub("^%s+", ""):gsub("%s+$", "")
     if ingestible(line) then
       nodes[#nodes + 1] = assay.node{ raw = line }
       kept = kept + 1

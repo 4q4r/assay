@@ -410,3 +410,46 @@ func TestSampleDefaultHarvestsRealBody(t *testing.T) {
 		"vless://a@h1.example.com:443?security=tls#n1",
 	}, sortedRaws(nodes))
 }
+
+// TestSampleDefaultHarvestKeepsAllLinks pins the P1-2 harvest contract on
+// the TRACKED template: one anchored scheme match per line replaces the
+// per-line trim pass, the RAW line rides into assay.node (Go trims at the
+// node boundary and the parser re-trims in parse.Lines), every ingestible
+// link survives with the same node count, and whitespace-only/junk lines
+// never inflate the output.
+func TestSampleDefaultHarvestKeepsAllLinks(t *testing.T) {
+	code, ok := defaultSources()["sample.lua"]
+	require.True(t, ok, "tracked sample.lua missing from the embedded defaults")
+
+	var body strings.Builder
+	want := make([]string, 0, benchPluginNodes)
+	for i := range benchPluginNodes {
+		link := fmt.Sprintf("vless://uuid-%05d@h%05d.example.com:443?security=reality#node-%d", i, i, i)
+		if i%3 == 0 {
+			// Surrounding whitespace on every third line: the scheme gate
+			// accepts it (^%s*) and the host trims it at the node boundary.
+			fmt.Fprintf(&body, "  %s\t\n", link)
+		} else {
+			body.WriteString(link + "\n")
+		}
+		if i%250 == 0 {
+			// Junk classes that must never become nodes.
+			body.WriteString("   \n#announce: t.me/example\nnot a share link\n://no-scheme\nvless:/missing-slash\n")
+		}
+		want = append(want, link)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body.String()))
+	}))
+	t.Cleanup(srv.Close)
+	code = []byte(strings.ReplaceAll(string(code), "https://example.invalid/assay-sample-subscription.txt", srv.URL))
+
+	eng := newEngine(engineOptions{Log: io.Discard})
+	nodes, err := eng.Run(context.Background(), &Plugin{
+		ID: "sample", Path: "sample.lua", Code: code,
+	})
+	require.NoError(t, err)
+	assert.Len(t, nodes, benchPluginNodes)
+	assert.ElementsMatch(t, want, sortedRaws(nodes))
+}

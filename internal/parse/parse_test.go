@@ -416,3 +416,26 @@ func TestLinesSeamCountersPostFusion(t *testing.T) {
 		assert.Equal(t, int64(3), seam.FullParses.Load())
 	})
 }
+
+// TestLinesTrimsSurroundingWhitespace pins the Go-side trim contract the
+// Lua harvest relies on (P1-2): the plugin may hand over the RAW line with
+// its leading/trailing whitespace intact, and Lines must still consume the
+// trimmed link (bytes.TrimSpace before scheme extraction). Whitespace-only
+// lines count as blank, never as malformed.
+func TestLinesTrimsSurroundingWhitespace(t *testing.T) {
+	body := "  vless://u@x.example.com:443?security=tls#padded  \n" +
+		"\t \r\n" +
+		"\ttrojan://t@y.example.com:443#indent\n"
+	res := parse.Lines("s", []byte(body), nil)
+	require.Len(t, res.Nodes, 2)
+	assert.Equal(t, "vless", res.Nodes[0].Scheme)
+	assert.Equal(t, "x.example.com", res.Nodes[0].Host)
+	assert.Equal(t, 443, res.Nodes[0].Port)
+	assert.Equal(t, "padded", res.Nodes[0].Fragment)
+	assert.Equal(t, "trojan", res.Nodes[1].Scheme)
+	assert.Equal(t, "y.example.com", res.Nodes[1].Host)
+	// One whitespace-only line plus the final empty segment after the
+	// trailing newline — both blank, never malformed.
+	assert.Equal(t, 2, res.Blank, "whitespace-only lines are blank, not malformed")
+	assert.Equal(t, 0, res.Malformed)
+}
