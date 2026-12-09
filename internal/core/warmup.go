@@ -237,7 +237,8 @@ func (m *Manager) abortWarmupChildExit(gen int, start time.Time, lastErr error) 
 // healthAttemptFn is attemptHealth's probe seam: production always runs the
 // real Manager.Healthy; tests may substitute a deterministic probe to pin the
 // poll-site error-retention contract without depending on the socket-deadline
-// race inside Healthy.
+// race inside Healthy. It is an unsynchronized package global: only
+// non-parallel tests may override it.
 var healthAttemptFn = (*Manager).Healthy
 
 func (m *Manager) attemptHealth(ctx context.Context, deadline time.Time) error {

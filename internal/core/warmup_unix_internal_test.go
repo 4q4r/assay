@@ -141,7 +141,8 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 // artifact Healthy produces when the kernel fires the conn deadline before
 // the attempt context flips (os.ErrDeadlineExceeded with no
 // context.DeadlineExceeded attached). The returned and recorded error must
-// stay the substantive first failure.
+// stay the substantive first failure. This test must stay non-parallel: it
+// overrides the package-global healthAttemptFn seam.
 func TestWaitHealthyRetainsSubstantiveFailureAcrossProbeDeadline(t *testing.T) {
 	overrideWarmupPoll(t, 15*time.Millisecond)
 	dataDir := t.TempDir()
