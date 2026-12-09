@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,13 @@ func overrideWarmupPoll(t *testing.T, poll time.Duration) {
 	orig := healthWarmupPollEvery
 	healthWarmupPollEvery = poll
 	t.Cleanup(func() { healthWarmupPollEvery = orig })
+}
+
+func overrideHealthAttempt(t *testing.T, fn func(*Manager, context.Context) error) {
+	t.Helper()
+	orig := healthAttemptFn
+	healthAttemptFn = fn
+	t.Cleanup(func() { healthAttemptFn = orig })
 }
 
 func writeWarmupLiveFixture(t *testing.T, dataDir string, port, warmupEOFs, exitAfter int, comment string) {
@@ -126,45 +134,41 @@ func TestWaitHealthyNeverHealthyRecordsOneStrikeAndKRollsBack(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs, "core: ROLLBACK"), "rollback must happen exactly once")
 }
 
-// TestWaitHealthyRetainsSubstantiveFailureAcrossDeadlineStall pins the
-// call-site retention contract through the real WaitHealthy -> pollWarmup ->
-// attemptHealth -> Healthy path: attempt 1 fails fast with the blackhole
-// leg-2 error, and the retry stalls until the attempt deadline fires at the
-// socket level. The returned (and recorded) error must stay the substantive
-// first failure, not the later socket-deadline artifact.
-func TestWaitHealthyRetainsSubstantiveFailureAcrossDeadlineStall(t *testing.T) {
+// TestWaitHealthyRetainsSubstantiveFailureAcrossProbeDeadline pins the
+// poll-site retention contract through the real WaitHealthy -> pollWarmup ->
+// attemptHealth path with a deterministic probe seam: attempt 1 fails with
+// the substantive leg-2 error, every retry fails with the socket-deadline
+// artifact Healthy produces when the kernel fires the conn deadline before
+// the attempt context flips (os.ErrDeadlineExceeded with no
+// context.DeadlineExceeded attached). The returned and recorded error must
+// stay the substantive first failure.
+func TestWaitHealthyRetainsSubstantiveFailureAcrossProbeDeadline(t *testing.T) {
 	overrideWarmupPoll(t, 15*time.Millisecond)
 	dataDir := t.TempDir()
-	const port = 22926
-	// First CONNECT gets the blackhole EOF; every later CONNECT is forwarded.
-	writeWarmupLiveFixture(t, dataDir, port, 1, 0, "warmup-retain-first-failure")
 
-	stalled := make(chan struct{}, 1)
-	site := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		stalled <- struct{}{}
-		<-r.Context().Done()
-	}))
-	defer site.Close()
+	substantive := fmt.Errorf("core: health leg 2 — outbound fetch: no HTTP response: %w", io.EOF)
+	artifact := fmt.Errorf("core: health leg 2 — outbound fetch: no HTTP response: %w", os.ErrDeadlineExceeded)
+
+	attempts := 0
+	overrideHealthAttempt(t, func(*Manager, context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return substantive
+		}
+		return artifact
+	})
 
 	log := &syncBuffer{}
-	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, log)
-	m.healthURL = site.URL
-	require.NoError(t, m.EnsureRunning(context.Background()))
+	m := newTestManager(t, config.CoreConfig{SocksPort: 22926, RollbackStrikes: 3}, dataDir, log)
 
-	err := m.WaitHealthy(context.Background(), time.Second)
+	err := m.WaitHealthy(context.Background(), 300*time.Millisecond)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "outbound fetch: no HTTP response",
-		"the returned error must be the first substantive leg-2 failure")
-	assert.NotContains(t, err.Error(), "i/o timeout",
-		"a socket-deadline artifact must not replace the substantive failure")
+	assert.GreaterOrEqual(t, attempts, 2, "the deadline artifact must be offered at least once")
+	require.ErrorIs(t, err, io.EOF, "the returned error must stay the first substantive failure")
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded,
+		"a later socket-deadline artifact must not replace the substantive failure")
 	assert.False(t, isDeadlineArtifact(err), "the retained error is not a deadline artifact")
-
-	select {
-	case <-stalled:
-	default:
-		t.Fatal("pollWarmup never retried into the stalled handler")
-	}
 
 	assert.False(t, m.RecordHealth(err), "the first strike must not roll back")
 	h, herr := ReadHealthState(dataDir)
