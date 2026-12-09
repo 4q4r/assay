@@ -63,7 +63,7 @@ func benchSeed(tb testing.TB, cfg *config.Config, n int) {
 	nodes := make([]*model.Node, 0, n)
 	recs := make([]*model.GeoRecord, 0, n)
 	probes := make([]store.ProbeResult, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		host := fmt.Sprintf("h%05d.example.com", i%(n/4))
 		nd := model.NewNode(fmt.Sprintf("plug-%02d", i%17), "vless",
 			fmt.Sprintf("uuid-%06d", i), host, 443,
@@ -172,7 +172,7 @@ func BenchmarkWaveTail20k(b *testing.B) {
 	p := newPaths(masterCfg)
 	files := []string{p.filtered, p.geoBase, p.probeResults, p.knownAlive, p.manifest}
 
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		dir := b.TempDir()
 		cfg := benchConfig(b, dir)
 		np := newPaths(cfg)
@@ -198,7 +198,7 @@ func BenchmarkStatusIntel20k(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		if _, err := collectStatusIntel(p, "bench"); err != nil {
 			b.Fatal(err)
 		}
@@ -227,7 +227,7 @@ func BenchmarkStoreWriters20k(b *testing.B) {
 
 	b.Run("WriteGeo", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if err := store.WriteGeo(p.geoBase, recs); err != nil {
 				b.Fatal(err)
 			}
@@ -235,7 +235,7 @@ func BenchmarkStoreWriters20k(b *testing.B) {
 	})
 	b.Run("WriteNodes", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if err := store.WriteNodes(p.filtered, nodes); err != nil {
 				b.Fatal(err)
 			}
@@ -243,7 +243,7 @@ func BenchmarkStoreWriters20k(b *testing.B) {
 	})
 	b.Run("AppendProbeResults", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if err := store.AppendProbeResults(p.probeResults, probes[:1]); err != nil {
 				b.Fatal(err)
 			}
@@ -265,7 +265,7 @@ func BenchmarkAppendProbeResults100k(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		if err := store.AppendProbeResults(p.probeResults, probes[:1]); err != nil {
 			b.Fatal(err)
 		}
@@ -281,7 +281,7 @@ func BenchmarkLatestProbeByKey100k(b *testing.B) {
 	p := newPaths(cfg)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		if _, err := store.LatestProbeByKey(p.probeResults); err != nil {
 			b.Fatal(err)
 		}
@@ -330,7 +330,7 @@ func BenchmarkStoreReaders20k(b *testing.B) {
 
 	b.Run("ReadNodes", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if _, err := store.ReadNodes(p.filtered); err != nil {
 				b.Fatal(err)
 			}
@@ -338,7 +338,7 @@ func BenchmarkStoreReaders20k(b *testing.B) {
 	})
 	b.Run("ReadNodesSinglePass", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if _, err := readNodesSinglePass(p.filtered); err != nil {
 				b.Fatal(err)
 			}
@@ -346,7 +346,7 @@ func BenchmarkStoreReaders20k(b *testing.B) {
 	})
 	b.Run("ReadGeo", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if _, err := store.ReadGeo(p.geoBase); err != nil {
 				b.Fatal(err)
 			}
@@ -354,7 +354,7 @@ func BenchmarkStoreReaders20k(b *testing.B) {
 	})
 	b.Run("ReadProbeResults", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for range b.N {
 			if _, err := store.ReadProbeResults(p.probeResults); err != nil {
 				b.Fatal(err)
 			}

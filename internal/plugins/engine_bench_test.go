@@ -18,7 +18,7 @@ const benchPluginNodes = 2000
 
 func benchURIBody(n int) string {
 	var b strings.Builder
-	for i := 0; i < n; i++ {
+	for i := range n {
 		fmt.Fprintf(&b, "vless://uuid-%05d@h%05d.example.com:443?security=reality&type=tcp&pbk=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE&sid=AA#node-%d\n", i, i, i)
 	}
 	return b.String()
@@ -29,6 +29,7 @@ func benchURIBody(n int) string {
 // assay.node{raw=...} records.
 func BenchmarkEngineCollectList(b *testing.B) {
 	body := benchURIBody(benchPluginNodes)
+	//nolint:dupword // Lua `end` keywords close nested blocks — consecutive identical words inside the raw string are Lua syntax
 	src := `
 local BODY = ` + fmt.Sprintf("%q", body) + `
 local function collect()
@@ -63,6 +64,7 @@ return collect`
 // raw line (untrimmed) is handed to Go, whose parser TrimSpaces it.
 func BenchmarkEngineCollectListSchemeMatch(b *testing.B) {
 	body := benchURIBody(benchPluginNodes)
+	//nolint:dupword // Lua `end` keywords close nested blocks — consecutive identical words inside the raw string are Lua syntax
 	src := `
 local BODY = ` + fmt.Sprintf("%q", body) + `
 return function()
