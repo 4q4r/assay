@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/core"
 	"assay/internal/install"
 
 	"github.com/stretchr/testify/assert"
@@ -42,11 +41,12 @@ func withLinuxScheduler(t *testing.T, probe func(string) (install.Scheduler, str
 // tests that pass a non-nil cfg.
 func stubCoreBootstrap(t *testing.T, calls *int) {
 	t.Helper()
+	orig := ensureCoreBinary
 	ensureCoreBinary = func(_ context.Context, _ config.CoreConfig, _ string, _ io.Writer) error {
 		*calls++
 		return nil
 	}
-	t.Cleanup(func() { ensureCoreBinary = core.EnsureCoreBinary })
+	t.Cleanup(func() { ensureCoreBinary = orig })
 }
 
 // linuxOpts builds install options for the linux branch tests.
@@ -177,6 +177,7 @@ func TestInstallLinuxSameSchedulerReinstallIsIdempotent(t *testing.T) {
 func TestInstallLinuxForegroundPrintsExactInstructions(t *testing.T) {
 	home := t.TempDir()
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
+	stubInstallBootstrap(t) // the D4 bootstrap never reaches the real user-local spot or the network
 	fg := &fakeScheduler{
 		name: "foreground", available: true,
 		installRes: install.Result{
@@ -260,6 +261,7 @@ func TestInstallNoSchedulerOnLinuxStillCopiesBinaryAndMaterializes(t *testing.T)
 	home := t.TempDir()
 	binDir := filepath.Join(home, ".local", "bin")
 	cfgPath := writeWaveConfig(t, home, 8*time.Hour, 240*time.Hour)
+	stubInstallBootstrap(t) // the D4 bootstrap never reaches the real user-local spot or the network
 	withLinuxScheduler(t, func(string) (install.Scheduler, string, string) {
 		return &fakeScheduler{name: "runit", available: true}, "", ""
 	})

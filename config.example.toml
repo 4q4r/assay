@@ -92,6 +92,14 @@ source_cap = 0
 # flag: xray 26.3.27 removed allowInsecure (migrated to
 # pinnedPeerCertSha256), so an admitted link only loses the param with a
 # loud drop-report entry.
+#
+# Pre-batch render validation (always on): after policy, dedup, and source
+# cap, every otherwise-kept link is validated through the production outbound
+# renderer in validation mode (same code path, warnings-only links still
+# pass). Refused links (e.g. reality on ws, reality without pbk, removed
+# transports, missing auth material) are dropped here under class
+# `unrenderable` with a per-reason breakdown so they never reach a probe
+# batch.
 allow_insecure = false
 
 [probe]
@@ -106,16 +114,19 @@ threads = 32                         # parallel temp-instance workers (each is a
                                      # process; W19 default — saturates the boot-serialization
                                      # ceiling so wave wall time stays bounded-minutes per 1000
                                      # nodes; the semaphore still bounds instantaneous load)
-batch_size = 1000                    # nodes per xray process in batch mode (big-batch model):
+batch_size = 1000                    # UPPER BOUND on nodes per xray process in batch mode:
                                      # one xray with N outbounds + N inbounds + routing rules.
-                                     # Spike on xray 26.3.27: 1000 pairs boot in ~0.225s at
-                                     # ~49MB RSS (+13.3kB per pair, fds ≈ N+6) — a wave boots
-                                     # a handful of processes instead of hundreds. A batch
-                                     # that fails AS A BATCH (boot failure / address
-                                     # mismatch / batch-context death) retries its unprobed
-                                     # nodes at half the size, recursively, down to the
-                                     # floor of 20 (adaptive halving — automatic, no knob;
-                                     # per-node handshake failures never trigger it).
+                                     # Each node needs one loopback SOCKS port from
+                                     # instance_port_band, so port-aware formation clamps each
+                                     # worker's effective chunk to its equal share of the band
+                                     # (band / threads, rounded down to whole batch_concurrency
+                                     # rounds when the band bound is active — e.g. 500 ports /
+                                     # 20 threads / width 10 → 20 nodes per batch, 400 ports
+                                     # in use, zero monopolisation). A batch that still fails
+                                     # AS A BATCH (instance boot failure / address mismatch /
+                                     # batch-context death) retries its unprobed nodes at half
+                                     # the size down to floor 20; remaining unprobed nodes are
+                                     # CARRIED OVER without a verdict (never written as failed).
 batch_concurrency = 10               # nodes probed concurrently inside one batch (each is a
                                      # real probe attempt through the shared xray process).
                                      # 0 = default 10. Negative = invalid.
@@ -133,31 +144,34 @@ skip_fresh_within = "0s"            # skip re-probing nodes whose latest result 
                                     # and newer than this window (0s = probe everything; failed/
                                     # semi-passed/stale nodes are always re-probed)
 tcp_prefilter = true                 # wave-1 TCP pre-filter (default ON — absent = the stage
-                                     # runs, like every probe stage): before any temp-xray boot
-                                     # every unique node endpoint gets ONE plain TCP dial (DNS
-                                     # included); a failed dial means no TCP listener — an xray
-                                     # TCP transport cannot connect either — so the node is
-                                     # excluded from THIS wave with a per-reason drop report
-                                     # (its previous probe results stay untouched). UDP
+                                     # runs, like every probe stage): after skip_fresh_within
+                                     # and known-alive skips, every remaining unique endpoint
+                                     # gets ONE plain TCP dial (DNS included). The cheap dial
+                                     # IS a check: a failed dial (refused, timeout, dns,
+                                     # unreachable, reset) writes a real FAILED verdict
+                                     # (failure_kind = "prefilter-dead", drop reason in
+                                     # reason) and follows the same downstream path as a real
+                                     # probe failure without entering a batch or polluting
+                                     # probe timeout calibration. A dial interrupted by wave
+                                     # teardown produces no verdict (carried over). UDP
                                      # transports (hysteria2, kcp/mkcp/quic) bypass. `false`
-                                     # disables the stage entirely (zero dials, pre-stage
-                                     # behavior)
+                                     # disables the stage entirely (zero dials).
 tcp_prefilter_workers = 256          # concurrent pre-filter dials (a plain SYN handshake is
                                      # cheap — no core instance). 0 = default 256. Negative =
                                      # invalid.
 tcp_prefilter_timeout = "1s"         # bounds ONE pre-filter dial, DNS resolution included.
                                      # 0 = default 1s. Negative = invalid.
-instance_port_band = "18500-18999"   # the 127.0.0.1 scan band temp probe instances draw
-                                     # their socks inbound ports from ("min-max",
-                                     # inclusive). The LIVE daemon's waves AND a
-                                     # locally-run `assay check` on the same machine
-                                     # share this band by default — two processes
-                                     # booting temp instances into one band contend
-                                     # for ports (the "no free port in [18500,18999]"
-                                     # failures). If you run CLI batches while the
-                                     # daemon is waving, repoint ONE of them here
-                                     # (e.g. "28000-28499") so their boot windows
-                                     # never overlap.
+instance_port_band = "18500-18999"   # the 127.0.0.1 port band temp probe instances reserve
+                                     # their socks inbound ports from ("min-max", inclusive)
+                                     # through one process-wide reservation ledger. Every node
+                                     # of a batch reserves its port BEFORE boot and releases it
+                                     # on close. A batch that transiently lacks ports WAITS
+                                     # (bounded by a 30m leak safety net) instead of failing; a
+                                     # permanent shortage (foreign listeners holding the band)
+                                     # carries over without a verdict (`no-port`). If you run
+                                     # CLI batches while the daemon is waving, repoint ONE of
+                                     # them here (e.g. "28000-28499") so their bands never
+                                     # overlap.
 
 [geo]
 # W11 self-report design: every alive node asks geo endpoints THROUGH ITS

@@ -66,9 +66,12 @@ import (
 // post-fusion (23 pre-fusion: the 10 pre-rejects fully parsed before);
 // 15 full parses post-fusion (13 nodes + the two malformed lines, which
 // stay malformed because the dedup map only records full-parse survivors);
-// 9 kept in filtered.jsonl — the SAME 9 the pre-fusion tree kept (content
-// parity), because every pre-rejected line was a filter drop with a disjoint
-// identity key.
+// 7 kept in filtered.jsonl. The pre-fusion tree kept 9; the two it kept
+// that this tree drops (L6 and L21: reality links WITHOUT pbk) are refused
+// by the production outbound renderer (reality-no-pbk) and are dropped at
+// the filter stage since owner ruling 2026-11-30, item 2 — they could never
+// render, so they could never become a probe batch. Every other
+// pre-rejected line was a filter drop with a disjoint identity key.
 func vmessFixtureLink(t *testing.T, add, id, ps, tls string) string {
 	t.Helper()
 	payload := map[string]string{
@@ -186,16 +189,16 @@ func TestFusedParseFilterLinePreRejectCounts(t *testing.T) {
 	require.Len(t, nodes, 13, "nodes.jsonl carries only full-parse survivors (pre-fusion: 23)")
 	filtered, err := store.ReadNodes(p.filtered)
 	require.NoError(t, err)
-	require.Len(t, filtered, 9, "the kept set is identical to the pre-fusion tree's")
+	require.Len(t, filtered, 7, "the pre-fusion kept set minus the two links the renderer refuses")
 	keptHosts := make([]string, 0, len(filtered))
 	for _, n := range filtered {
 		keptHosts = append(keptHosts, n.Host)
 	}
 	require.Equal(t, []string{
-		"de1.example.com", "de2.example.com", "de5.example.com", "de8.example.com",
-		"hy1.example.com", "ss1.example.com", "vm1.example.com", "esc.example.com",
+		"de1.example.com", "de2.example.com", "de8.example.com",
+		"hy1.example.com", "ss1.example.com", "vm1.example.com",
 		"deb1.example.com",
-	}, keptHosts, "the kept set is the pre-fusion kept set, order included")
+	}, keptHosts, "the pre-fusion kept set without the two reality links that carry no pbk, order included")
 }
 
 // normalizeNodeJSONL canonicalizes a nodes/filtered JSONL file for golden
@@ -235,7 +238,12 @@ var updateF3Goldens = flag.Bool("update-f3-goldens", false,
 //     wall-clock stamps): every pre-rejected line is a filter drop whose
 //     identity key is disjoint from every kept node's key, so removing them
 //     from the filter input cannot change the kept set, its order, or the
-//     dedup/cap winners. This is the content-parity proof.
+//     dedup/cap winners. This is the content-parity proof. DELIBERATELY
+//     REGENERATED for owner ruling 2026-11-30, item 2: the filter stage now
+//     drops links the production outbound renderer refuses; the golden lost
+//     exactly two lines (L6 de5.example.com and L21 esc.example.com, both
+//     reality links without pbk — refusal class reality-no-pbk). Every other
+//     line is byte-identical; nodes.jsonl is untouched.
 //   - nodes.jsonl was DELIBERATELY REGENERATED: the pre-rejected lines never
 //     build model.Node records anymore, so the parse stage's file carries
 //     only full-parse survivors (23 → 13 lines here; incident-scale ~148k →

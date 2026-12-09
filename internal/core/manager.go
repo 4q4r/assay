@@ -116,6 +116,8 @@ var (
 	// superviseAdoptedPoll is the crash-supervisor's liveness cadence for an
 	// ADOPTED core (not our child — no reaper signal; watched by polling).
 	superviseAdoptedPoll = 2 * time.Second
+	// waitDoneBeforeCloseHook is test-only; nil preserves production behavior.
+	waitDoneBeforeCloseHook func()
 )
 
 // managedAssetDirRel is the managed asset dir relative to the data dir
@@ -610,6 +612,9 @@ func (m *Manager) spawnLocked(ctx context.Context) error {
 		return fmt.Errorf("core: live config %s missing — nothing to run "+
 			"(render/bootstrap must write it first): %w", m.livePath, err)
 	}
+	if err := m.waitPreviousChildReapLocked(); err != nil {
+		return err
+	}
 	//nolint:gosec // the binary comes from the owner's [core].xray_bin — the config file IS the trust root
 	cmd := exec.CommandContext(ctx, m.bin, "run", "-c", m.livePath)
 	// ADDENDUM §2 (windows): the child runs in its own process group so the
@@ -641,30 +646,65 @@ func (m *Manager) spawnLocked(ctx context.Context) error {
 	if m.containment {
 		j, jerr := attachChildJobFn(cmd.Process)
 		if jerr != nil {
-			m.discardChildBounded()
-			m.cmd = nil
-			return fmt.Errorf("core: attach the core child to the containment job object: %w "+
+			spawnErr := fmt.Errorf("core: attach the core child to the containment job object: %w "+
 				"(a child outside the job could outlive the daemon — refusing to run it uncontained)", jerr)
+			if teardownErr := m.discardChildBounded(); teardownErr != nil {
+				return errors.Join(spawnErr, teardownErr)
+			}
+			m.cmd = nil
+			return spawnErr
 		}
 		job = j
 	}
 	m.job = job
 	if err := m.writePIDFile(cmd.Process.Pid); err != nil {
-		m.discardChildBounded()
+		spawnErr := fmt.Errorf("core: write pidfile after spawn: %w", err)
+		if teardownErr := m.discardChildBounded(); teardownErr != nil {
+			return errors.Join(spawnErr, teardownErr)
+		}
 		m.releaseJobLocked()
 		m.cmd = nil
-		return fmt.Errorf("core: write pidfile after spawn: %w", err)
+		return spawnErr
 	}
 	if err := m.awaitBoot(ctx); err != nil {
-		m.discardChildBounded()
+		spawnErr := err
+		if teardownErr := m.discardChildBounded(); teardownErr != nil {
+			return errors.Join(spawnErr, teardownErr)
+		}
 		m.releaseJobLocked()
 		m.cmd = nil
 		m.clearPIDFile()
-		return err
+		return spawnErr
 	}
 	_, _ = fmt.Fprintf(m.log, "core: spawned pid %d (%s run -c %s)\n",
 		cmd.Process.Pid, m.bin, m.livePath)
 	return nil
+}
+
+// waitPreviousChildReapLocked prevents a new generation from replacing the
+// state observed by a previous generation's reaper. The wait is bounded so an
+// unreapable child remains owned and the caller gets a loud D-state-class
+// error instead of spawning a second child.
+func (m *Manager) waitPreviousChildReapLocked() error {
+	if m.cmd == nil {
+		return nil
+	}
+	if m.cmd.Process == nil || m.done == nil {
+		return errors.New("core: previous child has no reap signal; refusing to spawn another child")
+	}
+	pid := m.cmd.Process.Pid
+	timer := time.NewTimer(adoptedStopPoll)
+	defer timer.Stop()
+	select {
+	case <-m.done:
+		m.releaseJobLocked()
+		m.cmd = nil
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("core: previous child pid %d was not reaped within %s "+
+			"(unreapable — likely D-state/zombie); refusing to spawn another child",
+			pid, adoptedStopPoll)
+	}
 }
 
 // discardChildBounded is the spawn-failure teardown leg (termination-audit
@@ -673,9 +713,9 @@ func (m *Manager) spawnLocked(ctx context.Context) error {
 // whose reap the kill cannot complete (the D-state class). The spawn leg
 // above carries the caller-facing error; the teardown's own failures log
 // loud here so the operator sees the whole truth (audit: loud errors).
-func (m *Manager) discardChildBounded() {
+func (m *Manager) discardChildBounded() error {
 	if m.cmd == nil || m.cmd.Process == nil {
-		return
+		return nil
 	}
 	pid := m.cmd.Process.Pid
 	if err := m.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
@@ -683,7 +723,9 @@ func (m *Manager) discardChildBounded() {
 	}
 	if err := reapWaitBounded(m.waitDone, pid, adoptedStopPoll); err != nil {
 		_, _ = fmt.Fprintf(m.log, "WARNING: %v\n", err)
+		return err
 	}
+	return nil
 }
 
 // awaitBoot polls the socks inbound until it accepts (the child binds only
@@ -793,17 +835,23 @@ func (m *Manager) childAliveLocked() bool {
 // blocked forever and leaked the child).
 func (m *Manager) waitDone() <-chan struct{} {
 	m.waitOnce.Do(func() {
-		m.done = make(chan struct{})
+		done := make(chan struct{})
+		cmd := m.cmd
+		hook := waitDoneBeforeCloseHook
+		m.done = done
 		// PANIC POLICY (audit P3-9): a panic in this goroutine crashes the whole
 		// process loudly — Go semantics — and every deployment transport answers a
 		// crash with a restart (systemd Restart=always / launchd KeepAlive / the
 		// SCM recovery actions) BY DESIGN. No recover here: a recover could mask a
 		// corrupted-state crash-loop the supervisor surfaces honestly.
 		go func() {
-			if m.cmd != nil {
-				m.waitErr = m.cmd.Wait()
+			if cmd != nil {
+				m.waitErr = cmd.Wait()
 			}
-			close(m.done)
+			if hook != nil {
+				hook()
+			}
+			close(done)
 		}()
 	})
 	return m.done
