@@ -313,8 +313,10 @@ type statusIntel struct {
 func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 	si := &statusIntel{configSource: configSource}
 
+	// The raw node store has no other consumer in the status pass, so one
+	// line scan is cheaper than decoding it just to count (and keeps the
+	// current ignore-error semantics for a corrupt raw store).
 	si.stages.Nodes, _ = countLines(p.nodes)
-	si.stages.Filtered, _ = countLines(p.filtered)
 
 	probes, err := store.ReadProbeResults(p.probeResults)
 	if err != nil {
@@ -352,11 +354,15 @@ func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 	// (filtered parse records → probe keys → geo identities), folded under
 	// the unified phase1Evidence predicate. The manifest's classified
 	// counters are NOT the dashboard's evidence source — one definition
-	// everywhere (owner ruling 2026-11-05).
-	pgeo, err := collectProviderGeo(p, geoRecs)
+	// everywhere (owner ruling 2026-11-05). The filtered store and the probe
+	// journal are each decoded once and reused for the funnel counts and this
+	// join — no duplicate full-store reads.
+	filteredNodes, err := store.ReadNodes(p.filtered) // missing file = cold start
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("status: read filtered nodes: %w", err)
 	}
+	si.stages.Filtered = len(filteredNodes)
+	pgeo := collectProviderGeo(geoRecs, filteredNodes, probes)
 
 	si.funnel = buildFunnel(si.stages, len(probes), alive, si.geo.GeoCleanAlive(), selected,
 		si.geo.Hosting+si.geo.Proxy > 0)
@@ -382,23 +388,34 @@ func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 	return si, nil
 }
 
-// collectProviderGeo reads the wave artifacts the per-provider join needs
-// (filtered parse records + the latest-per-key probe view) and folds the
-// cold base into per-provider Phase-1 evidence.
-func collectProviderGeo(p paths, geoRecs []*model.GeoRecord) (map[string]providerGeoIntel, error) {
-	filteredNodes, err := store.ReadNodes(p.filtered) // missing file = cold start
-	if err != nil {
-		return nil, fmt.Errorf("status: read filtered nodes: %w", err)
-	}
-	probeByKey, err := store.LatestProbeByKey(p.probeResults)
-	if err != nil {
-		return nil, fmt.Errorf("status: reduce probe results: %w", err)
-	}
+// collectProviderGeo folds the cold base into per-provider Phase-1 evidence
+// using the artifacts its caller already decoded: the filtered parse records
+// and the full probe journal. No store path is opened a second time.
+func collectProviderGeo(
+	geoRecs []*model.GeoRecord,
+	filteredNodes []*model.Node,
+	probes []store.ProbeResult,
+) map[string]providerGeoIntel {
+	probeByKey := latestProbeByKey(probes)
 	geoByID := make(map[string]*model.GeoRecord, len(geoRecs))
 	for _, gr := range geoRecs {
 		geoByID[model.GeoIdentity(gr)] = gr
 	}
-	return aggregateProviderGeo(filteredNodes, geoByID, probeByKey), nil
+	return aggregateProviderGeo(filteredNodes, geoByID, probeByKey)
+}
+
+// latestProbeByKey reduces an already-decoded probe journal to the newest
+// outcome per node key. It mirrors store.LatestProbeByKey exactly (ties keep
+// the later record), so the status join sees the same map as before without
+// decoding the journal a second time.
+func latestProbeByKey(probes []store.ProbeResult) map[string]store.ProbeResult {
+	out := make(map[string]store.ProbeResult, len(probes))
+	for _, r := range probes {
+		if prev, ok := out[r.Key]; !ok || !r.CheckedAt.Before(prev.CheckedAt) {
+			out[r.Key] = r
+		}
+	}
+	return out
 }
 
 // aggregateProviderGeo folds the cold base into per-provider Phase-1
