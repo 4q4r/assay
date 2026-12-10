@@ -10,12 +10,15 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
 const benchPluginNodes = 2000
 
+//nolint:unparam // body size is spelled at every benchmark call site; all current sizes are benchPluginNodes
 func benchURIBody(n int) string {
 	var b strings.Builder
 	for i := range n {
@@ -78,6 +81,37 @@ return function()
 end`
 	eng := newEngine(engineOptions{Log: io.Discard})
 	pl := &Plugin{ID: "benchmatch", Path: "benchmatch.lua", Code: []byte(src)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		nodes, err := eng.Run(context.Background(), pl)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(nodes) != benchPluginNodes {
+			b.Fatalf("nodes=%d want %d", len(nodes), benchPluginNodes)
+		}
+	}
+}
+
+// BenchmarkEngineSampleTemplate measures the TRACKED production template
+// (internal/plugins/defaults/sample.lua) end-to-end on the same 2000-link
+// body as the inline shapes above, against a hermetic stub fetch surface.
+// This is the P1-2 before/after baseline for the harvest path itself.
+func BenchmarkEngineSampleTemplate(b *testing.B) {
+	code, ok := defaultSources()["sample.lua"]
+	if !ok {
+		b.Fatal("tracked sample.lua missing from the embedded defaults")
+	}
+	body := benchURIBody(benchPluginNodes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	b.Cleanup(srv.Close)
+	code = []byte(strings.ReplaceAll(string(code), "https://example.invalid/assay-sample-subscription.txt", srv.URL))
+
+	eng := newEngine(engineOptions{Log: io.Discard})
+	pl := &Plugin{ID: "sample", Path: "sample.lua", Code: code}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
