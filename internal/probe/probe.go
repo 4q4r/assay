@@ -539,24 +539,9 @@ func runBatchJobOnce(ctx context.Context, bf BatchFactory, jobs []*probeJob, opt
 	}
 
 	results := make([]*outcome, len(jobs))
-	sem := make(chan struct{}, batchConcurrency)
-	done := make([]chan struct{}, len(jobs))
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
-
-	for i, job := range jobs {
-		go func(i int, job *probeJob, addr string) {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[i] = probeNode(ctx, addr, job, opts)
-			close(done[i])
-		}(i, job, addrs[i])
-	}
-
-	for i := range done {
-		<-done[i]
-	}
+	runIndexedWorkers(batchConcurrency, len(jobs), func(i int) {
+		results[i] = probeNode(ctx, addrs[i], jobs[i], opts)
+	})
 
 	if cerr := ctx.Err(); cerr != nil {
 		return results, fmt.Errorf("batch context ended mid-probe: %w", cerr)
@@ -578,26 +563,42 @@ func classifyAliveNodes(ctx context.Context, opts Options, jobs []*probeJob, add
 	if opts.Classifier == nil || ctx.Err() != nil {
 		return
 	}
-	sem := make(chan struct{}, max(opts.BatchConcurrency, 1))
-	done := make([]chan struct{}, len(jobs))
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
-	for i, job := range jobs {
+	runIndexedWorkers(max(opts.BatchConcurrency, 1), len(jobs), func(i int) {
 		if results[i] == nil || !results[i].alive {
-			close(done[i])
-			continue
+			return
 		}
-		go func(i int, job *probeJob, addr string) {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			opts.Classifier(ctx, job.node, addr, results[i].exitIP, results[i].rttMS)
-			close(done[i])
-		}(i, job, addrs[i])
+		opts.Classifier(ctx, jobs[i].node, addrs[i], results[i].exitIP, results[i].rttMS)
+	})
+}
+
+// runIndexedWorkers runs fn for every index in [0,n) on at most workers
+// goroutines and returns after all calls finish.
+func runIndexedWorkers(workers, n int, fn func(i int)) {
+	if n <= 0 {
+		return
 	}
-	for i := range done {
-		<-done[i]
+	if workers > n {
+		workers = n
 	}
+	if workers < 1 {
+		workers = 1
+	}
+	var wg sync.WaitGroup
+	tasks := make(chan int)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for i := range tasks {
+				fn(i)
+			}
+		}()
+	}
+	for i := range n {
+		tasks <- i
+	}
+	close(tasks)
+	wg.Wait()
 }
 
 // unprobedIdxs returns never-started or interrupted failures. Completed

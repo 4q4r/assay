@@ -138,10 +138,9 @@ type dialOutcome struct {
 	checked bool
 }
 
-// dialVerdicts dials each unique endpoint once across a worker pool (capped
-// at the endpoint count, floor 1) and returns endpoint → outcome. The map is
-// filled under a mutex; the pool is bounded by a semaphore — the same shape
-// the engine's job loops use.
+// dialVerdicts dials each unique endpoint once across a fixed worker pool
+// (capped at the endpoint count, floor 1) and returns endpoint → outcome. The
+// map is filled under a mutex; goroutine count is O(workers), not O(endpoints).
 func dialVerdicts(
 	ctx context.Context, dial dialFunc, eps []string, timeout time.Duration, workers int,
 ) map[string]dialOutcome {
@@ -152,22 +151,14 @@ func dialVerdicts(
 		workers = 1
 	}
 	verdicts := make(map[string]dialOutcome, len(eps))
-	sem := make(chan struct{}, workers)
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, ep := range eps {
-		wg.Add(1)
-		go func(endpoint string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			reason, checked := dialEndpoint(ctx, dial, endpoint, timeout)
-			mu.Lock()
-			verdicts[endpoint] = dialOutcome{reason: reason, checked: checked}
-			mu.Unlock()
-		}(ep)
-	}
-	wg.Wait()
+	runIndexedWorkers(workers, len(eps), func(i int) {
+		endpoint := eps[i]
+		reason, checked := dialEndpoint(ctx, dial, endpoint, timeout)
+		mu.Lock()
+		verdicts[endpoint] = dialOutcome{reason: reason, checked: checked}
+		mu.Unlock()
+	})
 	return verdicts
 }
 
