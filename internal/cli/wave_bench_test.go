@@ -13,12 +13,13 @@ package cli
 // (internal/cli/status_intel.go), so a source-derived _bench_test.go name
 // would misattribute it.
 //
-// Benchmarks here use b.N rather than b.Loop(). b.Loop does expose
-// StopTimer/StartTimer, but a stopped timer at the loop condition is a fatal
-// (testing/benchmark.go:417, "B.Loop called with timer stopped") and
-// StopTimer poisons the loop state (loopPoisonTimer), so the "timer off
-// between iterations" pattern BenchmarkWaveTail20k needs cannot be expressed
-// with b.Loop. b.N loops remain valid Go benchmark shape.
+// Benchmarks here use b.N rather than b.Loop(). b.N keeps the timer stopped at
+// the iteration boundary; the same measurement is expressible with b.Loop by
+// restarting the timer before the measured section (b.Loop already excludes
+// pre-loop setup, testing/benchmark.go:434) as long as the timer is running
+// at the loop condition — a stopped timer there is fatal
+// (testing/benchmark.go:417). b.N was retained for explicit end-of-iteration
+// control. b.N loops remain valid Go benchmark shape.
 
 import (
 	"bufio"
@@ -328,8 +329,8 @@ func BenchmarkWaveTail20k(b *testing.B) {
 // BenchmarkStatusIntel20k measures one `assay status` collection pass: the
 // countLines pre-scans over the raw and filtered node stores, full probe/geo
 // decodes, the selection read, and the filtered-nodes re-read inside
-// collectProviderGeo. The seed writes every artifact the pass reads —
-// nodes.jsonl, filtered.jsonl, probe-results.jsonl, geo-base.jsonl and
+// collectProviderGeo. The seed writes the five heavy artifacts the pass reads
+// — nodes.jsonl, filtered.jsonl, probe-results.jsonl, geo-base.jsonl and
 // selection.json — so none of those reads is a missing-file no-op.
 func BenchmarkStatusIntel20k(b *testing.B) {
 	dir := b.TempDir()
