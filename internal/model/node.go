@@ -69,22 +69,31 @@ func identityKey(scheme, host string, port int, cred string, params map[string]s
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteString(scheme)
-	b.WriteString("\x00")
-	b.WriteString(host)
-	b.WriteString("\x00")
-	b.WriteString(strconv.Itoa(port))
-	b.WriteString("\x00")
-	b.WriteString(cred)
-	for _, k := range keys {
-		b.WriteString("\x00")
-		b.WriteString(k)
-		b.WriteString("=")
-		b.WriteString(params[k])
+	h := sha256.New()
+	// Fields are flushed to the hash one at a time through a reusable scratch
+	// buffer: no concatenated key string and no per-field string-to-byte copy.
+	var scratch [64]byte
+	buf := scratch[:0]
+	write := func(s string) {
+		buf = append(buf[:0], s...)
+		_, _ = h.Write(buf)
 	}
-	sum := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(sum[:])[:16]
+	write(scheme)
+	write("\x00")
+	write(host)
+	write("\x00")
+	buf = strconv.AppendInt(buf[:0], int64(port), 10)
+	_, _ = h.Write(buf)
+	write("\x00")
+	write(cred)
+	for _, k := range keys {
+		write("\x00")
+		write(k)
+		write("=")
+		write(params[k])
+	}
+	var digest [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(digest[:0]))[:16]
 }
 
 // Link reconstructs a share-link URI for the node (used to hand links to the
