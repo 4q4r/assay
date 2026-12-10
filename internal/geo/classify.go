@@ -109,6 +109,13 @@ type ClassifyInput struct {
 	Progress io.Writer
 }
 
+// ReportSink is invoked after one node's report is visible to Flush (the
+// streaming-activation seam, design §2.2). It is called from the
+// classification goroutine, possibly after ClassifyNode's budget returned;
+// implementations must be concurrency-safe and must not assume any
+// classifier lock is held.
+type ReportSink func(node *model.Node, rep NodeReport)
+
 // Classifier accumulates one wave's per-node classification outcomes and
 // flushes them into geo-base.jsonl. It is the merged flow's classification
 // pass: the probe engine calls ClassifyNode per alive node through the hot
@@ -125,6 +132,9 @@ type Classifier struct {
 	mu      sync.Mutex
 	reports map[string]NodeReport
 	nodes   map[string]*model.Node
+	// sink is the streaming seam: notified under no lock after one node's
+	// report lands in reports (nil = no streaming, the default).
+	sink ReportSink
 	// readGeo is the cold-store read seam (allocation audit F2): production
 	// leaves it at store.ReadGeo; tests count reads through it.
 	readGeo func(string) ([]*model.GeoRecord, error)
@@ -298,13 +308,28 @@ func (c *Classifier) Flush(
 	return records, summary, nil
 }
 
+// SetReportSink installs the streaming report sink. Call it once, before
+// the wave starts; record reads it under the classifier mutex, so the
+// setter is safe even if a caller races a late battery.
+func (c *Classifier) SetReportSink(fn ReportSink) {
+	c.mu.Lock()
+	c.sink = fn
+	c.mu.Unlock()
+}
+
 // record stores one node's outcome (concurrency-safe: batches classify in
-// parallel).
+// parallel) and then, outside the mutex, announces it to the streaming
+// report sink. The sink therefore never blocks Flush's lock acquisition; a
+// late completion (after ClassifyNode's budget returned) still fires it.
 func (c *Classifier) record(n *model.Node, rep NodeReport) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.reports[n.Key] = rep
 	c.nodes[n.Key] = n
+	sink := c.sink
+	c.mu.Unlock()
+	if sink != nil {
+		sink(n, rep)
+	}
 }
 
 // runLadder drives one node's self-report ladder through the GIVEN tunnel
