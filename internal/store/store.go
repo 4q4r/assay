@@ -5,6 +5,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,12 +90,12 @@ func ReadNodes(path string) ([]*model.Node, error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
 		var n model.Node
-		if err := json.Unmarshal([]byte(line), &n); err != nil {
+		if err := json.Unmarshal(line, &n); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
 		nn := n
@@ -287,12 +288,12 @@ func ReadGeo(path string) ([]*model.GeoRecord, error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
 		var g model.GeoRecord
-		if err := json.Unmarshal([]byte(line), &g); err != nil {
+		if err := json.Unmarshal(line, &g); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
 		recs = append(recs, &g)
@@ -524,12 +525,12 @@ func ReadProbeResults(path string) ([]ProbeResult, error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
 		var r ProbeResult
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
+		if err := json.Unmarshal(line, &r); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
 		out = append(out, r)
