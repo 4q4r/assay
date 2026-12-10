@@ -39,6 +39,7 @@ const (
 	checkFakeModeExit       = "exit"        // exit(1) instantly during boot (C1 geometry)
 	checkFakeModeExitStderr = "exit_stderr" // exit(1) with stderr message
 	checkFakeModeExitStdout = "exit_stdout" // exit(1) with stdout message (xray 26.11.9 shape)
+	checkFakeModeExitBoth   = "exit_both"   // exit(1) with a distinct message on BOTH streams
 	checkFakeModeServe      = "serve"       // bind the config's socks port, serve socks5
 	checkFakeModeServeAll   = "serve_all"   // bind EVERY inbound port (multi-outbound batch boots)
 )
@@ -55,6 +56,10 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	case checkFakeModeExitStdout:
 		_, _ = fmt.Fprintln(os.Stdout, "FATAL: custom diagnostic message from fake xray on stdout")
+		os.Exit(1)
+	case checkFakeModeExitBoth:
+		_, _ = fmt.Fprintln(os.Stdout, "FATAL: fake xray stdout marker")
+		_, _ = fmt.Fprintln(os.Stderr, "FATAL: fake xray stderr marker")
 		os.Exit(1)
 	case checkFakeModeServe:
 		runCheckFakeServe()
@@ -425,6 +430,79 @@ func TestStartTempXrayBatchBootDeathCapturesStdout(t *testing.T) {
 	entries, rerr := os.ReadDir(workDir)
 	require.NoError(t, rerr)
 	assert.Empty(t, entries, "failed batch boot must clean temp config dir")
+}
+
+// TestStartTempXrayBootDeathCapturesBothStreams pins the combined shape: a
+// child that writes to both streams must surface both labeled tails, with
+// stdout rendered before stderr.
+func TestStartTempXrayBootDeathCapturesBothStreams(t *testing.T) {
+	workDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	inst, err := StartTempXray(ctx, fakeBin(t, checkFakeModeExitBoth), workDir, freedomOutbound())
+	require.Error(t, err, "exiting fake xray must fail the boot loudly")
+	assert.Nil(t, inst)
+
+	msg := err.Error()
+	assert.Contains(t, msg, "stdout:", "the boot error must label the stdout stream")
+	assert.Contains(t, msg, "FATAL: fake xray stdout marker", "boot error must contain stdout output")
+	assert.Contains(t, msg, "stderr:", "the boot error must label the stderr stream")
+	assert.Contains(t, msg, "FATAL: fake xray stderr marker", "boot error must contain stderr output")
+	assert.Less(t, strings.Index(msg, "stdout:"), strings.Index(msg, "stderr:"),
+		"stdout must be rendered before stderr")
+
+	entries, rerr := os.ReadDir(workDir)
+	require.NoError(t, rerr)
+	assert.Empty(t, entries, "a failed boot must leave ZERO temp config dirs")
+}
+
+// TestLimitedWriterHonorsWriterContract is the P3-3 regression pin: Write must
+// report the FULL input length with a nil error while storing only the capped
+// prefix. os/exec's copier turns a short write with a nil error into
+// io.ErrShortWrite, which used to surface as a spurious waitErr.
+func TestLimitedWriterHonorsWriterContract(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		max   int
+		input string
+		want  string
+	}{
+		{"under cap", 8, "abc", "abc"},
+		{"exactly cap", 8, "12345678", "12345678"},
+		{"over cap", 8, "123456789abc", "12345678"},
+		{"zero cap", 0, "abc", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &limitedWriter{max: tc.max}
+			n, err := w.Write([]byte(tc.input))
+			require.NoError(t, err, "Write must never report an error")
+			assert.Equal(t, len(tc.input), n, "Write must report the full input length")
+			assert.Equal(t, tc.want, w.String(), "only the capped prefix may be stored")
+		})
+	}
+}
+
+// TestLimitedWriterStringConcurrentWithWrite drives Write and String from
+// separate goroutines; the race detector proves the snapshot path safe.
+func TestLimitedWriterStringConcurrentWithWrite(t *testing.T) {
+	w := &limitedWriter{max: 64}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			_, _ = w.Write([]byte("0123456789"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			_ = w.String()
+		}
+	}()
+	wg.Wait()
+	assert.LessOrEqual(t, len(w.String()), 64, "the stored tail must stay within the cap")
 }
 
 // TestBatchXrayInstanceConcurrentCloseAndCancel verifies that concurrent Close()
