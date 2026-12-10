@@ -13,9 +13,13 @@ package cli
 // (internal/cli/status_intel.go), so a source-derived _bench_test.go name
 // would misattribute it.
 //
-// Benchmarks here use b.N rather than b.Loop(): BenchmarkWaveTail20k needs
-// manual timer control around per-iteration fixture setup, which b.Loop does
-// not offer. b.N loops remain valid Go benchmark shape.
+// Benchmarks here use b.N rather than b.Loop(). b.N keeps the timer stopped at
+// the iteration boundary; the same measurement is expressible with b.Loop by
+// restarting the timer before the measured section (b.Loop already excludes
+// pre-loop setup, testing/benchmark.go:434) as long as the timer is running
+// at the loop condition — a stopped timer there is fatal
+// (testing/benchmark.go:417). b.N was retained for explicit end-of-iteration
+// control. b.N loops remain valid Go benchmark shape.
 
 import (
 	"bufio"
@@ -158,9 +162,11 @@ func benchSeed(tb testing.TB, cfg *config.Config, n int) {
 	if err := store.WriteManifest(p.manifest, b); err != nil {
 		tb.Fatalf("seed manifest: %v", err)
 	}
-	// Fail loudly if the seeding drifts: both readers treat absence as an
-	// empty cold start, which would silently shrink the measured pass.
-	for _, path := range []string{p.nodes, p.selection} {
+	// Fail loudly if the seeding drifts: several readers treat absence as an
+	// empty cold start (runPluginStatsEnrichment returns nil when the manifest
+	// is missing), which would silently shrink the measured pass. Assert every
+	// artifact benchSeed writes.
+	for _, path := range []string{p.nodes, p.filtered, p.geoBase, p.probeResults, p.knownAlive, p.selection, p.manifest} {
 		if _, err := os.Stat(path); err != nil {
 			tb.Fatalf("seed check %s: %v", path, err)
 		}
@@ -292,16 +298,18 @@ func benchCopyFile(tb testing.TB, src, dst string) {
 }
 
 // BenchmarkWaveTail20k measures one full tail wave over 20k filtered nodes.
-// Setup (fixture generation, then the per-iteration directory copy) is
-// excluded from the timer: the one-time seed is stopped before the loop, and
-// each iteration stops the timer again after its copy.
+// The timer must be stopped as the FIRST statement: the benchmark clock is
+// already running when this function is invoked, so any setup executed before
+// StopTimer still lands in b.duration and is divided by b.N — a
+// StopTimer-after-setup does not exclude the setup segment. Each iteration
+// then restarts the timer around only the tail wave and stops it after.
 func BenchmarkWaveTail20k(b *testing.B) {
+	b.StopTimer()
 	master := b.TempDir()
 	masterCfg := benchConfig(b, master)
 	benchSeed(b, masterCfg, 20000)
 	p := newPaths(masterCfg)
 	files := []string{p.filtered, p.geoBase, p.probeResults, p.knownAlive, p.manifest}
-	b.StopTimer()
 
 	for range b.N {
 		dir := b.TempDir()
@@ -321,8 +329,9 @@ func BenchmarkWaveTail20k(b *testing.B) {
 // BenchmarkStatusIntel20k measures one `assay status` collection pass: the
 // countLines pre-scans over the raw and filtered node stores, full probe/geo
 // decodes, the selection read, and the filtered-nodes re-read inside
-// collectProviderGeo. The seed writes all four artifacts, so none of those
-// reads is a missing-file no-op.
+// collectProviderGeo. The seed writes the five heavy artifacts the pass reads
+// — nodes.jsonl, filtered.jsonl, probe-results.jsonl, geo-base.jsonl and
+// selection.json — so none of those reads is a missing-file no-op.
 func BenchmarkStatusIntel20k(b *testing.B) {
 	dir := b.TempDir()
 	cfg := benchConfig(b, dir)
