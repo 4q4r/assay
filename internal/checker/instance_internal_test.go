@@ -38,6 +38,7 @@ const (
 
 	checkFakeModeExit       = "exit"        // exit(1) instantly during boot (C1 geometry)
 	checkFakeModeExitStderr = "exit_stderr" // exit(1) with stderr message
+	checkFakeModeExitStdout = "exit_stdout" // exit(1) with stdout message (xray 26.11.9 shape)
 	checkFakeModeServe      = "serve"       // bind the config's socks port, serve socks5
 	checkFakeModeServeAll   = "serve_all"   // bind EVERY inbound port (multi-outbound batch boots)
 )
@@ -51,6 +52,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	case checkFakeModeExitStderr:
 		_, _ = fmt.Fprintln(os.Stderr, "FATAL: custom diagnostic message from fake xray on stderr")
+		os.Exit(1)
+	case checkFakeModeExitStdout:
+		_, _ = fmt.Fprintln(os.Stdout, "FATAL: custom diagnostic message from fake xray on stdout")
 		os.Exit(1)
 	case checkFakeModeServe:
 		runCheckFakeServe()
@@ -369,6 +373,54 @@ func TestStartTempXrayBatchBootDeathCapturesStderr(t *testing.T) {
 	assert.Nil(t, inst)
 	assert.Contains(t, err.Error(), "FATAL: custom diagnostic message from fake xray on stderr",
 		"batch startup error must contain stderr output")
+	assert.Contains(t, err.Error(), "stderr:", "the boot error must label the stderr stream")
+	assert.NotContains(t, err.Error(), "stdout:", "an empty stdout must not render a dangling label")
+
+	entries, rerr := os.ReadDir(workDir)
+	require.NoError(t, rerr)
+	assert.Empty(t, entries, "failed batch boot must clean temp config dir")
+}
+
+// TestStartTempXrayBootDeathCapturesStdout pins xray's real failure shape
+// (26.11.9 prints startup errors to stdout and exits non-zero): the captured
+// stdout must ride the boot error under its own label, and a silent stderr
+// must not leave a dangling label.
+func TestStartTempXrayBootDeathCapturesStdout(t *testing.T) {
+	workDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	inst, err := StartTempXray(ctx, fakeBin(t, checkFakeModeExitStdout), workDir, freedomOutbound())
+	require.Error(t, err, "exiting fake xray must fail the boot loudly")
+	assert.Nil(t, inst)
+	assert.Contains(t, err.Error(), "xray exited during startup", "the exit-status prefix must stay intact")
+	assert.Contains(t, err.Error(), "stdout:", "the boot error must label the stdout stream")
+	assert.Contains(t, err.Error(), "FATAL: custom diagnostic message from fake xray on stdout",
+		"boot error must contain stdout output")
+	assert.NotContains(t, err.Error(), "stderr:", "an empty stderr must not render a dangling label")
+
+	entries, rerr := os.ReadDir(workDir)
+	require.NoError(t, rerr)
+	assert.Empty(t, entries, "a failed boot must leave ZERO temp config dirs")
+}
+
+// TestStartTempXrayBatchBootDeathCapturesStdout mirrors the single-instance
+// stdout pin on the batch spawn path.
+func TestStartTempXrayBatchBootDeathCapturesStdout(t *testing.T) {
+	workDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	outbounds := []map[string]any{
+		freedomOutbound(),
+		freedomOutbound(),
+	}
+
+	inst, err := StartTempXrayBatch(ctx, fakeBin(t, checkFakeModeExitStdout), workDir, outbounds)
+	require.Error(t, err, "exiting fake xray batch must return error")
+	assert.Nil(t, inst)
+	assert.Contains(t, err.Error(), "FATAL: custom diagnostic message from fake xray on stdout",
+		"batch startup error must contain stdout output")
 
 	entries, rerr := os.ReadDir(workDir)
 	require.NoError(t, rerr)

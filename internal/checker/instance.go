@@ -330,7 +330,9 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 	configureTempSpawn(cmd) // parent-death containment belt (P2-2; unix PDEATHSIG)
 	cmd.Env = dropProxyEnv(os.Environ())
 	cmd.WaitDelay = instanceKillDelay
+	stdout := &limitedWriter{max: instanceLogBuffers}
 	stderr := &limitedWriter{max: instanceLogBuffers}
+	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	inst := &xrayInstance{cmd: cmd, port: port, reserved: reserved, dir: dir}
@@ -339,7 +341,7 @@ func StartTempXray(ctx context.Context, xrayBin, workDir string, outbound map[st
 		return nil, fmt.Errorf("start %s: %w", xrayBin, err)
 	}
 	keep = true // Close owns the reservation, including readiness failures.
-	if err := inst.awaitReadiness(ctx, stderr); err != nil {
+	if err := inst.awaitReadiness(ctx, stdout, stderr); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
@@ -463,7 +465,9 @@ func StartTempXrayBatch(
 	configureTempSpawn(cmd) // parent-death containment belt (P2-2; unix PDEATHSIG)
 	cmd.Env = dropProxyEnv(os.Environ())
 	cmd.WaitDelay = instanceKillDelay
+	stdout := &limitedWriter{max: instanceLogBuffers}
 	stderr := &limitedWriter{max: instanceLogBuffers}
+	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	inst := &batchXrayInstance{cmd: cmd, ports: ports, dir: dir}
@@ -473,7 +477,7 @@ func StartTempXrayBatch(
 	}
 	keep = true // Close owns the reservation, including readiness failures.
 	// Wait for ALL inbounds to be ready
-	if err := inst.awaitReadiness(ctx, stderr); err != nil {
+	if err := inst.awaitReadiness(ctx, stdout, stderr); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
@@ -505,10 +509,10 @@ func notReadyAddrs(ports []int, ready []bool) []string {
 // wait goroutine's write — a data race the darwin/arm64 build compiled into
 // a real one (the linux/windows compilers sank the branch-unused load past
 // the sync point, so the same source raced only on darwin CI).
-func bootDeathIfGone(waitDone <-chan struct{}, waitErrFn func() error, stderr *limitedWriter) error {
+func bootDeathIfGone(waitDone <-chan struct{}, waitErrFn func() error, stdout, stderr *limitedWriter) error {
 	select {
 	case <-waitDone:
-		return fmt.Errorf("xray exited during startup: %w\n%s", waitErrFn(), tailStr(stderr.String(), 400))
+		return fmt.Errorf("xray exited during startup: %w%s", waitErrFn(), bootTail(stdout, stderr))
 	default:
 		return nil
 	}
@@ -516,8 +520,8 @@ func bootDeathIfGone(waitDone <-chan struct{}, waitErrFn func() error, stderr *l
 
 // awaitReadiness polls the socks inbound until it accepts (xray binds the
 // listener only after the config parses) or the boot bound expires, failing
-// fast when the child exits with its captured stderr tail.
-func (x *xrayInstance) awaitReadiness(ctx context.Context, stderr *limitedWriter) error {
+// fast when the child exits with its captured output tails.
+func (x *xrayInstance) awaitReadiness(ctx context.Context, stdout, stderr *limitedWriter) error {
 	deadline := time.After(instanceBootBound)
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
@@ -525,12 +529,12 @@ func (x *xrayInstance) awaitReadiness(ctx context.Context, stderr *limitedWriter
 	for {
 		select {
 		case <-x.waitDone(): // child died during boot; waitErr is set (done closed after Wait)
-			return fmt.Errorf("xray exited during startup: %w\n%s", x.waitErr, tailStr(stderr.String(), 400))
+			return fmt.Errorf("xray exited during startup: %w%s", x.waitErr, bootTail(stdout, stderr))
 		case <-ctx.Done():
 			return fmt.Errorf("instance boot canceled: %w", ctx.Err())
 		case <-deadline:
-			return fmt.Errorf("xray socks inbound %s not ready within %s\n%s",
-				x.Addr(), instanceBootBound, tailStr(stderr.String(), 400))
+			return fmt.Errorf("xray socks inbound %s not ready within %s%s",
+				x.Addr(), instanceBootBound, bootTail(stdout, stderr))
 		case <-tick.C:
 			conn, err := dialer.DialContext(ctx, "tcp", x.Addr())
 			if err == nil {
@@ -539,7 +543,7 @@ func (x *xrayInstance) awaitReadiness(ctx context.Context, stderr *limitedWriter
 				// lives (bootDeathIfGone — the false-ready class). The
 				// wait-result accessor is deferred: bootDeathIfGone reads
 				// it only after the done receive.
-				if derr := bootDeathIfGone(x.waitDone(), func() error { return x.waitErr }, stderr); derr != nil {
+				if derr := bootDeathIfGone(x.waitDone(), func() error { return x.waitErr }, stdout, stderr); derr != nil {
 					return derr
 				}
 				return nil
@@ -588,7 +592,7 @@ func (b *batchXrayInstance) waitDone() <-chan struct{} {
 }
 
 // awaitReadiness polls ALL socks inbounds until they all accept.
-func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stderr *limitedWriter) error {
+func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stdout, stderr *limitedWriter) error {
 	deadline := time.After(instanceBootBound)
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
@@ -601,12 +605,12 @@ func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stderr *limitedW
 	for {
 		select {
 		case <-b.waitDone():
-			return fmt.Errorf("xray exited during startup: %w\n%s", b.waitErr, tailStr(stderr.String(), 400))
+			return fmt.Errorf("xray exited during startup: %w%s", b.waitErr, bootTail(stdout, stderr))
 		case <-ctx.Done():
 			return fmt.Errorf("instance boot canceled: %w", ctx.Err())
 		case <-deadline:
-			return fmt.Errorf("xray socks inbounds %v not ready within %s\n%s",
-				notReadyAddrs(b.ports, ready), instanceBootBound, tailStr(stderr.String(), 400))
+			return fmt.Errorf("xray socks inbounds %v not ready within %s%s",
+				notReadyAddrs(b.ports, ready), instanceBootBound, bootTail(stdout, stderr))
 		case <-tick.C:
 			// Check all non-ready ports
 			for i := range b.ports {
@@ -624,7 +628,7 @@ func (b *batchXrayInstance) awaitReadiness(ctx context.Context, stderr *limitedW
 						// (bootDeathIfGone — the false-ready class). The
 						// wait-result accessor is deferred for the same
 						// happens-before reason.
-						if derr := bootDeathIfGone(b.waitDone(), func() error { return b.waitErr }, stderr); derr != nil {
+						if derr := bootDeathIfGone(b.waitDone(), func() error { return b.waitErr }, stdout, stderr); derr != nil {
 							return derr
 						}
 						return nil // All ready
@@ -661,7 +665,6 @@ func dropProxyEnv(env []string) []string {
 	return out
 }
 
-//nolint:unparam // n is used in the function body
 func tailStr(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -669,9 +672,26 @@ func tailStr(s string, n int) string {
 	return "..." + s[len(s)-n:]
 }
 
-// limitedWriter keeps at most max bytes of the child's stderr (diagnostics
+// bootTail renders the captured child streams for a boot-failure message: one
+// labeled tail per non-empty stream, so an empty stream never leaves a
+// dangling label. xray 26.11.9 reports startup errors on stdout (stderr stays
+// empty), which is why both streams are captured and shown separately.
+func bootTail(stdout, stderr *limitedWriter) string {
+	var b strings.Builder
+	if s := stdout.String(); s != "" {
+		b.WriteString("\nstdout: ")
+		b.WriteString(tailStr(s, 400))
+	}
+	if s := stderr.String(); s != "" {
+		b.WriteString("\nstderr: ")
+		b.WriteString(tailStr(s, 400))
+	}
+	return b.String()
+}
+
+// limitedWriter keeps at most max bytes of one child output stream (diagnostics
 // only); it reports full writes so the child never sees short-write errors.
-// The mutex is load-bearing: os/exec streams Stderr from its own goroutine
+// The mutex is load-bearing: os/exec streams stdout/stderr from its own goroutine
 // while awaitReadiness snapshots the buffer for error messages (a data race
 // the C2 stress test caught under -race).
 type limitedWriter struct {
