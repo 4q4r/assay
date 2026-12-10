@@ -703,6 +703,7 @@ type limitedWriter struct {
 func (w *limitedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	written := len(p) // contract: report the whole input even when only the cap is stored
 	if w.buf.Len() < w.max {
 		rem := w.max - w.buf.Len()
 		if len(p) > rem {
@@ -710,7 +711,7 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 		}
 		w.buf.Write(p)
 	}
-	return len(p), nil
+	return written, nil
 }
 
 // String snapshots the buffered tail safely against the exec copy goroutine.
