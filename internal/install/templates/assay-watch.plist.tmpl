@@ -17,6 +17,11 @@
     <true/>
     <key>ThrottleInterval</key>
     <integer>5</integer>
+    <!-- 30-minute SIGTERM→SIGKILL budget: on stop the daemon finishes the
+         current wave stage; launchd's 20 s default would SIGKILL mid-stage.
+         Mirrors systemd TimeoutStopSec=1800. -->
+    <key>ExitTimeOut</key>
+    <integer>1800</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
