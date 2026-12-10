@@ -57,13 +57,16 @@ type SchedulerUninstallSpec = LaunchdUninstallSpec
 var launchdTemplates embed.FS
 
 // verify pacing of the activation flow (§1.2.6: bounded print-verify loop
-// 10×500ms; the bootout wait uses the same bounded probe shape). Tests
-// shrink these; production never changes them.
+// 10×500ms). The bootout wait carries the SAME 30-minute patience every
+// other platform gives a mid-stage daemon (the TimeoutStopSec=1800 parity:
+// systemctlStopCeiling in install.go, stopPollAttempts in openrc.go,
+// winSvcStopBound in winsvc_contract.go): 500ms × 3600 = exactly 30
+// minutes. Tests shrink both values; production never changes them.
 const (
 	defaultVerifyInterval  = 500 * time.Millisecond
 	defaultVerifyAttempts  = 10
-	defaultBootoutInterval = 250 * time.Millisecond
-	defaultBootoutAttempts = 10
+	defaultBootoutInterval = 500 * time.Millisecond
+	defaultBootoutAttempts = 3600 // × 500ms = 30min, the TimeoutStopSec=1800 parity
 )
 
 // Launchctl is the injected launchctl seam: tests never execute launchctl,
@@ -442,6 +445,17 @@ func (s *LaunchdScheduler) printProbe(uid int) (bool, int, error) {
 // still holds the job — launchctl bootout can return while launchd is still
 // tearing a live KeepAlive agent down (the darwin E2E hit exactly that:
 // bootout exit 0, a print 17ms later still found the registration).
+//
+// The bound is the same 30-minute patience every other platform gives a
+// mid-stage daemon (systemd's TimeoutStopSec=1800 == systemctlStopCeiling in
+// install.go; openrc's stopPollAttempts; winsvc's winSvcStopBound): the
+// daemon's SIGTERM contract is "finish the current stage, flush, exit 0"
+// (watch_cmd.go) and the stop check runs only at stage entries
+// (pipeline.go), so a bootout issued mid-wave legitimately blocks until that
+// stage finishes. The old 2.5s bound failed the darwin E2E twice (runs
+// 48376486588, 48531944174) with "the agent registration survived bootout
+// (10 probes over 2.5s) — launchd has not torn the job down". 500ms × 3600 =
+// exactly 30 minutes.
 func (s *LaunchdScheduler) waitBootout(uid int) error {
 	for range s.bootoutAttempts {
 		if _, err := s.exec.Launchctl(cmdLaunchdPrint(uid)...); err != nil {

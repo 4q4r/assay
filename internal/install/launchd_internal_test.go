@@ -79,12 +79,15 @@ const printFixture = `assay-watch = {
 }
 `
 
-// scheduler returns a LaunchdScheduler over the fake with test-scale pacing
-// (the production 500ms×10 verify loop must not stretch unit tests).
+// launchdScheduler returns a LaunchdScheduler over the fake with test-scale
+// pacing. BOTH loops are shrunk: the production verify loop is 10×500ms and
+// the production bootout wait is 3600×500ms (the 30-minute parity) — no unit
+// test may run thousands of probes.
 func launchdScheduler(f *fakeLaunchctl) *LaunchdScheduler {
 	s := NewLaunchdScheduler(f)
 	s.verifyInterval = time.Millisecond
 	s.bootoutInterval = time.Millisecond
+	s.bootoutAttempts = 10
 	return s
 }
 
@@ -507,12 +510,12 @@ func TestLaunchdUninstallWaitsForBootedOut(t *testing.T) {
 // carrying the EXACT manual commands, and never reports the unit disabled.
 func TestLaunchdUninstallStillRegisteredIsLoud(t *testing.T) {
 	f := newFakeLaunchctl()
+	s := launchdScheduler(f)
 	f.expect("print", printFixture, nil) // probe: loaded
 	f.expect("bootout", "", nil)
-	for range 10 {
+	for range s.bootoutAttempts {
 		f.expect("print", printFixture, nil) // still registered through every probe
 	}
-	s := launchdScheduler(f)
 	home := t.TempDir()
 	agentDir := filepath.Join(home, "Library", "LaunchAgents")
 	require.NoError(t, os.MkdirAll(agentDir, 0o750))
@@ -523,6 +526,19 @@ func TestLaunchdUninstallStillRegisteredIsLoud(t *testing.T) {
 		fmt.Sprintf("launchctl bootout gui/%d/%s", os.Getuid(), LaunchdLabel),
 		"the error carries the exact manual command line")
 	assert.Empty(t, res.DisabledUnits, "a still-registered job is never reported booted-out")
+}
+
+// TestLaunchdBootoutPatienceMatchesTheThirtyMinuteParity pins the production
+// bootout wait to the SAME 30-minute patience every other platform gives a
+// mid-stage daemon (systemd TimeoutStopSec=1800 → systemctlStopCeiling in
+// install.go; openrc stopPollAttempts; winsvc winSvcStopBound). The daemon
+// finishes its current wave stage on SIGTERM, so bootout of a live KeepAlive
+// agent legitimately blocks past the old 2.5s bound — which failed the
+// darwin E2E twice (runs 48376486588, 48531944174).
+func TestLaunchdBootoutPatienceMatchesTheThirtyMinuteParity(t *testing.T) {
+	s := NewLaunchdScheduler(newFakeLaunchctl())
+	assert.Equal(t, 30*time.Minute, time.Duration(s.bootoutAttempts)*s.bootoutInterval,
+		"bootout patience must equal the 30-minute TimeoutStopSec=1800 parity")
 }
 
 // ---------------------------------------------------------------------------
