@@ -18,6 +18,7 @@ import (
 
 const benchPluginNodes = 2000
 
+//nolint:unparam // body size is spelled at every benchmark call site; all current sizes are benchPluginNodes
 func benchURIBody(n int) string {
 	var b strings.Builder
 	for i := range n {
