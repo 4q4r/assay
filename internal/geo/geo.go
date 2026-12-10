@@ -290,6 +290,8 @@ func mergeGeoRecords(
 // AliveStreak, LastAliveAt, wave seq). prev may be nil (a new identity).
 // Exported for the streaming coordinator (design §2.2); mergeGeoRecords
 // calls the same function, so streamed records and Flush can never drift.
+//
+//nolint:dupl // the equality pin in report_sink_internal_test.go deliberately reproduces the old loop body
 func BuildRecord(
 	prev *model.GeoRecord, n *model.Node, pr store.ProbeResult,
 	report *NodeReport, now time.Time, waveSeq uint64,

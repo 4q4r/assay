@@ -1,8 +1,3 @@
-// Outbound verbs for the streaming-activation coordinator (design §4.1):
-// the running core's HandlerService presence truth and its add/remove
-// mutations. Like the routing verbs in client.go, every call execs the
-// RESOLVED core binary's own `api` CLI through the Runner seam — the gRPC
-// dialect never leaks into assay.
 package hotapply
 
 import (

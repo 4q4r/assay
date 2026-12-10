@@ -125,7 +125,7 @@ func mergeRecordOracle(
 	if pr.Alive {
 		rec.AliveStreak++
 		if waveSeq > 0 {
-			rec.AliveWaveSeq = int(waveSeq) //nolint:gosec // wave seq fits in int
+			rec.AliveWaveSeq = int(waveSeq)
 		} else {
 			rec.AliveWaveSeq++
 		}
