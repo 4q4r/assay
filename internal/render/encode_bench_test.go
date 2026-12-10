@@ -3,7 +3,18 @@ package render_test
 // Profiling harness added by the 2026-12-09 whole-project profiling pass.
 // Test-only: quantifies the emission encode shape. RenderOwnConfig currently
 // ends with json.MarshalIndent (marshal + a full reformat pass); a streaming
-// json.Encoder with SetIndent produces the same document in one pass.
+// json.Encoder with SetIndent produces an equivalent JSON document in one pass
+// — Encoder adds a trailing newline that MarshalIndent does not emit, which is
+// why the two outputs are equivalent documents rather than identical bytes.
+//
+// The encoded value is a JSON round-trip proxy of the rendered config: the
+// renderer's output bytes are decoded into any and re-encoded, so the numbers
+// isolate the encode shape (not the renderer's own struct marshalling).
+//
+// File naming: the convention names a _bench_test.go after its source file;
+// this harness has no such file. "encode" is the render package's emission
+// encoder (RenderOwnConfig in internal/render/render.go), measured as a shape
+// rather than a single source symbol, so the name says what it measures.
 // No production logic is touched.
 
 import (
