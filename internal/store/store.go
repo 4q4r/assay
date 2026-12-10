@@ -539,16 +539,42 @@ func ReadProbeResults(path string) ([]ProbeResult, error) {
 }
 
 // LatestProbeByKey reduces the probe log to the newest outcome per node key.
+// It decodes the journal one line at a time straight into the destination map
+// (no materialized slice) while keeping ReadProbeResults' line, blank-line,
+// scanner-limit and error semantics.
 func LatestProbeByKey(path string) (map[string]ProbeResult, error) {
-	all, err := ReadProbeResults(path)
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return map[string]ProbeResult{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]ProbeResult, len(all))
-	for _, r := range all {
+	defer func() { _ = f.Close() }()
+	// Capacity hint only: one journal record is well over 128 bytes (key,
+	// host and timestamps alone), so the file size pre-sizes the map without
+	// the countLines pre-pass ReadProbeResults needs for its slice.
+	out := make(map[string]ProbeResult)
+	if st, statErr := f.Stat(); statErr == nil && st.Size() > 0 {
+		out = make(map[string]ProbeResult, int(st.Size()/128)+1)
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var r ProbeResult
+		if err := json.Unmarshal(line, &r); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", path, err)
+		}
 		if prev, ok := out[r.Key]; !ok || !r.CheckedAt.Before(prev.CheckedAt) {
 			out[r.Key] = r
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
