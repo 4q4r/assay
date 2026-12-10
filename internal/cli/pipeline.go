@@ -807,8 +807,25 @@ func coreXrayBin(cfg *config.Config) string {
 	return config.ExpandHome(cfg.CoreXrayBin())
 }
 
+// knownAliveTTLGrace is the slack the known-alive rescue set keeps past one
+// refresh interval: a rescued node must survive the wave that wrote it and at
+// least one full next wave.
+const knownAliveTTLGrace = time.Hour
+
+// knownAliveTTL derives the known-alive TTL from the refresh interval (owner
+// ruling 2026-12-10): refresh_interval + 1h. The old fixed 2h equalled the
+// production refresh interval, so a rescued node expired exactly when the
+// next wave needed it — and a wave longer than the TTL pruned its own rescue
+// set by its end (known-alive.jsonl at 0 bytes after the 2026-11-30 wave).
+func knownAliveTTL(refresh time.Duration) time.Duration {
+	if refresh <= 0 {
+		refresh = config.DefaultRefreshInterval
+	}
+	return refresh + knownAliveTTLGrace
+}
+
 func loadKnownAliveForProbe(
-	p paths, opts probe.Options, r *waveRecordCache,
+	p paths, opts probe.Options, refresh time.Duration, r *waveRecordCache,
 ) (map[string]store.KnownAliveRecord, probe.Options, error) {
 	ka, err := store.ReadKnownAlive(p.knownAlive)
 	if err != nil {
@@ -816,7 +833,7 @@ func loadKnownAliveForProbe(
 	}
 	opts.KnownAlive = ka
 	if opts.KnownAliveTTL <= 0 {
-		opts.KnownAliveTTL = 2 * time.Hour
+		opts.KnownAliveTTL = knownAliveTTL(refresh)
 	}
 	if opts.SkipFreshWithin > 0 {
 		latest, err := r.ReadLatestProbe(p.probeResults)
@@ -936,7 +953,7 @@ func runProbe(
 	// or skipped) feeds the summary line and the calibration below.
 	var report probe.WaveReport
 	opts.Report = &report
-	ka, opts, err := loadKnownAliveForProbe(p, opts, r)
+	ka, opts, err := loadKnownAliveForProbe(p, opts, cfg.Maintain.RefreshInterval.Duration, r)
 	if err != nil {
 		return err
 	}
