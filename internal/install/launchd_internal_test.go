@@ -115,9 +115,10 @@ func launchdSpec(t *testing.T) (LaunchdInstallSpec, string, string) {
 
 // TestRenderPlistGoldenExplicitConfig pins the full rendered agent plist for
 // an explicit-config install: Label, ProgramArguments WITH -c, RunAtLoad,
-// KeepAlive, ThrottleInterval=5, ProcessType=Background, log paths under
-// <data>/logs — and NO EnvironmentVariables (the daemon is config-only by
-// contract; launchd agents inherit a minimal environment, §1.2.2).
+// KeepAlive, ThrottleInterval=5, ExitTimeOut=1800 (the 30-minute stop budget),
+// ProcessType=Background, log paths under <data>/logs — and NO
+// EnvironmentVariables (the daemon is config-only by contract; launchd agents
+// inherit a minimal environment, §1.2.2).
 func TestRenderPlistGoldenExplicitConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "assay-watch.plist")
 	data := TemplateData{
@@ -149,6 +150,11 @@ func TestRenderPlistGoldenExplicitConfig(t *testing.T) {
     <true/>
     <key>ThrottleInterval</key>
     <integer>5</integer>
+    <!-- 30-minute SIGTERM→SIGKILL budget: on stop the daemon finishes the
+         current wave stage; launchd's 20 s default would SIGKILL mid-stage.
+         Mirrors systemd TimeoutStopSec=1800. -->
+    <key>ExitTimeOut</key>
+    <integer>1800</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
@@ -159,6 +165,8 @@ func TestRenderPlistGoldenExplicitConfig(t *testing.T) {
 </plist>
 `
 	assert.Equal(t, golden, string(got), "the plist is a byte-pinned golden (§1.2.2)")
+	assert.Contains(t, string(got), "<key>ExitTimeOut</key>\n    <integer>1800</integer>",
+		"ExitTimeOut=1800 gives launchd the same 30-minute stop budget as systemd's TimeoutStopSec=1800")
 	assert.NotContains(t, string(got), "EnvironmentVariables",
 		"no environment may leak into the agent (config-only contract)")
 	assert.NotContains(t, string(got), "{{", "template placeholders must all be rendered")
