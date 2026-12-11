@@ -328,10 +328,11 @@ func BenchmarkWaveTail20k(b *testing.B) {
 
 // BenchmarkStatusIntel20k measures one `assay status` collection pass: the
 // countLines pre-scans over the raw and filtered node stores, full probe/geo
-// decodes, the selection read, and the filtered-nodes re-read inside
-// collectProviderGeo. The seed writes the five heavy artifacts the pass reads
-// — nodes.jsonl, filtered.jsonl, probe-results.jsonl, geo-base.jsonl and
-// selection.json — so none of those reads is a missing-file no-op.
+// decodes, the selection read, and the single-pass funnel/provider folds
+// over the already-decoded artifacts. The seed writes the five heavy
+// artifacts the pass reads — nodes.jsonl, filtered.jsonl,
+// probe-results.jsonl, geo-base.jsonl and selection.json — so none of those
+// reads is a missing-file no-op.
 func BenchmarkStatusIntel20k(b *testing.B) {
 	dir := b.TempDir()
 	cfg := benchConfig(b, dir)

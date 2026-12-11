@@ -245,11 +245,7 @@ type geoIntel struct {
 	UnknownCountry int
 	Regions        []regionCount
 	Media          mediaIntel
-	cleanAlive     int // alive ∧ ¬hosting ∧ ¬proxy — the funnel's Geo Clean stage
 }
-
-// GeoCleanAlive exposes the funnel's geo-clean count.
-func (g *geoIntel) GeoCleanAlive() int { return g.cleanAlive }
 
 // residentialPct is the clean-residential share of classified nodes.
 func (g *geoIntel) residentialPct() float64 {
@@ -322,12 +318,6 @@ func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("status: read probe results: %w", err)
 	}
-	alive := 0
-	for _, r := range probes {
-		if r.Alive {
-			alive++
-		}
-	}
 
 	geoRecs, err := store.ReadGeo(p.geoBase)
 	if err != nil {
@@ -362,10 +352,16 @@ func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 		return nil, fmt.Errorf("status: read filtered nodes: %w", err)
 	}
 	si.stages.Filtered = len(filteredNodes)
-	pgeo := collectProviderGeo(geoRecs, filteredNodes, probes)
 
-	si.funnel = buildFunnel(si.stages, len(probes), alive, si.geo.GeoCleanAlive(), selected,
-		si.geo.Hosting+si.geo.Proxy > 0)
+	// The probe journal and geo base are decoded once and their indexes built
+	// once: the middle funnel stages and the per-provider evidence join read
+	// the SAME maps (RC5 — the funnel counts the current candidates, never the
+	// whole probe archive).
+	probeByKey := latestProbeByKey(probes)
+	geoByID := geoIdentityIndex(geoRecs)
+	pgeo := aggregateProviderGeo(filteredNodes, geoByID, probeByKey)
+	si.funnel = buildFunnel(si.stages,
+		foldCandidateFunnel(filteredNodes, geoByID, probeByKey, time.Now()), selected)
 
 	if b, err := os.ReadFile(p.manifest); err == nil {
 		var m fetchManifest
@@ -388,20 +384,95 @@ func collectStatusIntel(p paths, configSource string) (*statusIntel, error) {
 	return si, nil
 }
 
-// collectProviderGeo folds the cold base into per-provider Phase-1 evidence
-// using the artifacts its caller already decoded: the filtered parse records
-// and the full probe journal. No store path is opened a second time.
-func collectProviderGeo(
-	geoRecs []*model.GeoRecord,
-	filteredNodes []*model.Node,
-	probes []store.ProbeResult,
-) map[string]providerGeoIntel {
-	probeByKey := latestProbeByKey(probes)
-	geoByID := make(map[string]*model.GeoRecord, len(geoRecs))
-	for _, gr := range geoRecs {
-		geoByID[model.GeoIdentity(gr)] = gr
+// geoIdentityIndex keys the cold base by geo identity once per status pass;
+// the funnel fold and the per-provider evidence join share it (no second
+// store read, no second index build).
+func geoIdentityIndex(recs []*model.GeoRecord) map[string]*model.GeoRecord {
+	byID := make(map[string]*model.GeoRecord, len(recs))
+	for _, gr := range recs {
+		byID[model.GeoIdentity(gr)] = gr
 	}
-	return aggregateProviderGeo(filteredNodes, geoByID, probeByKey)
+	return byID
+}
+
+// probeEvidenceDisplayWindow is the age bucket the funnel's Alive note
+// reports (investigator F9: "show the evidence age"). It is a DISPLAY
+// boundary, not an admission gate: admission applies [geo].ttl to the geo
+// record's last_probe (plus the known-alive rescue) inside rank.Select, and
+// `status` deliberately does not replay that gate — the funnel answers "what
+// did the current candidates' own probe say", not "what would rank admit
+// right now". This comment is the documented freshness boundary; the counter
+// never fabricates a freshness verdict.
+const probeEvidenceDisplayWindow = 24 * time.Hour
+
+// candidateFunnel carries the middle funnel stages, folded over the CURRENT
+// filtered candidates — never the probe-store archive (F9/RC5). The counts
+// partition cleanly:
+//
+//	AliveFresh + AliveOlder = Alive
+//	GeoClean + Dirty + NoEvidence + Hijacked = Alive
+type candidateFunnel struct {
+	Probed     int // candidates with a latest-per-key probe record
+	Alive      int // probed candidates whose OWN latest result is alive
+	AliveFresh int // alive with checked_at inside the display window
+	AliveOlder int // alive with older (or missing) evidence
+	GeoClean   int // alive candidates passing the geo clean evidence gate
+	Dirty      int // alive candidates carrying hosting/proxy evidence
+	NoEvidence int // alive candidates without a geo record / Phase-1 evidence
+	Hijacked   int // alive candidates excluded by the TLS-intercept gate
+}
+
+// foldCandidateFunnel joins the filtered candidate set to the already-built
+// probe and geo indexes. Probed is CANDIDATE COVERAGE: a current filtered
+// node whose key has a latest-per-key probe record. Alive is per-key
+// own-probe truth — not the geo identity's Alive flag and not the archive.
+//
+// Geo Clean applies the DASHBOARD evidence definition — phase1Evidence &&
+// ¬IsHosting && ¬IsProxy (owner ruling 2026-11-05: one evidence definition
+// everywhere), plus the hijack safety gate. It is deliberately NOT the
+// admission cleanIP gate (FlagsVerified && ¬HostingFlag && ¬ProxyFlag), which
+// only runs when [select].only_clean is enabled. The old cleanAlive counter
+// lacked FlagsVerified and counted unverified flag-free records as clean;
+// this gate fixes that fabrication. Its distinct reasons partition the alive
+// candidates exactly, so the drop note never invents dirty-IP evidence that
+// the candidates do not carry.
+func foldCandidateFunnel(
+	nodes []*model.Node,
+	geoByID map[string]*model.GeoRecord,
+	probeByKey map[string]store.ProbeResult,
+	now time.Time,
+) candidateFunnel {
+	var f candidateFunnel
+	for _, n := range nodes {
+		pr, ok := probeByKey[n.Key]
+		if !ok {
+			continue
+		}
+		f.Probed++
+		if !pr.Alive {
+			continue
+		}
+		f.Alive++
+		if !pr.CheckedAt.IsZero() && now.Sub(pr.CheckedAt) <= probeEvidenceDisplayWindow {
+			f.AliveFresh++
+		} else {
+			f.AliveOlder++
+		}
+		gr, ok := geoByID[model.GeoIdentityOf(n.Scheme, n.Host, n.Port)]
+		switch {
+		case !ok:
+			f.NoEvidence++
+		case gr.MediaUnlocks.Hijack:
+			f.Hijacked++
+		case phase1Evidence(gr) && !gr.IsHosting && !gr.IsProxy:
+			f.GeoClean++
+		case gr.IsHosting || gr.IsProxy:
+			f.Dirty++
+		default:
+			f.NoEvidence++
+		}
+	}
+	return f
 }
 
 // latestProbeByKey reduces an already-decoded probe journal to the newest
@@ -481,9 +552,6 @@ func aggregateGeo(recs []*model.GeoRecord) geoIntel {
 			g.Tagged++
 		} else {
 			g.UnknownCountry++
-		}
-		if r.Alive && !r.HostingFlag && !r.ProxyFlag {
-			g.cleanAlive++
 		}
 		if phase1Evidence(r) {
 			g.Classified++
@@ -575,15 +643,26 @@ func topRegions(countries map[string]int, unknown int) []regionCount {
 }
 
 // buildFunnel assembles the six funnel stages with short drop annotations.
-// Store inversions (a later stage holding more than the previous one —
-// probe results accumulate latest-per-key across waves while filtered is
-// one wave's output) render honestly as "+" transfers, never as negative
-// drops. The geo-clean drop note is DYNAMIC (owner ruling 2026-11-05): with
-// zero hosting/proxy evidence in the classified pool the drop is a
-// probe-store inversion plus the geo fold — naming dirty-IP exits would
-// fabricate evidence that does not exist; with evidence present the note
-// keeps the hosting/proxy wording (the transfer() prefix carries the count).
-func buildFunnel(stages stageCounts, probed, alive, geoClean, selected int, dirtyEvidence bool) []funnelStage {
+// The middle stages answer "what did this wave's filtered candidates do",
+// never "how large is the probe archive" (RC5/F9): Probed is candidate
+// coverage, Alive is the candidates' own latest probe truth, and Geo Clean
+// applies the geo evidence + hijack gates to those alive candidates. A later
+// stage can still hold more than the previous one at the selection edge
+// (unbounded rank admits candidates the display fold does not count), which
+// renders honestly as a "+" transfer, never as a negative drop.
+//
+// A negative Selected - GeoClean delta is not proof of a rank cut: the display
+// fold does not replay admission freshness ([geo].ttl), the known-alive
+// rescue, the identity-level Alive flag, [select].only_clean, or the cap, so
+// the note names the category ("admission/freshness/cap cut") instead of
+// asserting one cause.
+//
+// The Geo Clean note is REASON-DRIVEN (supersedes the 2026-11-05 dynamic
+// wording with the same principle): the drop is decomposed into the actual
+// candidate-scoped reasons — hosting/proxy evidence, missing geo/Phase-1
+// evidence, hijack-gated — so zero dirty evidence never produces dirty-IP
+// wording. The reasons sum to the drop by construction.
+func buildFunnel(stages stageCounts, cf candidateFunnel, selected int) []funnelStage {
 	transfer := func(delta int, drop, gain string) string {
 		switch {
 		case delta < 0:
@@ -594,10 +673,6 @@ func buildFunnel(stages stageCounts, probed, alive, geoClean, selected int, dirt
 			return "no change"
 		}
 	}
-	geoDrop := "hosting/proxy exits + geo fold"
-	if !dirtyEvidence {
-		geoDrop = "probe-store inversion + geo fold (no dirty-IP evidence)"
-	}
 	return []funnelStage{
 		{Name: "Fetched", Count: stages.Nodes},
 		{
@@ -605,22 +680,72 @@ func buildFunnel(stages stageCounts, probed, alive, geoClean, selected int, dirt
 			Note: transfer(stages.Filtered-stages.Nodes, "filter policy", "filter gain"),
 		},
 		{
-			Name: "Probed", Count: probed,
-			Note: transfer(probed-stages.Filtered, "probe coverage", "accumulated store (latest-per-key)"),
+			Name: "Probed", Count: cf.Probed,
+			Note: probedNote(cf, stages.Filtered),
 		},
 		{
-			Name: "Alive", Count: alive,
-			Note: transfer(alive-probed, "dead / unreachable", "store carries more alive keys"),
+			Name: "Alive", Count: cf.Alive,
+			Note: aliveNote(cf),
 		},
 		{
-			Name: "Geo Clean", Count: geoClean,
-			Note: transfer(geoClean-alive, geoDrop, "geo fold ahead of probe store"),
+			Name: "Geo Clean", Count: cf.GeoClean,
+			Note: transfer(cf.GeoClean-cf.Alive, "not geo-clean: "+geoCleanReasons(cf),
+				"geo fold ahead of probe truth"),
 		},
 		{
 			Name: "Selected", Count: selected,
-			Note: transfer(selected-geoClean, "rank cut", "rank admits beyond geo fold"),
+			Note: transfer(selected-cf.GeoClean,
+				"admission/freshness/cap cut", "rank admits beyond geo fold"),
 		},
 	}
+}
+
+// probedNote labels the middle stage by what it counts: coverage of the
+// CURRENT filtered candidates by the probe store, never the accumulated
+// archive.
+func probedNote(cf candidateFunnel, filtered int) string {
+	if missing := filtered - cf.Probed; missing > 0 {
+		return fmt.Sprintf("-%s no probe record · candidate coverage, not the probe archive",
+			formatCount(missing))
+	}
+	return "candidate coverage, not the probe archive"
+}
+
+// aliveNote reports the own-probe alive count with its evidence age split
+// (display bucket, see probeEvidenceDisplayWindow).
+func aliveNote(cf candidateFunnel) string {
+	switch {
+	case cf.Probed == 0:
+		return "no probe record on the current candidates"
+	case cf.Alive == 0:
+		return fmt.Sprintf("-%s latest result not alive", formatCount(cf.Probed))
+	}
+	age := fmt.Sprintf("%s <24h, %s older",
+		formatCount(cf.AliveFresh), formatCount(cf.AliveOlder))
+	if cf.Alive == cf.Probed {
+		return "own-probe evidence: " + age
+	}
+	return fmt.Sprintf("-%s latest result not alive · own-probe evidence: %s",
+		formatCount(cf.Probed-cf.Alive), age)
+}
+
+// geoCleanReasons names only the drop reasons the alive candidates actually
+// carry; the pieces sum to Alive − GeoClean.
+func geoCleanReasons(cf candidateFunnel) string {
+	var parts []string
+	if cf.Dirty > 0 {
+		parts = append(parts, formatCount(cf.Dirty)+" hosting/proxy")
+	}
+	if cf.NoEvidence > 0 {
+		parts = append(parts, formatCount(cf.NoEvidence)+" unclassified/no geo")
+	}
+	if cf.Hijacked > 0 {
+		parts = append(parts, formatCount(cf.Hijacked)+" hijack-gated")
+	}
+	if len(parts) == 0 {
+		return "geo fold"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // buildProviderRows joins manifest stats with provider history and the
