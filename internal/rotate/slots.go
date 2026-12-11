@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -50,13 +51,17 @@ func deriveSlotPassword(secret []byte, index int) string {
 }
 
 // loadOrCreateSlotSecret returns the 32-byte slot secret at path, creating it
-// (0600 file inside a 0700 directory) on first use. A short file is repaired
-// with fresh entropy — the rotation listener is the only caller, and it
-// re-renders the accounts from the value returned here.
+// (0600 file inside a 0700 directory) on first use and tightening any looser
+// pre-existing modes. The rotation engine is a singleton per SecretFile
+// (R31): only the daemon constructs it, so no cross-process creation lock is
+// taken; two processes sharing one SecretFile are outside the contract.
 func loadOrCreateSlotSecret(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		if tightenErr := tightenSlotSecretModes(filepath.Dir(path), path); tightenErr != nil {
+			return nil, tightenErr
+		}
 		if len(raw) == slotSecretBytes {
 			return raw, nil
 		}
@@ -83,7 +88,24 @@ func writeSlotSecret(path string) ([]byte, error) {
 	if err := os.WriteFile(path, secret, 0o600); err != nil {
 		return nil, fmt.Errorf("rotate: write slot secret %s: %w", path, err)
 	}
+	if err := tightenSlotSecretModes(dir, path); err != nil {
+		return nil, err
+	}
 	return secret, nil
+}
+
+// tightenSlotSecretModes enforces the 0700 directory / 0600 file posture even
+// over a pre-existing looser mode (M1). Permission bits are advisory on
+// Windows, so a chmod error there is tolerated instead of failing the daemon.
+func tightenSlotSecretModes(dir, path string) error {
+	//nolint:gosec // G302 targets files; a directory needs the 0700 execute bit so it is traversable.
+	if err := os.Chmod(dir, 0o700); err != nil && runtime.GOOS != "windows" {
+		return fmt.Errorf("rotate: tighten slot secret dir %s: %w", dir, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil && runtime.GOOS != "windows" {
+		return fmt.Errorf("rotate: tighten slot secret %s: %w", path, err)
+	}
+	return nil
 }
 
 // errNoFreeSlot is the internal slot-exhaustion signal; the engine maps it to

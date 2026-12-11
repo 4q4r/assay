@@ -296,6 +296,104 @@ func TestEngineRemovedOutbound(t *testing.T) {
 	assert.Equal(t, 1, calls, "the removed node is not offered again")
 }
 
+// TestEngineFailedWrapRecoversAfterRelease pins C1: a failed acquire already
+// consumed the lap wrap, so a node released afterwards must still become
+// eligible through a second wrap. The old guard keyed on an empty used set and
+// cursor 0 would refuse that second wrap and livelock until an update.
+func TestEngineFailedWrapRecoversAfterRelease(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 3, 40*time.Millisecond)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "engine-key-a", 10),
+		engineNode("pool-test-02", "engine-key-b", 20),
+	), nil, nil)
+
+	first := engineAcquire(t, engine, "engine-session-0")
+	second := engineAcquire(t, engine, "engine-session-1")
+	_, err := engine.Acquire(context.Background(), "engine-session-2")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted, "both nodes are in use before any release")
+	assert.Equal(t, uint64(1), engine.counters.Cycles.Load(),
+		"the failed acquire wrapped once and found only in-use nodes")
+
+	engine.Release(first)
+	recovered := engineAcquire(t, engine, "engine-session-3")
+	assert.Equal(t, "pool-test-01", recovered.OutboundTag,
+		"the released node must be re-enabled by a second wrap")
+	assert.Equal(t, uint64(2), engine.counters.Cycles.Load(),
+		"the recovery wraps again instead of trusting the empty used set")
+
+	engine.Release(recovered)
+	engine.Release(second)
+}
+
+// TestEngineHeldKeyNeverReassigned pins C2/R29: the binding is the ownership
+// record. A held key that temporarily leaves and re-enters the selection must
+// stay in_use; otherwise the ring would hand one exit to two sessions.
+func TestEngineHeldKeyNeverReassigned(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 4, 40*time.Millisecond)
+	nodeA := engineNode("pool-test-a", "engine-key-a", 10)
+	nodeB := engineNode("pool-test-b", "engine-key-b", 20)
+	engine.Update(engineSelection(nodeA, nodeB), nil, nil)
+
+	heldA := engineAcquire(t, engine, "engine-session-0")
+	require.Equal(t, "pool-test-a", heldA.OutboundTag)
+
+	engine.Update(engineSelection(nodeB), nil, nil)
+	heldB := engineAcquire(t, engine, "engine-session-1")
+	require.Equal(t, "pool-test-b", heldB.OutboundTag)
+
+	engine.Update(engineSelection(nodeA, nodeB), nil, nil)
+	_, err := engine.Acquire(context.Background(), "engine-session-2")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted,
+		"the held key re-entered the ring but must stay unavailable")
+
+	engine.Release(heldA)
+	reacquiredA := engineAcquire(t, engine, "engine-session-3")
+	require.Equal(t, "pool-test-a", reacquiredA.OutboundTag,
+		"after the release the key is available again through a wrap")
+
+	_, err = engine.Acquire(context.Background(), "engine-session-4")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted,
+		"B stayed held across both updates and is still unavailable")
+
+	engine.Release(reacquiredA)
+	engine.Release(heldB)
+}
+
+// TestEngineCancelledOverrideCoolsNode pins I1/R30: a context cancelled while
+// the override RPC is in flight is a client-lifecycle event, so the node is
+// parked cooling for the next lap, not evicted as if it had failed.
+func TestEngineCancelledOverrideCoolsNode(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, 40*time.Millisecond)
+	engine.Update(engineSelection(engineNode("pool-test-01", "engine-key-a", 10)), nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	core.before = func(callCtx context.Context) error {
+		cancel()
+		return callCtx.Err()
+	}
+
+	slot, err := engine.Acquire(ctx, "engine-session-0")
+	require.Error(t, err)
+	assert.Nil(t, slot)
+	require.ErrorIs(t, err, context.Canceled, "the cancellation is preserved in the wrapped error")
+	assert.Equal(t, uint64(1), engine.counters.OverrideFailures.Load())
+	assert.Equal(t, uint64(0), engine.counters.Overrides.Load())
+
+	core.before = nil
+	recovered := engineAcquire(t, engine, "engine-session-1")
+	assert.Equal(t, "pool-test-01", recovered.OutboundTag,
+		"a cancelled acquire must not evict a healthy node")
+	assert.Equal(t, uint64(1), engine.counters.Overrides.Load())
+	engine.Release(recovered)
+}
+
 // TestEngineGeoJoinUnlockService is the M3 end-to-end join: the caller turns
 // SelectedNode.Key into the node record, then into GeoIdentityOf, then into
 // the geo record the selector consumes. If any link uses the wrong key space,

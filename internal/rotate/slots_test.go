@@ -71,6 +71,35 @@ func TestSlotSecretPermissions(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm(), "the rotate directory is 0700")
 }
 
+// TestSlotSecretPermissionsTightensExisting pins M1: a pre-existing looser
+// posture (0644 file inside 0755 directory) is tightened on load instead of
+// being trusted forever.
+func TestSlotSecretPermissionsTightensExisting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not enforced on Windows")
+	}
+
+	dir := filepath.Join(t.TempDir(), "rotate-loose")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	path := filepath.Join(dir, "slot.secret")
+	require.NoError(t, os.WriteFile(path, make([]byte, slotSecretBytes), 0o644))
+	require.NoError(t, os.Chmod(dir, 0o755))
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	_, err := loadOrCreateSlotSecret(path)
+	require.NoError(t, err)
+
+	fileInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm(),
+		"a pre-existing 0644 file is tightened on load")
+
+	dirInfo, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm(),
+		"a pre-existing 0755 directory is tightened on load")
+}
+
 // TestSlotPoolCapacity pins the slot ceiling semantics: the pool hands out
 // exactly Slots distinct indices, a third acquire waits acquire_timeout and
 // fails typed, and the constructor defensively rejects invalid sizing

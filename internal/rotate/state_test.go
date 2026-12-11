@@ -96,9 +96,9 @@ func TestEngineUpdateLiveTagIntersection(t *testing.T) {
 		"a later update rebuilds from the selection, not from the narrowed snapshot")
 }
 
-// TestEngineStableOrderFreshGeneration pins R10: prevOrder is scoped to one
-// snapshot generation, so a fresh ring orders by RTT and can never inherit a
-// recycled tag's old rank.
+// TestEngineStableOrderFreshGeneration pins the fresh-engine fallback of M3:
+// the stable order needs a previous generation to inherit. With none (a new
+// engine), RTT decides, so a recycled tag cannot inherit an old rank.
 func TestEngineStableOrderFreshGeneration(t *testing.T) {
 	core := &engineFakeCore{}
 	engine, err := New(EngineConfig{
@@ -118,4 +118,42 @@ func TestEngineStableOrderFreshGeneration(t *testing.T) {
 	slot := engineAcquire(t, engine, "engine-session-0")
 	assert.Equal(t, "pool-test-fast", slot.OutboundTag,
 		"no previous cycle order exists in a fresh generation: RTT decides")
+}
+
+// TestEngineStableOrderSecondGeneration pins M3: order="stable" seeds
+// pool.Match with the previous generation's tag order, so a later Update does
+// not silently fall back to RTT and reshuffle an established sequence.
+func TestEngineStableOrderSecondGeneration(t *testing.T) {
+	core := &engineFakeCore{}
+	engine, err := New(EngineConfig{
+		Slots:          1,
+		MaxConns:       4,
+		AcquireTimeout: time.Second,
+		BalancerPrefix: "rot_",
+		Selector:       pool.Selector{Order: "stable"},
+		SecretFile:     engineSecretPath(t),
+	}, EngineDeps{Core: core})
+	require.NoError(t, err)
+
+	engine.Update(engineSelection(
+		engineNode("pool-test-slow", "engine-key-slow", 80),
+		engineNode("pool-test-fast", "engine-key-fast", 10),
+	), nil, nil)
+	first := engineAcquire(t, engine, "engine-session-0")
+	require.Equal(t, "pool-test-fast", first.OutboundTag)
+	engine.Release(first)
+
+	// The second generation makes slow-tag faster by RTT. Without prevOrder
+	// the stable order would degenerate to RTT and put slow-tag first.
+	engine.Update(engineSelection(
+		engineNode("pool-test-slow", "engine-key-slow", 5),
+		engineNode("pool-test-fast", "engine-key-fast", 10),
+	), nil, nil)
+
+	tags := make([]string, 0, 2)
+	for _, candidate := range engine.snapshot.Load().Candidates {
+		tags = append(tags, candidate.Tag)
+	}
+	assert.Equal(t, []string{"pool-test-fast", "pool-test-slow"}, tags,
+		"the previous generation's order seeds stable ordering")
 }

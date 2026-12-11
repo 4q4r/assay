@@ -2,6 +2,7 @@ package hotapply
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -14,8 +15,13 @@ import (
 //
 // The argv shape is pinned by TestOverrideBalancerTargetArgv. -r/--remove is
 // never passed: the rotation engine always sets a real target, and an unset
-// override must keep the rendered block fallback.
+// override must keep the rendered block fallback. Empty arguments are rejected
+// before exec: an empty target would otherwise ask the core to clear its
+// override silently.
 func (c *Client) OverrideBalancerTarget(ctx context.Context, balancer, target string) error {
+	if balancer == "" || target == "" {
+		return errors.New("hotapply: balancer override needs a non-empty balancer and target")
+	}
 	argv := []string{c.bin, "api", "bo", "--server", c.server, "-b", balancer, target}
 	if _, err := c.runner.Run(ctx, argv, nil); err != nil {
 		return fmt.Errorf("exec %s api bo (balancer %s -> %s): %w", c.bin, balancer, target, err)

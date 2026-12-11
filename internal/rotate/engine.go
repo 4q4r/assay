@@ -99,12 +99,13 @@ type Engine struct {
 	bindings  []slotBinding // guarded by mu: what each slot index currently holds
 
 	buildMu    sync.Mutex // serialises snapshot publication
-	mu         sync.Mutex // guards states, cursor, cycle, used, bindings, slotEpoch
+	mu         sync.Mutex // guards states, cursor, cycle, used, bindings, slotEpoch, prevOrder
 	snapshot   atomic.Pointer[Snapshot]
 	states     []nodeState
 	cursor     int
 	cycle      uint64
 	used       map[string]bool
+	prevOrder  []string // previous generation's tag order, seeds order="stable"
 	generation uint64
 	slotEpoch  uint64
 	counters   Counters
@@ -175,11 +176,15 @@ func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
 // the caller performs the node-record -> GeoIdentityOf join. liveTags follows
 // R20: nil means no intersection, a non-nil slice is an exact tag set.
 //
-// prevOrder is deliberately nil: every publish is a new snapshot generation,
-// and R10 scopes the previous order to one generation — a recycled tag must
-// never inherit an old rank.
+// The previous generation's tag order seeds pool.Match, so order="stable"
+// keeps nodes in their established sequence across waves instead of
+// degenerating to RTT on every update (review M3). A fresh engine has no
+// previous order and falls back to RTT.
 func (e *Engine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string) {
-	candidates := pool.Match(sel, geo, e.cfg.Selector, nil)
+	e.mu.Lock()
+	prevOrder := append([]string(nil), e.prevOrder...)
+	e.mu.Unlock()
+	candidates := pool.Match(sel, geo, e.cfg.Selector, prevOrder)
 	e.publish(intersectByTag(candidates, liveTags), false)
 }
 
@@ -246,11 +251,43 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 		states[i] = nodeState{status: status}
 	}
 
+	// A held key is never available, even if it temporarily left and then
+	// re-entered the selection between two updates (C2/R29): the binding is
+	// the authoritative ownership record, not the previous snapshot state.
+	e.enforceBindingsLocked(states, used, candidates)
+
+	order := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		order[i] = candidate.Tag
+	}
+
 	e.generation++
 	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
 	e.states = states
 	e.used = used
+	e.prevOrder = order
 	e.cursor = 0
+}
+
+// enforceBindingsLocked keeps every held key unavailable even when it left
+// and re-entered the selection between two updates (C2/R29). The binding is
+// the authoritative ownership record, not the previous snapshot state.
+func (e *Engine) enforceBindingsLocked(states []nodeState, used map[string]bool, candidates []pool.Candidate) {
+	indexByKey := make(map[string]int, len(candidates))
+	for i, candidate := range candidates {
+		indexByKey[candidate.Key] = i
+	}
+	for _, binding := range e.bindings {
+		if binding.key == "" {
+			continue
+		}
+		index, ok := indexByKey[binding.key]
+		if !ok {
+			continue
+		}
+		states[index].status = nodeInUse
+		used[binding.key] = true
+	}
 }
 
 // Acquire takes a free slot, picks the next available node, marks it used at
@@ -276,6 +313,7 @@ func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
 	}
 	if err != nil {
 		if errors.Is(err, errNoFreeSlot) {
+			e.counters.Exhausted.Add(1)
 			return nil, fmt.Errorf("%w: no free slot within %s", ErrExhausted, e.cfg.AcquireTimeout)
 		}
 		return nil, err
@@ -310,7 +348,14 @@ func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
 	definition := e.slots[index]
 	if err := e.core.OverrideBalancerTarget(ctx, definition.balancer, candidate.Tag); err != nil {
 		e.mu.Lock()
-		e.markRemovedLocked(key)
+		if ctx.Err() != nil {
+			// R30: a cancelled/deadline context is a client-lifecycle event,
+			// not evidence against the node. Park it for the next lap instead
+			// of evicting a healthy exit.
+			e.markCoolingLocked(key)
+		} else {
+			e.markRemovedLocked(key)
+		}
 		e.bindings[index] = slotBinding{}
 		e.mu.Unlock()
 		e.free.give(index)

@@ -1,6 +1,3 @@
-// Package rotate implements the rotation engine: the slot pool, the derived
-// inbound credentials and the per-slot balancer override that pins each
-// session to one exact exit.
 package rotate
 
 import (

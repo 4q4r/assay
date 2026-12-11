@@ -29,6 +29,12 @@ func TestOverrideBalancerTargetArgv(t *testing.T) {
 	assert.Equal(t, want, rec.calls[0], "the balancer override argv is pinned")
 	assert.NotContains(t, rec.calls[0], "-r", "the override is always set, never removed")
 	assert.NotContains(t, rec.calls[0], "--remove", "the override is always set, never removed")
+
+	require.Error(t, client.OverrideBalancerTarget(context.Background(), "", "pool-us-07"),
+		"an empty balancer is rejected before exec")
+	require.Error(t, client.OverrideBalancerTarget(context.Background(), "rot_3", ""),
+		"an empty target is rejected before exec")
+	assert.Len(t, rec.calls, 1, "rejected arguments never reach the runner")
 }
 
 // TestOverrideBalancerTargetSurfacesExecError proves the core's stderr tail

@@ -63,7 +63,10 @@ func sameCandidateTags(left, right []pool.Candidate) bool {
 // pickLocked takes the first available candidate at/after the cursor, marks
 // it used at assignment, and advances the cursor. When the scan reaches the
 // end, one wrap starts the next lap: cycle increments, the used set clears,
-// and cooling nodes become available (§6.3). The caller holds e.mu.
+// and cooling nodes become available (§6.3). A wrap is attempted when the
+// cursor moved this lap or a cooling node exists, so a failed lap that already
+// wrapped cannot strand a released node: the next attempt wraps again and
+// re-enables it. The caller holds e.mu.
 func (e *Engine) pickLocked() (pool.Candidate, bool) {
 	snapshot := e.snapshot.Load()
 	if snapshot == nil || len(snapshot.Candidates) == 0 {
@@ -72,7 +75,7 @@ func (e *Engine) pickLocked() (pool.Candidate, bool) {
 	if candidate, ok := e.scanLocked(snapshot, e.cursor); ok {
 		return candidate, true
 	}
-	if e.cursor == 0 && len(e.used) == 0 {
+	if e.cursor == 0 && !e.hasCoolingLocked() {
 		return pool.Candidate{}, false
 	}
 	e.beginLapLocked()
@@ -115,6 +118,18 @@ func (e *Engine) beginLapLocked() {
 			e.states[i].status = nodeAvailable
 		}
 	}
+}
+
+// hasCoolingLocked reports whether a wrap can re-enable at least one node.
+// It distinguishes "every node is genuinely in use" (no wrap) from "a failed
+// lap left a released node cooling" (wrap immediately, C1).
+func (e *Engine) hasCoolingLocked() bool {
+	for i := range e.states {
+		if e.states[i].status == nodeCooling {
+			return true
+		}
+	}
+	return false
 }
 
 // markRemovedLocked drops a node whose override failed out of the ring until
