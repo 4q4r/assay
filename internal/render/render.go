@@ -161,7 +161,77 @@ type Config struct {
 	// BalancerTolerance is the leastLoad tolerance on country AND city pool
 	// balancers (default 0.2). Deliberately unbounded (owner ruling).
 	BalancerTolerance float64
+	// Rotation carries the rotation-surface inputs (design §5.2–§5.4, §18.3):
+	// when non-nil and Enabled, RenderOwnConfig emits the loopback in-rot HTTP
+	// inbound with one account per slot, one leastLoad balancer per slot whose
+	// selector matches no outbound and whose fallback is block (a balancer
+	// override is the only way it picks), one user-scoped rule per slot
+	// between the api rule and the pool routes, and, whenever enabled, the
+	// observatory block even when the pool is empty — the slot leastLoad
+	// strategy needs the observatory feature at core build (the block fallback
+	// itself does not), and an empty pool is a normal post-wave state. The
+	// renderer never reads files: the caller supplies every slot credential,
+	// and an incomplete set fails the render loud (no fallback passwords).
+	Rotation *RotationRender
 }
+
+// RotationRender is the render-local rotation input. Enabled false must render
+// byte-identically to a nil Rotation (§11.3). UDP (in-rot-udp) is a later task
+// and deliberately absent here.
+type RotationRender struct {
+	Enabled      bool
+	InternalPort int
+	Slots        int
+	Accounts     map[string]string
+}
+
+// enabled reports whether the rotation surface renders: nil is the disabled
+// posture — the byte-identical baseline of §11.3.
+func (r *RotationRender) enabled() bool { return r != nil && r.Enabled }
+
+// validate enforces the enabled-rotation preconditions (review I1). The pinned
+// core authenticates a stored empty password against an empty client password,
+// and an empty accounts array installs NO auth on the inbound, so an
+// incomplete slot set would silently expose pool egress on the loopback port.
+// Fail loud instead: no fallback password, no skipped slot.
+func (r *RotationRender) validate() error {
+	if !r.enabled() {
+		return nil
+	}
+	if r.Slots < 1 {
+		return fmt.Errorf("render: rotation enabled with Slots = %d — at least one slot is required", r.Slots)
+	}
+	if r.InternalPort < 1 || r.InternalPort > 65535 {
+		return fmt.Errorf("render: rotation InternalPort = %d is not a usable TCP port (1-65535)", r.InternalPort)
+	}
+	for i := range r.Slots {
+		user := rotateUser(i)
+		pass, ok := r.Accounts[user]
+		if !ok {
+			return fmt.Errorf("render: rotation account %q missing from Accounts (slot %d of %d)", user, i, r.Slots)
+		}
+		if pass == "" {
+			return fmt.Errorf("render: rotation account %q has an empty password in Accounts (slot %d)", user, i)
+		}
+	}
+	return nil
+}
+
+// Rotation render tag grammar (design §18.3): the loopback slot inbound, the
+// per-slot balancer namespace and the per-slot ruleTag namespace.
+const (
+	RotateInboundTag     = "in-rot"
+	RotateBalancerPrefix = "rot_"
+	RotateRulePrefix     = "rot-slot-"
+)
+
+// rotateNoMatchSelector is the literal slot-balancer selector: xray resolves
+// selector entries as tag prefixes (upstream uses strings.HasPrefix), and no
+// rendered outbound tag (direct, block, pool-<cc>-NN) starts with this token,
+// so every slot balancer starts with an empty candidate list and a nil error —
+// only a balancer override can point it at a node, and an unset override falls
+// back to block.
+const rotateNoMatchSelector = "rot-no-live-tag"
 
 const (
 	poolOutboundPrefix = "pool-"
@@ -317,11 +387,11 @@ func ensureAPIStats(m map[string]any, statsPort int) {
 	}
 	// dokodemo-door inbound for the API, loopback only.
 	apiIn := map[string]any{
-		"tag":      APIInboundTag,
-		"listen":   "127.0.0.1",
-		keyPort:    statsPort,
-		"protocol": "dokodemo-door",
-		"settings": map[string]any{keyAddress: "127.0.0.1"},
+		"tag":       APIInboundTag,
+		"listen":    "127.0.0.1",
+		keyPort:     statsPort,
+		"protocol":  "dokodemo-door",
+		keySettings: map[string]any{keyAddress: "127.0.0.1"},
 	}
 	replaced := false
 	inbounds := toAnySlice(m["inbounds"])
@@ -390,7 +460,7 @@ func ensureStatsAndPolicy(m map[string]any) {
 func leastLoad(tolerance float64) map[string]any {
 	return map[string]any{
 		"type": "leastLoad",
-		"settings": map[string]any{
+		keySettings: map[string]any{
 			"expected":  1,
 			"tolerance": tolerance,
 		},
@@ -720,10 +790,10 @@ func addBalancers(
 	// rendered when clean-family nodes exist. Owner ruling 2026-11-04
 	// («ENTIRE clean family»): the fourth tier qualifies through the SAME
 	// cleanServicePoolQualifies predicate as the global/country/city tiers
-	// (flags + RiskScore <= cleanRiskBand when checked); unchecked evidence
-	// keeps flags-only membership. Never-empty contract: an empty strict set
-	// widens to the pool-wide live set (same unconditional/targeted split as
-	// the country tiers).
+	// (the shared pool.QualifiesClean rule: flags plus the approved risk band
+	// when checked); unchecked evidence keeps flags-only membership.
+	// Never-empty contract: an empty strict set widens to the pool-wide live
+	// set (same unconditional/targeted split as the country tiers).
 	cleanCount := 0
 	for _, sn := range sel.Nodes {
 		if cleanServicePoolQualifies(sn, serviceGeoRecord(nodesByKey, geoByKey, sn)) {
@@ -805,8 +875,9 @@ type cityGroupKey struct {
 // 2026-11-18):
 //
 //   - pool_clean (GLOBAL only): sn.IsClean && (RiskScore unchecked ||
-//     RiskScore <= cleanRiskBand) — the same cleanServicePoolQualifies
-//     predicate the country/city clean tiers run (owner ruling 2026-11-04:
+//     inside the approved band) — the same cleanServicePoolQualifies
+//     predicate (shared pool.QualifiesClean) the country/city clean tiers
+//     run (owner ruling 2026-11-04:
 //     one rule for the whole clean family). Skipped in only-clean mode —
 //     when every
 //     selected node is clean its selector is identical to pool_all's, and
@@ -1294,7 +1365,7 @@ func buildOutboundMode(n *model.Node, tag string, cfg Config, emit bool) (map[st
 	return map[string]any{
 		"tag":            tag,
 		"protocol":       protocolName(n.Scheme),
-		"settings":       settings,
+		keySettings:      settings,
 		"streamSettings": stream,
 	}, dropped, nil
 }
@@ -1988,6 +2059,7 @@ func IsPerCountryInboundTag(tag string) bool {
 const (
 	keyProtocol = "protocol"
 	keyRuleType = "type"
+	keySettings = "settings"
 )
 
 // normalizeCore applies the [core] defaults to a directly-constructed
@@ -2020,7 +2092,7 @@ func ownSocksInbound(tag string, port int) map[string]any {
 		"listen":    config.CoreBindAddress,
 		keyPort:     port,
 		keyProtocol: "socks",
-		"settings":  map[string]any{"auth": "noauth", "udp": true},
+		keySettings: map[string]any{"auth": "noauth", "udp": true},
 		"sniffing":  map[string]any{"enabled": true, "routeOnly": true},
 	}
 }
@@ -2032,7 +2104,7 @@ func ownHTTPInbound(tag string, port int) map[string]any {
 		"listen":    config.CoreBindAddress,
 		keyPort:     port,
 		keyProtocol: "http",
-		"settings":  map[string]any{},
+		keySettings: map[string]any{},
 		"sniffing":  map[string]any{"enabled": true, "routeOnly": true},
 	}
 }
@@ -2086,14 +2158,153 @@ func addPerCountryInbounds(
 	return rules, inbounds
 }
 
+// addRotateInbound appends the loopback HTTP inbound of the rotation surface
+// (design §5.2: Xray's HTTP inbound sets the rule-matching user email from
+// Basic auth). accounts is a JSON ARRAY of {user, pass} objects — the
+// v26.11.9 HTTPServerConfig.Accounts type is []*HTTPAccount and an object
+// there fails decoding; the caller supplies the derived passwords verbatim.
+func addRotateInbound(m map[string]any, rotation *RotationRender) {
+	accounts := make([]any, 0, max(rotation.Slots, 0))
+	for i := range rotation.Slots {
+		user := rotateUser(i)
+		accounts = append(accounts, map[string]any{
+			"user": user,
+			"pass": rotation.Accounts[user],
+		})
+	}
+	inbounds := toAnySlice(m["inbounds"])
+	inbounds = append(inbounds, map[string]any{
+		keyTag:      RotateInboundTag,
+		"listen":    config.CoreBindAddress,
+		keyPort:     rotation.InternalPort,
+		keyProtocol: "http",
+		keySettings: map[string]any{"accounts": accounts},
+	})
+	m["inbounds"] = inbounds
+}
+
+// addRotateBalancers appends one balancer per slot (design §5.2): leastLoad
+// with a selector matching no rendered outbound and fallbackTag block. The
+// proxy applies the override, which PickOutbound reads before the strategy;
+// an unset override must therefore fail closed instead of leaking to a
+// shared pool.
+func addRotateBalancers(m map[string]any, rotation *RotationRender, tolerance float64) {
+	routing, _ := m["routing"].(map[string]any)
+	if routing == nil {
+		routing = map[string]any{}
+		m["routing"] = routing
+	}
+	existing := toAnySlice(routing["balancers"])
+	for i := range rotation.Slots {
+		existing = append(existing, map[string]any{
+			keyTag:         rotateBalancerTag(i),
+			keySelector:    []any{rotateNoMatchSelector},
+			keyFallbackTag: blockOutboundTag,
+			keyStrategy:    leastLoad(tolerance),
+		})
+	}
+	routing["balancers"] = existing
+}
+
+// addRotateRules inserts one user-scoped rule per slot directly after the api
+// rule and therefore before the pool routes (design §18.3): the request's
+// Basic-auth user selects its slot balancer, and the slot balancer's override
+// selects the exit. ruleTag is the stable per-slot identity, mirroring the
+// pool-route ruleTag contract.
+func addRotateRules(m map[string]any, rotation *RotationRender) {
+	routing, _ := m["routing"].(map[string]any)
+	if routing == nil {
+		routing = map[string]any{}
+		m["routing"] = routing
+	}
+	rules := toAnySlice(routing["rules"])
+	// The api rule is the anchor; ensureAPIStats prepends it before this call
+	// from RenderOwnConfig. If it is absent, the rotation rules prepend
+	// instead — any position before the pool routes preserves the
+	// user-scoped precedence, so the fallback stays fail-closed.
+	insertAt := 0
+	for i, r := range rules {
+		if rm, ok := r.(map[string]any); ok && rm["outboundTag"] == "api" {
+			insertAt = i + 1
+			break
+		}
+	}
+	rotateRules := make([]any, 0, max(rotation.Slots, 0))
+	for i := range rotation.Slots {
+		rotateRules = append(rotateRules, map[string]any{
+			keyRuleType:   "field",
+			"inboundTag":  []any{RotateInboundTag},
+			"user":        []any{rotateUser(i)},
+			"balancerTag": rotateBalancerTag(i),
+			"ruleTag":     RotateRulePrefix + strconv.Itoa(i),
+		})
+	}
+	updated := make([]any, 0, len(rules)+len(rotateRules))
+	updated = append(updated, rules[:insertAt]...)
+	updated = append(updated, rotateRules...)
+	updated = append(updated, rules[insertAt:]...)
+	routing["rules"] = updated
+}
+
+// rotateUser renders the slot's inbound user identity.
+func rotateUser(i int) string { return "rot-" + strconv.Itoa(i) }
+
+// rotateBalancerTag renders the slot's balancer tag.
+func rotateBalancerTag(i int) string { return RotateBalancerPrefix + strconv.Itoa(i) }
+
+// applyRotation renders the whole rotation surface when enabled: the slot
+// inbound, the slot balancers and the slot user rules (design §5.2–§5.4,
+// §18.3). Called after the pool routes so the slot rules anchor directly
+// below the api rule and outrank them. A nil or disabled Rotation renders
+// nothing and keeps the config byte-identical to the baseline (§11.3).
+func applyRotation(m map[string]any, rotation *RotationRender, tolerance float64) {
+	if !rotation.enabled() {
+		return
+	}
+	addRotateInbound(m, rotation)
+	addRotateBalancers(m, rotation, tolerance)
+	addRotateRules(m, rotation)
+}
+
+// emitObservatory renders the Plan A observatory block when the pool has live
+// nodes OR rotation is enabled. The rotation case is load-bearing: every slot
+// balancer uses leastLoad, whose strategy requires the observatory feature at
+// core build (design §18.3; the block fallback itself does not), so an
+// enabled rotation emits the block even when the selection is empty — a
+// normal post-wave state, not a boot-only edge. Without either it stays
+// absent (the 26.3.27 empty-coverage busy-loop landmine, L1).
+func emitObservatory(m map[string]any, cfg Config, poolCount int) {
+	if poolCount == 0 && !cfg.Rotation.enabled() {
+		return
+	}
+	m["observatory"] = map[string]any{
+		"subjectSelector":   []any{poolOutboundPrefix},
+		"probeInterval":     observatoryInterval(cfg.ObservatoryInterval, poolCount),
+		"enableConcurrency": true,
+	}
+}
+
+// normalizeSelection applies the nil-tolerance promise (review I-1): a nil
+// selection IS the bootstrap posture, normalized once at the entry so every
+// downstream consumer (the pool loop, addBalancers, addPerCountryInbounds)
+// sees a real selection and the function never panics on its exported seam.
+func normalizeSelection(sel *model.Selection) *model.Selection {
+	if sel == nil {
+		return &model.Selection{}
+	}
+	return sel
+}
+
 // RenderOwnConfig generates assay's OWN live config (the self-held core
 // pivot: 2026-11-10 design D2/D7/S6/S7) — the artifact the core manager
 // spawns (`<data>/rendered/live.json`). Structure: the S7 log block
 // (loglevel from [core].loglevel, access: none), own proxy inbounds (socks
 // + http on the loopback bind; per-country socks ports when the D2 option is
 // on and a pool exists), outbounds (direct/block + pool), the shared
-// balancer tree (as today), the Plan A observatory (only with a pool — the
-// 26.3.27 empty-coverage busy-loop landmine, L1, is respected structurally),
+// balancer tree (as today), the Plan A observatory (with a pool, or whenever
+// rotation is enabled — the slot leastLoad strategy needs it at core build;
+// the 26.3.27 empty-coverage busy-loop landmine, L1, is respected
+// structurally),
 // the stats/policy blocks (build facts: the counters need both), the api
 // service on [core].api_port, and routing: the S6 owner domain rules between
 // the api rule and the catch-all; catch-all → pool_all leastLoad when a
@@ -2127,13 +2338,10 @@ func RenderOwnConfig(
 ) ([]byte, []string, error) {
 	core = normalizeCore(core)
 	cfg := normalizeKnobs(knobs)
-	if sel == nil {
-		// Nil-tolerance promise: a nil selection IS the bootstrap posture —
-		// normalized once here so every downstream consumer (the pool loop,
-		// addBalancers, addPerCountryInbounds) sees a real selection and the
-		// function never panics on its exported seam (review I-1).
-		sel = &model.Selection{}
+	if err := cfg.Rotation.validate(); err != nil {
+		return nil, nil, err
 	}
+	sel = normalizeSelection(sel)
 	outbounds := []any{
 		map[string]any{keyTag: "direct", "protocol": "freedom"},
 		map[string]any{keyTag: blockOutboundTag, "protocol": "blackhole"},
@@ -2223,12 +2431,8 @@ func RenderOwnConfig(
 		}
 		plan := balancerPlan{targeted: targeted, warnings: &droppedWarnings}
 		renderedBalancers = addBalancers(m, sel, nodes, geoByKey, cfg.BalancerTolerance, plan)
-		m["observatory"] = map[string]any{
-			"subjectSelector":   []any{poolOutboundPrefix},
-			"probeInterval":     observatoryInterval(cfg.ObservatoryInterval, poolCount),
-			"enableConcurrency": true,
-		}
 	}
+	emitObservatory(m, cfg, poolCount)
 
 	// The stats/API service block: dokodemo-door inbound on api_port, the api
 	// routing rule FIRST (it only matches its own inbound), and the
@@ -2246,6 +2450,10 @@ func RenderOwnConfig(
 	if err != nil {
 		return nil, nil, err
 	}
+	// The rotation surface is additive (design §5.2–§5.4): the slot inbound,
+	// balancers and user rules render only when enabled, and the slot rules
+	// are inserted after the api rule — above the pool routes added above.
+	applyRotation(m, cfg.Rotation, cfg.BalancerTolerance)
 
 	routing, _ := m["routing"].(map[string]any)
 	rules := toAnySlice(routing["rules"])
