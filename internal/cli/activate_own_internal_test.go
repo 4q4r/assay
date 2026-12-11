@@ -369,6 +369,8 @@ func TestProbeAndCheckFleetsResolveCoreBin(t *testing.T) {
 		opts := newCheckOptions(cfg, p, []string{"https://example.com"}, checkFlags{})
 		assert.Equal(t, wantBin, opts.XrayBin,
 			"the check fleet resolves the S1 resolution, not a machine-dependent path")
+		assert.Equal(t, p.knownAlive, opts.KnownAlivePath,
+			"check reads the same known-alive rescue set as selection (RC6 mirror)")
 		checkFactory := checker.NewXrayFactory(opts.XrayBin, p.workDir, opts.Render)
 		checkInst, err := checkFactory(ctx, node)
 		require.NoError(t, err, "the check fleet must boot the resolved fake binary")

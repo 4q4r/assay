@@ -84,6 +84,7 @@ func (f *engineFixture) opts(targets ...string) Options {
 		Timeout:          5 * time.Second,
 		GeoBasePath:      filepath.Join(f.cfgDir, "geo-base.jsonl"),
 		ProbeResultsPath: filepath.Join(f.cfgDir, "probe-results.jsonl"),
+		KnownAlivePath:   filepath.Join(f.cfgDir, "known-alive.jsonl"),
 		NodesPath:        filepath.Join(f.cfgDir, "filtered.jsonl"),
 		GeoTTL:           24 * time.Hour,
 		WorkDir:          filepath.Join(f.cfgDir, "work"),
@@ -291,4 +292,121 @@ func TestEngineTLSCheckSeam(t *testing.T) {
 	row := rep.Targets[0].Rows[0]
 	assert.Equal(t, "1.3", row.TLSVersion, "explicit TLS check reports the negotiated version")
 	assert.True(t, row.TLSOK)
+}
+
+// TestSelectPoolPerKeyLiveness pins the RC6 alignment of `assay check`: a
+// key with its own latest probe result is gated by that verdict alone; the
+// identity record's Alive flag is the fallback only for keys without one; and
+// rank's known-alive existence rescue is mirrored so check never skips a key
+// rank can admit. --with-dead still includes every joined node.
+func TestSelectPoolPerKeyLiveness(t *testing.T) {
+	ownAlive := baseNode("own-alive.example.com")
+	ownDead := baseNode("own-dead.example.com")
+	unprobed := baseNode("unprobed.example.com")
+	live := func(n *model.Node) *model.GeoRecord {
+		return baseGeo("pool-"+n.Host, n.Host, "NL", "Amsterdam", true)
+	}
+	dead := func(n *model.Node) *model.GeoRecord {
+		return baseGeo("pool-"+n.Host, n.Host, "NL", "Amsterdam", false)
+	}
+	byIdentity := func(recs ...*model.GeoRecord) map[string]*model.GeoRecord {
+		out := map[string]*model.GeoRecord{}
+		for _, rec := range recs {
+			out[model.GeoIdentity(rec)] = rec
+		}
+		return out
+	}
+	probes := map[string]store.ProbeResult{
+		ownAlive.Key: {Key: ownAlive.Key, Alive: true},
+		ownDead.Key:  {Key: ownDead.Key, Alive: false},
+	}
+	rescue := map[string]store.KnownAliveRecord{
+		ownDead.Key: {Key: ownDead.Key, Host: ownDead.Host, LastSeen: time.Now().UTC()},
+	}
+
+	t.Run("own alive under dead identity is included", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{ownAlive}, byIdentity(dead(ownAlive)), probes, nil, nil, false,
+		)
+		require.Len(t, all, 1)
+		assert.True(t, all[0].alive, "the own alive verdict makes the node checkable")
+		assert.Zero(t, skipped)
+	})
+
+	t.Run("own dead under live identity is excluded without with-dead", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{ownDead}, byIdentity(live(ownDead)), probes, nil, nil, false,
+		)
+		assert.Empty(t, all, "the identity Alive flag is not a fallback when the key has an own result")
+		assert.Equal(t, 1, skipped)
+	})
+
+	t.Run("own dead is rescued by a known-alive record", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{ownDead}, byIdentity(live(ownDead)), probes, rescue, nil, false,
+		)
+		require.Len(t, all, 1, "rank's known-alive existence rescue is mirrored")
+		assert.True(t, all[0].alive)
+		assert.Zero(t, skipped)
+	})
+
+	t.Run("no own result falls back to the live identity", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{unprobed}, byIdentity(live(unprobed)), probes, nil, nil, false,
+		)
+		require.Len(t, all, 1)
+		assert.True(t, all[0].alive)
+		assert.Zero(t, skipped)
+	})
+
+	t.Run("no own result under dead identity is excluded", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{unprobed}, byIdentity(dead(unprobed)), probes, nil, nil, false,
+		)
+		assert.Empty(t, all)
+		assert.Equal(t, 1, skipped)
+	})
+
+	t.Run("with-dead includes every joined node", func(t *testing.T) {
+		all, skipped := selectPool(
+			[]*model.Node{ownDead, unprobed},
+			byIdentity(live(ownDead), dead(unprobed)),
+			probes, nil, nil, true,
+		)
+		require.Len(t, all, 2)
+		assert.Zero(t, skipped)
+		assert.False(t, all[0].alive, "the own dead verdict stays visible in the alive-first ordering")
+		assert.False(t, all[1].alive, "the dead identity fallback stays visible")
+	})
+}
+
+// TestLoadPoolReadsPerKeyEvidence pins the wiring: loadPool reads the latest
+// per-key probe journal and the known-alive set from disk and applies the
+// per-key liveness rule (own alive under a dead identity is checkable; own
+// dead under a live identity is skipped).
+func TestLoadPoolReadsPerKeyEvidence(t *testing.T) {
+	dir := t.TempDir()
+	aliveNode := baseNode("own-alive.example.com")
+	deadNode := baseNode("own-dead.example.com")
+	require.NoError(t, store.WriteGeo(filepath.Join(dir, "geo-base.jsonl"), []*model.GeoRecord{
+		baseGeo("pool-own-alive", aliveNode.Host, "NL", "Amsterdam", false),
+		baseGeo("pool-own-dead", deadNode.Host, "NL", "Amsterdam", true),
+	}))
+	require.NoError(t, store.WriteNodes(filepath.Join(dir, "filtered.jsonl"), []*model.Node{aliveNode, deadNode}))
+	now := time.Now().UTC()
+	require.NoError(t, store.AppendProbeResults(filepath.Join(dir, "probe-results.jsonl"), []store.ProbeResult{
+		{Key: aliveNode.Key, Host: aliveNode.Host, Alive: true, CheckedAt: now},
+		{Key: deadNode.Key, Host: deadNode.Host, Alive: false, CheckedAt: now},
+	}))
+	pool, skipped, _, err := loadPool(Options{
+		NodesPath:        filepath.Join(dir, "filtered.jsonl"),
+		GeoBasePath:      filepath.Join(dir, "geo-base.jsonl"),
+		ProbeResultsPath: filepath.Join(dir, "probe-results.jsonl"),
+		KnownAlivePath:   filepath.Join(dir, "known-alive.jsonl"),
+	})
+	require.NoError(t, err)
+	require.Len(t, pool, 1)
+	assert.Equal(t, aliveNode.Key, pool[0].node.Key)
+	assert.True(t, pool[0].alive)
+	assert.Equal(t, 1, skipped)
 }

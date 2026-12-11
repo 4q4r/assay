@@ -134,9 +134,9 @@ func admitCandidate(
 	var aliveOK, freshOK bool
 	var aliveEV, freshEV geoEvidence
 	if pr, hasOwn := probeByKey[n.Key]; hasOwn {
-		aliveOK, aliveEV = probeAliveEvidence(pr, n, ka)
+		aliveOK, aliveEV = probeAliveEvidence(pr, n.Key, ka)
 		if aliveOK {
-			freshOK, freshEV = probeFreshEvidence(pr, n, ka, maxAliveAge, now)
+			freshOK, freshEV = probeFreshEvidence(pr, n.Key, ka, maxAliveAge, now)
 		}
 	} else {
 		aliveOK, aliveEV = aliveEvidence(orig, n, ka)
@@ -220,7 +220,20 @@ func freshEvidence(
 		return true, geoEvidence{}
 	}
 	rec, ok2 := ka[n.Key]
-	if !ok2 || rec.LastSeen.IsZero() || time.Since(rec.LastSeen) > maxAliveAge {
+	if !ok2 {
+		return false, geoEvidence{}
+	}
+	return kaFreshEvidence(rec, maxAliveAge, now)
+}
+
+// kaFreshEvidence is the shared known-alive freshness rescue used by both
+// evidence paths: a present, non-zero LastSeen within maxAliveAge admits and
+// stamps the rescued probe time. Zero LastSeen and records older than the
+// window carry no freshness evidence.
+func kaFreshEvidence(
+	rec store.KnownAliveRecord, maxAliveAge time.Duration, now time.Time,
+) (bool, geoEvidence) {
+	if rec.LastSeen.IsZero() || now.Sub(rec.LastSeen) > maxAliveAge {
 		return false, geoEvidence{}
 	}
 	return true, geoEvidence{freshLastProbe: rec.LastSeen.UTC().Format(time.RFC3339)}
@@ -232,12 +245,12 @@ func freshEvidence(
 // last-key-wins and a sibling's verdict must not decide this key. The
 // known-alive rescue is the unchanged F7 escape (existence-based anti-flake).
 func probeAliveEvidence(
-	pr store.ProbeResult, n *model.Node, ka map[string]store.KnownAliveRecord,
+	pr store.ProbeResult, key string, ka map[string]store.KnownAliveRecord,
 ) (bool, geoEvidence) {
 	if pr.Alive {
 		return true, geoEvidence{forceAlive: true}
 	}
-	if _, ok := ka[n.Key]; ok {
+	if _, ok := ka[key]; ok {
 		return true, geoEvidence{forceAlive: true}
 	}
 	return false, geoEvidence{}
@@ -249,7 +262,7 @@ func probeAliveEvidence(
 // identity path. The known-alive freshness rescue (bounded by maxAliveAge)
 // is unchanged.
 func probeFreshEvidence(
-	pr store.ProbeResult, n *model.Node, ka map[string]store.KnownAliveRecord,
+	pr store.ProbeResult, key string, ka map[string]store.KnownAliveRecord,
 	maxAliveAge time.Duration, now time.Time,
 ) (bool, geoEvidence) {
 	if maxAliveAge <= 0 {
@@ -258,11 +271,11 @@ func probeFreshEvidence(
 	if !pr.CheckedAt.IsZero() && now.Sub(pr.CheckedAt) <= maxAliveAge {
 		return true, geoEvidence{freshLastProbe: pr.CheckedAt.UTC().Format(time.RFC3339)}
 	}
-	rec, ok := ka[n.Key]
-	if !ok || rec.LastSeen.IsZero() || now.Sub(rec.LastSeen) > maxAliveAge {
+	rec, ok := ka[key]
+	if !ok {
 		return false, geoEvidence{}
 	}
-	return true, geoEvidence{freshLastProbe: rec.LastSeen.UTC().Format(time.RFC3339)}
+	return kaFreshEvidence(rec, maxAliveAge, now)
 }
 
 // applyGeoEvidence stamps the collected evidence onto the candidate's own

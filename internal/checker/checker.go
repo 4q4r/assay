@@ -39,6 +39,7 @@ type Options struct {
 	XrayBin          string
 	GeoBasePath      string
 	ProbeResultsPath string
+	KnownAlivePath   string
 	NodesPath        string
 	GeoTTL           time.Duration
 	WorkDir          string
@@ -116,9 +117,15 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	return report, nil
 }
 
-// loadPool joins filtered nodes with cold-base geo records and probe
-// liveness (rank's exact join semantics), filters by country and aliveness,
-// orders alive-fastest-first and applies the limit.
+// loadPool joins filtered nodes with cold-base geo records and the latest
+// per-key probe evidence, filters by country and effective liveness, orders
+// alive-fastest-first and applies the limit. Liveness is PER KEY (RC6): a key
+// with its own latest probe result uses that verdict; only a key without one
+// falls back to the identity record's Alive flag. The known-alive existence
+// rescue is mirrored from rank (same rule as its first admission gate) so
+// `check` never skips a key rank can admit. Deliberately NOT replayed:
+// geo.ttl freshness, only_clean and the hijack gate — `check` is a
+// diagnostic command, not admission.
 func loadPool(opts Options) ([]poolEntry, int, time.Time, error) {
 	nodes, err := store.ReadNodes(opts.NodesPath)
 	if err != nil {
@@ -127,6 +134,14 @@ func loadPool(opts Options) ([]poolEntry, int, time.Time, error) {
 	records, err := store.ReadGeo(opts.GeoBasePath)
 	if err != nil {
 		return nil, 0, time.Time{}, fmt.Errorf("read geo base: %w", err)
+	}
+	probeByKey, err := store.LatestProbeByKey(opts.ProbeResultsPath)
+	if err != nil {
+		return nil, 0, time.Time{}, fmt.Errorf("read latest probe results: %w", err)
+	}
+	knownAlive, err := store.ReadKnownAlive(opts.KnownAlivePath)
+	if err != nil {
+		return nil, 0, time.Time{}, fmt.Errorf("read known-alive set: %w", err)
 	}
 	geoByIdentity := make(map[string]*model.GeoRecord, len(records))
 	newest := time.Time{}
@@ -140,7 +155,7 @@ func loadPool(opts Options) ([]poolEntry, int, time.Time, error) {
 	for _, c := range opts.Countries {
 		country[strings.ToUpper(strings.TrimSpace(c))] = true
 	}
-	all, skipped := selectPool(nodes, geoByIdentity, country, opts.WithDead)
+	all, skipped := selectPool(nodes, geoByIdentity, probeByKey, knownAlive, country, opts.WithDead)
 	sort.SliceStable(all, func(i, j int) bool {
 		a, b := all[i], all[j]
 		if a.alive != b.alive {
@@ -156,9 +171,18 @@ func loadPool(opts Options) ([]poolEntry, int, time.Time, error) {
 }
 
 // selectPool joins filtered nodes with their geo records (rank's identity
-// join) and applies the country filter and the alive-set rule.
+// join) and applies the country filter and the effective per-key liveness
+// rule (RC6). The known-alive existence rescue mirrors rank's first admission
+// gate; the identity record's Alive flag is the fallback for keys with no own
+// probe result. --with-dead includes every joined node regardless of
+// liveness.
 func selectPool(
-	nodes []*model.Node, geoByIdentity map[string]*model.GeoRecord, country map[string]bool, withDead bool,
+	nodes []*model.Node,
+	geoByIdentity map[string]*model.GeoRecord,
+	probeByKey map[string]store.ProbeResult,
+	knownAlive map[string]store.KnownAliveRecord,
+	country map[string]bool,
+	withDead bool,
 ) ([]poolEntry, int) {
 	var all []poolEntry
 	skipped := 0
@@ -171,11 +195,18 @@ func selectPool(
 		if len(country) > 0 && !country[strings.ToUpper(rec.Country)] {
 			continue
 		}
-		if !rec.Alive && !withDead {
+		alive := rec.Alive
+		if pr, own := probeByKey[n.Key]; own {
+			alive = pr.Alive // the key's own latest verdict decides (RC6)
+		}
+		if _, rescued := knownAlive[n.Key]; rescued {
+			alive = true // rank's F7 known-alive existence rescue
+		}
+		if !alive && !withDead {
 			skipped++
 			continue
 		}
-		all = append(all, poolEntry{node: n, rec: rec, alive: rec.Alive})
+		all = append(all, poolEntry{node: n, rec: rec, alive: alive})
 	}
 	return all, skipped
 }

@@ -732,7 +732,11 @@ func TestPerKeyEvidenceDecidesAdmission(t *testing.T) {
 	now := time.Now().UTC()
 	aliveKey := rc6Node("uuid-rc6-alive", "tcp")
 	deadKey := rc6Node("uuid-rc6-dead", "ws")
-	geo := rc6Geo(false, now.Format(time.RFC3339))
+	// The identity stamp is deliberately distinct from the alive key's own
+	// CheckedAt: a shared-record rewrite would then change the string and the
+	// isolation assertion below would actually fail.
+	identityStamp := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	geo := rc6Geo(false, identityStamp)
 	probes := map[string]store.ProbeResult{
 		aliveKey.Key: rc6Probe(aliveKey, true, now),
 		deadKey.Key:  rc6Probe(deadKey, false, now),
@@ -742,7 +746,7 @@ func TestPerKeyEvidenceDecidesAdmission(t *testing.T) {
 	require.Len(t, sel.Nodes, 1, "each key is judged by its own latest probe result")
 	assert.Equal(t, aliveKey.Key, sel.Nodes[0].Key, "the alive key is admitted despite the dead identity record")
 	assert.False(t, geo.Alive, "admission evidence must stay on the candidate's private record")
-	assert.Equal(t, now.Format(time.RFC3339), geo.LastProbe, "the shared identity record's probe stamp must not be rewritten")
+	assert.Equal(t, identityStamp, geo.LastProbe, "the shared identity record's probe stamp must not be rewritten")
 }
 
 // TestPerKeyOwnVerdictBeatsIdentityLiveness pins the two liveness directions:
