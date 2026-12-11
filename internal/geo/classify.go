@@ -145,8 +145,40 @@ type Classifier struct {
 	writeGeo func(string, []*model.GeoRecord) error
 }
 
+// progressWriter serializes writes routed through one classifier's
+// ClassifyInput.Progress wrapper. A wave classifies nodes on concurrent
+// goroutines and ClassifyNode's budget watchdog writes from its own goroutine,
+// so the caller's io.Writer (a bytes.Buffer in the field report) was written
+// concurrently — the buffer's unsynchronized growth lost data under -race.
+//
+// The scope is exactly this wrapper: one mutex per classifier instance, held
+// for one forwarding Write. Writes that reach the same underlying sink by
+// another route are not serialized here — the probe stage's progress and the
+// wave Flush summary share the CLI's cmd.OutOrStdout() without going through
+// this wrapper, and any other subsystem the caller wires to the same writer is
+// equally outside it. In production that sink is *os.File, which is safe for
+// concurrent use; a caller-supplied non-thread-safe sink written from those
+// routes must be serialized at that wiring point (a shared writer there is a
+// separate change). Each forwarding Write keeps one line atomic; a call that
+// emits several lines is not atomic as a call (see logUnlock). The
+// classifier's own mu guards the report maps and must not be held across user
+// I/O.
+type progressWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.w.Write(b)
+}
+
 // NewClassifier builds an empty wave accumulator.
 func NewClassifier(in ClassifyInput) *Classifier {
+	if in.Progress != nil {
+		in.Progress = &progressWriter{w: in.Progress}
+	}
 	return &Classifier{
 		in:       in,
 		reports:  map[string]NodeReport{},
