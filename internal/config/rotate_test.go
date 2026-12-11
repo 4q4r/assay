@@ -184,6 +184,214 @@ func TestRotateTildeDataDirContainment(t *testing.T) {
 	assert.Equal(t, stateFile, cfg.Rotate.StateFile)
 }
 
+// TestRotateDocumentedEmptyPathDefaults pins the §11.1 annotated example: it
+// spells state_file, [rotate.control] socket and token_file as empty strings
+// commented "default <data>/rotate/...", so an empty value means "use the
+// documented default" — the same empty-means-inherit rule [rotate.quic].bind
+// follows. A config written exactly per the spec must load, and a non-empty
+// value stays authoritative.
+func TestRotateDocumentedEmptyPathDefaults(t *testing.T) {
+	t.Run("all three empty as the spec example spells them", func(t *testing.T) {
+		cfg := load(t, rotateOn+`
+state_file = ""
+
+[rotate.control]
+socket = ""
+token_file = ""
+`)
+		assert.Equal(t, filepath.Join("d", "rotate", "return-state.json"), cfg.Rotate.StateFile)
+		assert.Equal(t, filepath.Join("d", "rotate", "control.sock"), cfg.Rotate.Control.Socket)
+		assert.Equal(t, filepath.Join("d", "rotate", "control.token"), cfg.Rotate.Control.TokenFile)
+	})
+
+	t.Run("non-empty values stay authoritative", func(t *testing.T) {
+		cfg := load(t, rotateOn+`
+state_file = "d/custom/state.json"
+
+[rotate.control]
+socket = "d/custom/control.sock"
+token_file = "d/custom/control.token"
+`)
+		assert.Equal(t, "d/custom/state.json", cfg.Rotate.StateFile)
+		assert.Equal(t, "d/custom/control.sock", cfg.Rotate.Control.Socket)
+		assert.Equal(t, "d/custom/control.token", cfg.Rotate.Control.TokenFile)
+	})
+
+	t.Run("empty means default per key, not all or nothing", func(t *testing.T) {
+		cfg := load(t, rotateOn+`
+state_file = "d/custom/state.json"
+
+[rotate.control]
+socket = ""
+token_file = "d/custom/control.token"
+`)
+		assert.Equal(t, "d/custom/state.json", cfg.Rotate.StateFile)
+		assert.Equal(t, filepath.Join("d", "rotate", "control.sock"), cfg.Rotate.Control.Socket)
+		assert.Equal(t, "d/custom/control.token", cfg.Rotate.Control.TokenFile)
+	})
+}
+
+// TestRotateCaseFoldedKeys pins that the presence checks mirror the decoder:
+// go-toml resolves tags case-insensitively, so [Rotate], STATE_FILE or a
+// nested SOCKET decode into the same fields and must count as explicit values
+// (never silently replaced by their defaults). Two spellings that fold
+// together are refused loudly because the decoder's effective value depends on
+// the unordered Go map.
+func TestRotateCaseFoldedKeys(t *testing.T) {
+	t.Run("uppercase table and keys are respected", func(t *testing.T) {
+		cfg := load(t, `data_dir = "d"
+
+[Rotate]
+ENABLED = true
+HTTP_PORT = 18080
+SLOTS = 4
+MAX_CONNS = 64
+STATE_FILE = "d/custom/state.json"
+BIND = "127.0.0.1"
+
+[Rotate.Control]
+SOCKET = "d/custom/control.sock"
+TOKEN_FILE = "d/custom/control.token"
+`)
+		assert.True(t, cfg.Rotate.Enabled)
+		assert.Equal(t, 18080, cfg.Rotate.HTTPPort)
+		assert.Equal(t, 4, cfg.Rotate.Slots, "an explicit SLOTS must not fall back to 8")
+		assert.Equal(t, 64, cfg.Rotate.MaxConns, "an explicit MAX_CONNS must not fall back to 256")
+		assert.Equal(t, "d/custom/state.json", cfg.Rotate.StateFile)
+		assert.Equal(t, "d/custom/control.sock", cfg.Rotate.Control.Socket)
+		assert.Equal(t, "d/custom/control.token", cfg.Rotate.Control.TokenFile)
+		assert.Equal(t, 5*time.Second, cfg.Rotate.AcquireTimeout.Duration,
+			"an absent key still takes its default under a folded table")
+		assert.Equal(t, 3, cfg.Rotate.MaxRetries)
+	})
+
+	t.Run("nested SOCKET value is respected", func(t *testing.T) {
+		cfg := load(t, rotateOn+`
+[rotate.control]
+SOCKET = "d/custom/control.sock"
+`)
+		assert.Equal(t, "d/custom/control.sock", cfg.Rotate.Control.Socket)
+		assert.Equal(t, filepath.Join("d", "rotate", "control.token"), cfg.Rotate.Control.TokenFile,
+			"the absent sibling still takes its default")
+	})
+
+	t.Run("folded table-array element values are respected", func(t *testing.T) {
+		cfg := load(t, `data_dir = "d"
+
+[Rotate]
+ENABLED = true
+HTTP_PORT = 18080
+
+[Rotate.Mimicry]
+PROFILE = "chrome"
+
+[[Rotate.Return_Policy]]
+NAME = "hp"
+KIND = "probe"
+ATTEMPTS = 5
+ON_EXHAUSTED = "evict"
+
+[Rotate.Return_Policy.Request]
+URL = "https://example.com/health"
+
+[Rotate.Return_Policy.Match]
+REQUESTS_GT = 0
+`)
+		require.Len(t, cfg.Rotate.ReturnPolicies, 1)
+		assert.Equal(t, 5, cfg.Rotate.ReturnPolicies[0].Attempts)
+		assert.Equal(t, 2, cfg.Rotate.ReturnPolicies[0].Concurrency,
+			"the absent sibling inside the element still takes its default")
+	})
+
+	t.Run("a request headers table keeps its exact keys", func(t *testing.T) {
+		cfg := load(t, rotateOn+rotateProfile+`
+[[rotate.return_policy]]
+name = "hp"
+kind = "probe"
+attempts = 3
+on_exhausted = "evict"
+
+[rotate.return_policy.request]
+url = "https://example.com/health"
+
+[rotate.return_policy.request.headers]
+Accept = "application/json"
+accept = "application/json"
+
+[rotate.return_policy.match]
+requests_gt = 0
+`)
+		require.Len(t, cfg.Rotate.ReturnPolicies, 1)
+		require.NotNil(t, cfg.Rotate.ReturnPolicies[0].Request)
+		assert.Len(t, cfg.Rotate.ReturnPolicies[0].Request.Headers, 2,
+			"headers decode into map[string]string, where the decoder keeps keys exact")
+	})
+
+	collisions := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			"two spellings of state_file",
+			rotateOn + "state_file = \"d/a.json\"\nSTATE_FILE = \"d/b.json\"\n",
+			[]string{"rotate", `"STATE_FILE"`, `"state_file"`, "differ only by case"},
+		},
+		{
+			"two spellings of a nested key",
+			rotateOn + "\n[rotate.control]\nsocket = \"d/a.sock\"\nSOCKET = \"d/b.sock\"\n",
+			[]string{"rotate.control", `"SOCKET"`, `"socket"`, "differ only by case"},
+		},
+	}
+	for _, tc := range collisions {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(writeCfg(t, tc.body))
+			require.Error(t, err, "the decoder cannot tell the two spellings apart")
+			for _, want := range tc.want {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+}
+
+// TestRotateProbeAttemptsDefault pins the §6.5.4 / D13 attempts default: a
+// probe policy that omits attempts takes 3, an explicit value stays
+// authoritative and an explicit 0 fails the documented 1..10 rule.
+func TestRotateProbeAttemptsDefault(t *testing.T) {
+	probePolicy := func(extra string) string {
+		return rotateOn + rotateProfile + `
+[[rotate.return_policy]]
+name = "hp"
+kind = "probe"
+` + extra + `on_exhausted = "evict"
+
+[rotate.return_policy.request]
+url = "https://example.com/health"
+
+[rotate.return_policy.match]
+requests_gt = 0
+`
+	}
+
+	t.Run("omitted attempts takes the documented default 3", func(t *testing.T) {
+		cfg := load(t, probePolicy(""))
+		require.Len(t, cfg.Rotate.ReturnPolicies, 1)
+		assert.Equal(t, 3, cfg.Rotate.ReturnPolicies[0].Attempts)
+	})
+
+	t.Run("explicit attempts is authoritative", func(t *testing.T) {
+		cfg := load(t, probePolicy("attempts = 5\n"))
+		require.Len(t, cfg.Rotate.ReturnPolicies, 1)
+		assert.Equal(t, 5, cfg.Rotate.ReturnPolicies[0].Attempts)
+	})
+
+	t.Run("explicit attempts 0 fails the 1..10 rule", func(t *testing.T) {
+		_, err := config.Load(writeCfg(t, probePolicy("attempts = 0\n")))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rotate.return_policy[0].attempts")
+	})
+}
+
 // TestRotateTriggerSilentSwapOptional pins the D9 tri-state at the trigger
 // level: absence is "inherit the global value" (nil), an explicit false is a
 // real override and must not collapse into the inherited default.

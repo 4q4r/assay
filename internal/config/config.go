@@ -1045,8 +1045,12 @@ func loadFile(path string) (*Config, []string, error) {
 		// document actually set: a present key is never overwritten, so an
 		// explicit zero (e.g. max_replay_body = "0" = replay bodyless
 		// requests only) survives to validation instead of silently
-		// becoming the default.
-		rotateRaw, _ = probe["rotate"].(map[string]any)
+		// becoming the default. Keys are folded to the decoder's
+		// case-insensitive form first, so [Rotate] / STATE_FILE are seen.
+		rotateRaw, err = foldRotateRaw(probe)
+		if err != nil {
+			return nil, nil, fmt.Errorf("config %s: %w", path, err)
+		}
 	}
 	// S4: the retired keys are detected from the RAW TOML key paths and
 	// PRUNED before the strict decode — their struct fields are deleted
@@ -2059,6 +2063,7 @@ const (
 	rotateDefaultInspectBody       = 64 << 10
 	rotateDefaultOpaqueRetryBuffer = 16 << 10
 	rotateDefaultProbeMaxParallel  = 2
+	rotateDefaultProbeAttempts     = 3
 	rotateDefaultProbeConcurrency  = 2
 	rotateDefaultProbeRatePerSec   = 1
 	rotateDefaultProbeTimeout      = 10 * time.Second
@@ -2442,11 +2447,127 @@ func applyRotateDefaults(c *Config, raw map[string]any) {
 	applyRotateListenerDefaults(r, raw)
 	applyRotateSessionDefaults(r, raw)
 	applyRotateBufferDefaults(r, raw)
-	applyRotateFileDefaults(c, r, raw)
+	applyRotateFileDefaults(c, r)
 	applyRotateProtocolDefaults(r, raw)
 	for i := range r.ReturnPolicies {
 		applyRotatePolicyDefaults(&r.ReturnPolicies[i], rotateRawPolicy(raw, i))
 	}
+}
+
+// foldRotateRaw captures the document's [rotate] table for the defaults pass
+// and folds every key to the form the decoder matches case-insensitively, so
+// [Rotate], [rotate.control] SOCKET or STATE_FILE are seen by the presence
+// checks (go-toml v2 resolves struct tags through unmarshaler.lookupFold:
+// ASCII A–Z fold, strings.ToLower for a non-ASCII key). Without the fold an
+// explicit value written in another case decodes into its field and is then
+// silently replaced by the default. A nil table — no [rotate] section — keeps
+// the blind-seeding behavior.
+func foldRotateRaw(probe map[string]any) (map[string]any, error) {
+	var spellings []string
+	for key := range probe {
+		if foldRotateKey(key) == "rotate" {
+			spellings = append(spellings, key)
+		}
+	}
+	slices.Sort(spellings)
+	if len(spellings) == 0 {
+		return nil, nil
+	}
+	if len(spellings) > 1 {
+		return nil, rotateFoldError("rotate", spellings[0], spellings[1], "table")
+	}
+	tbl, _ := probe[spellings[0]].(map[string]any)
+	if tbl == nil {
+		return nil, nil
+	}
+	return foldRotateTable("rotate", tbl)
+}
+
+// foldRotateTable folds one raw rotate table to lowercase keys, recursing into
+// every nested table and table-array element. path names the table for the
+// error message.
+func foldRotateTable(path string, tbl map[string]any) (map[string]any, error) {
+	keys := make([]string, 0, len(tbl))
+	for key := range tbl {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	folded := make(map[string]any, len(tbl))
+	spelling := make(map[string]string, len(tbl))
+	for _, key := range keys {
+		lower := foldRotateKey(key)
+		if first, ok := spelling[lower]; ok {
+			return nil, rotateFoldError(path, first, key, "field")
+		}
+		spelling[lower] = key
+		value, err := foldRotateValue(path+"."+lower, lower, tbl[key])
+		if err != nil {
+			return nil, err
+		}
+		folded[lower] = value
+	}
+	return folded, nil
+}
+
+// foldRotateValue folds the tables nested under one key: a sub-table, or the
+// table elements of a table array. A request headers table is left as written:
+// it decodes into map[string]string and the decoder keeps those keys exact, so
+// folding them would diverge from the decode.
+func foldRotateValue(path, key string, value any) (any, error) {
+	switch val := value.(type) {
+	case map[string]any:
+		if key == "headers" {
+			return val, nil
+		}
+		return foldRotateTable(path, val)
+	case []any:
+		elems := make([]any, len(val))
+		for i, elem := range val {
+			tbl, ok := elem.(map[string]any)
+			if !ok {
+				elems[i] = elem
+				continue
+			}
+			folded, err := foldRotateTable(path+"["+strconv.Itoa(i)+"]", tbl)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = folded
+		}
+		return elems, nil
+	default:
+		return value, nil
+	}
+}
+
+// foldRotateKey lowercases a TOML key exactly the way the go-toml v2 decoder
+// resolves struct tags (unmarshaler.lookupFold): ASCII bytes fold A–Z, and a
+// key carrying a non-ASCII byte falls back to strings.ToLower.
+func foldRotateKey(key string) string {
+	for i := range len(key) {
+		if key[i] >= 0x80 {
+			return strings.ToLower(key)
+		}
+	}
+	b := []byte(key)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// rotateFoldError is the loud refusal for two spellings that fold together.
+// The decoder resolves them to one field in an order the Go maps it decodes
+// through do not define, so the effective value would be document-order
+// dependent — the loader refuses instead of guessing.
+func rotateFoldError(where, a, b, noun string) error {
+	return fmt.Errorf(
+		"%s: %q and %q differ only by case and decode into the same %s, "+
+			"so the effective value is ambiguous — keep exactly one spelling",
+		where, a, b, noun,
+	)
 }
 
 // rotateHas reports whether the raw table sets key. A nil table — the
@@ -2538,16 +2659,17 @@ func applyRotateBufferDefaults(r *RotateConfig, raw map[string]any) {
 }
 
 // applyRotateFileDefaults keeps the state and control artifacts under the
-// data dir.
-func applyRotateFileDefaults(c *Config, r *RotateConfig, raw map[string]any) {
-	if !rotateHas(raw, "state_file") {
+// data dir. An empty value means "use the documented default" — the §11.1
+// annotated example spells all three keys as "" — the same empty-means-inherit
+// rule [rotate.quic].bind follows. A non-empty value stays authoritative.
+func applyRotateFileDefaults(c *Config, r *RotateConfig) {
+	if r.StateFile == "" {
 		r.StateFile = filepath.Join(c.DataDir, "rotate", "return-state.json")
 	}
-	rawControl := rotateSubTable(raw, "control")
-	if !rotateHas(rawControl, "socket") {
+	if r.Control.Socket == "" {
 		r.Control.Socket = filepath.Join(c.DataDir, "rotate", "control.sock")
 	}
-	if !rotateHas(rawControl, "token_file") {
+	if r.Control.TokenFile == "" {
 		r.Control.TokenFile = filepath.Join(c.DataDir, "rotate", "control.token")
 	}
 }
@@ -2586,6 +2708,9 @@ func applyRotateProtocolDefaults(r *RotateConfig, raw map[string]any) {
 func applyRotatePolicyDefaults(p *ReturnPolicyConfig, raw map[string]any) {
 	switch p.Kind {
 	case rotateKindProbe:
+		if !rotateHas(raw, "attempts") {
+			p.Attempts = rotateDefaultProbeAttempts
+		}
 		if !rotateHas(raw, "concurrency") {
 			p.Concurrency = rotateDefaultProbeConcurrency
 		}
