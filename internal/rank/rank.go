@@ -56,8 +56,10 @@ type candidate struct {
 	total  int
 }
 
-// collectCandidates gathers alive, geo-tagged nodes whose alive data is
-// fresh under maxAliveAge (0 = no expiry). W16: nodes with NO geo evidence
+// collectCandidates gathers alive, geo-tagged nodes whose evidence is fresh
+// under maxAliveAge (0 = no expiry). RC6: a key with its own latest probe
+// result is judged by that result alone (verdict + CheckedAt freshness); the
+// identity geo record is the fallback for keys without one. W16: nodes with NO geo evidence
 // (empty country) are ADMITTED — the unknown-geo pseudo-location is a cap
 // group like a country (owner item 14a: "unknown" never drops a usable
 // node); their tags carry the xx pseudo-code and the pool_unknown balancer
@@ -122,12 +124,27 @@ func admitCandidate(
 	if !ok {
 		return candidate{}, false, false
 	}
-	aliveOK, aliveEV := aliveEvidence(orig, n, ka)
-	if !aliveOK {
-		return candidate{}, false, false
+	// RC6 (owner ruling 2026-12-11): a key with its own latest probe result is
+	// judged ONLY by that result — its Alive verdict and its own CheckedAt
+	// freshness. The identity record (scheme|host|port, last-key-wins) is a
+	// fallback for keys with NO own result only, so an empty probe map still
+	// cannot admit a dead identity. The F7 known-alive rescue is unchanged on
+	// both paths. Ranking/display metrics (RTT, speed, geo country/city/flags)
+	// stay identity-level: the ruling is scoped to admission and freshness.
+	var aliveOK, freshOK bool
+	var aliveEV, freshEV geoEvidence
+	if pr, hasOwn := probeByKey[n.Key]; hasOwn {
+		aliveOK, aliveEV = probeAliveEvidence(pr, n, ka)
+		if aliveOK {
+			freshOK, freshEV = probeFreshEvidence(pr, n, ka, maxAliveAge, now)
+		}
+	} else {
+		aliveOK, aliveEV = aliveEvidence(orig, n, ka)
+		if aliveOK {
+			freshOK, freshEV = freshEvidence(orig, n, ka, maxAliveAge, now)
+		}
 	}
-	freshOK, freshEV := freshEvidence(orig, n, ka, maxAliveAge, now)
-	if !freshOK {
+	if !aliveOK || !freshOK {
 		return candidate{}, false, false
 	}
 	if cfg.OnlyClean != nil && *cfg.OnlyClean && !cleanIP(orig) {
@@ -166,9 +183,10 @@ func admitCandidate(
 }
 
 // geoEvidence carries the mutations the pre-check evaluation WOULD stamp onto
-// a candidate's own record: the known-alive rescue's liveness flip and probe
-// stamps. Evidence is computed read-only against the shared record during
-// admission and applied only to the admitted candidate's clone.
+// a candidate's own record: the per-key verdict's liveness flip, the
+// known-alive rescue's liveness flip, and probe stamps. Evidence is computed
+// read-only against the shared record during admission and applied only to
+// the admitted candidate's clone.
 type geoEvidence struct {
 	forceAlive     bool   // the ka rescue flips Alive on the candidate record
 	aliveLastProbe string // first-probe fill from the ka record (only when the record had none)
@@ -203,6 +221,45 @@ func freshEvidence(
 	}
 	rec, ok2 := ka[n.Key]
 	if !ok2 || rec.LastSeen.IsZero() || time.Since(rec.LastSeen) > maxAliveAge {
+		return false, geoEvidence{}
+	}
+	return true, geoEvidence{freshLastProbe: rec.LastSeen.UTC().Format(time.RFC3339)}
+}
+
+// probeAliveEvidence is the RC6 per-key form of aliveEvidence: a key that has
+// its own latest probe result is judged by that verdict alone — the identity
+// record's Alive flag is never consulted, because the identity is
+// last-key-wins and a sibling's verdict must not decide this key. The
+// known-alive rescue is the unchanged F7 escape (existence-based anti-flake).
+func probeAliveEvidence(
+	pr store.ProbeResult, n *model.Node, ka map[string]store.KnownAliveRecord,
+) (bool, geoEvidence) {
+	if pr.Alive {
+		return true, geoEvidence{forceAlive: true}
+	}
+	if _, ok := ka[n.Key]; ok {
+		return true, geoEvidence{forceAlive: true}
+	}
+	return false, geoEvidence{}
+}
+
+// probeFreshEvidence is the RC6 per-key form of freshEvidence: the key's own
+// latest CheckedAt is its freshness stamp — the identity record's LastProbe
+// is never consulted. maxAliveAge <= 0 means no expiry, exactly as on the
+// identity path. The known-alive freshness rescue (bounded by maxAliveAge)
+// is unchanged.
+func probeFreshEvidence(
+	pr store.ProbeResult, n *model.Node, ka map[string]store.KnownAliveRecord,
+	maxAliveAge time.Duration, now time.Time,
+) (bool, geoEvidence) {
+	if maxAliveAge <= 0 {
+		return true, geoEvidence{}
+	}
+	if !pr.CheckedAt.IsZero() && now.Sub(pr.CheckedAt) <= maxAliveAge {
+		return true, geoEvidence{freshLastProbe: pr.CheckedAt.UTC().Format(time.RFC3339)}
+	}
+	rec, ok := ka[n.Key]
+	if !ok || rec.LastSeen.IsZero() || now.Sub(rec.LastSeen) > maxAliveAge {
 		return false, geoEvidence{}
 	}
 	return true, geoEvidence{freshLastProbe: rec.LastSeen.UTC().Format(time.RFC3339)}

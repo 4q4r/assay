@@ -31,7 +31,12 @@ func (f *fixture) add(t *testing.T, country, city string, alive bool, checks int
 		Source: "s", Scheme: n.Scheme, Host: n.Host, Port: n.Port,
 		Country: country, City: city, Alive: alive, RTTMs: rtt, SpeedBPS: speed,
 	})
-	f.probe[n.Key] = store.ProbeResult{Key: n.Key, Alive: alive, Checks: checks, TotalChecks: 3, RTTMs: rtt, SpeedBPS: speed}
+	// RC6: production probe writers always stamp CheckedAt; the fixture must
+	// too, or under a non-zero ttl every own result would read as stale.
+	f.probe[n.Key] = store.ProbeResult{
+		Key: n.Key, Alive: alive, Checks: checks, TotalChecks: 3, RTTMs: rtt, SpeedBPS: speed,
+		CheckedAt: time.Now().UTC(),
+	}
 	return n
 }
 
@@ -200,8 +205,13 @@ func TestUnknownGeoNodesDoNotInflateCityDiversity(t *testing.T) {
 
 func TestDeadNodeDoesNotRank(t *testing.T) {
 	f := newFixture()
-	f.add(t, "de", "Berlin", true, 3, 1_000_000, 100)
+	n := f.add(t, "de", "Berlin", true, 3, 1_000_000, 100)
 	f.geo[0].Alive = false
+	// RC6: a key with an own probe result is judged per key, so the fixture's
+	// alive own verdict would admit this node despite the dead identity. Drop
+	// the own result to pin the identity fallback: a dead identity with no own
+	// evidence and no known-alive record is never selectable.
+	delete(f.probe, n.Key)
 	sel := rank.Select(f.nodes, f.geo, f.probe, cfg(3), 0)
 	assert.Empty(t, sel.Nodes)
 }
@@ -235,14 +245,23 @@ func TestSelectJoinsGeoRecordsToNodesByIdentity(t *testing.T) {
 func TestStaleAliveDataIsNotSelectable(t *testing.T) {
 	f := newFixture()
 	fresh := f.add(t, "de", "Berlin", true, 3, 1_000_000, 50)
-	f.add(t, "de", "Munich", true, 3, 2_000_000, 60)
-	// Stamp the probe ages directly on the cold record.
-	f.geo[0].LastProbe = time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)      // fresh
-	f.geo[1].LastProbe = time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339) // past ttl
+	stale := f.add(t, "de", "Munich", true, 3, 2_000_000, 60)
+	now := time.Now().UTC()
+	// RC6: the own latest CheckedAt is the freshness evidence; the geo
+	// record's last_probe is only the no-own-result fallback. Keep BOTH
+	// identity stamps fresh and let the per-key stamps decide.
+	f.geo[0].LastProbe = now.Add(-time.Hour).Format(time.RFC3339)
+	f.geo[1].LastProbe = now.Add(-time.Hour).Format(time.RFC3339)
+	freshProbe := f.probe[fresh.Key]
+	freshProbe.CheckedAt = now.Add(-time.Hour)
+	f.probe[fresh.Key] = freshProbe
+	staleProbe := f.probe[stale.Key]
+	staleProbe.CheckedAt = now.Add(-48 * time.Hour) // past ttl
+	f.probe[stale.Key] = staleProbe
 
 	sel := rank.Select(f.nodes, f.geo, f.probe, cfg(3), 24*time.Hour)
-	require.Len(t, sel.Nodes, 1, "only the fresh record is selectable")
-	assert.Equal(t, fresh.Key, sel.Nodes[0].Key, "the stale-alive Munich node must not enter the selection")
+	require.Len(t, sel.Nodes, 1, "only the fresh own result is selectable")
+	assert.Equal(t, fresh.Key, sel.Nodes[0].Key, "the stale own-result Munich node must not enter the selection")
 
 	// ttl 0 = no expiry: both alive records are selectable again.
 	sel = rank.Select(f.nodes, f.geo, f.probe, cfg(3), 0)
@@ -254,7 +273,11 @@ func TestStaleAliveDataIsNotSelectable(t *testing.T) {
 // selectable (only a hand-seeded base can look like this).
 func TestUnprobedAliveRecordIsStaleUnderTTL(t *testing.T) {
 	f := newFixture()
-	f.add(t, "de", "Berlin", true, 3, 1_000_000, 50)
+	n := f.add(t, "de", "Berlin", true, 3, 1_000_000, 50)
+	// RC6: the per-key path only runs when the key has an own result. Drop it
+	// so this pins the identity fallback: alive without last_probe = no fresh
+	// evidence.
+	delete(f.probe, n.Key)
 	sel := rank.Select(f.nodes, f.geo, f.probe, cfg(3), 24*time.Hour)
 	assert.Empty(t, sel.Nodes, "alive without last_probe = no fresh evidence")
 }
@@ -670,4 +693,223 @@ func TestMixedWaveHijackExcludedCleanSelected(t *testing.T) {
 	assert.False(t, active[hijackUS.Key], "the hijack candidate is excluded")
 	assert.Equal(t, 1, sel.HijackExcluded, "the hijack drop is counted even under an explicit cap")
 	assert.Equal(t, "pool-us-01", sel.Nodes[0].Tag, "the clean node takes the US slot (stable tag sequence intact)")
+}
+
+// RC6 (owner ruling 2026-12-11): a key with its own latest probe result is
+// judged ONLY by that result — its Alive verdict and its own CheckedAt
+// freshness. The identity record (scheme|host|port, last-key-wins) is a
+// fallback for keys with no own result only; the known-alive rescue stays.
+
+// rc6Node builds one key under the shared RC6 identity: same scheme/host/port,
+// distinct credential and transport, so every call yields a distinct Node.Key
+// but ONE geo identity record.
+func rc6Node(cred, network string) *model.Node {
+	return model.NewNode("s", "vless", cred, "rc6-shared.example.com", 443,
+		map[string]string{"security": "tls", "type": network})
+}
+
+// rc6Geo is the single identity record shared by the rc6Node keys.
+func rc6Geo(alive bool, lastProbe string) *model.GeoRecord {
+	return &model.GeoRecord{
+		Source: "s", Scheme: "vless", Host: "rc6-shared.example.com", Port: 443,
+		Country: "de", City: "Berlin", Alive: alive, LastProbe: lastProbe,
+	}
+}
+
+func rc6Probe(n *model.Node, alive bool, checkedAt time.Time) store.ProbeResult {
+	return store.ProbeResult{
+		Key: n.Key, Host: n.Host, Alive: alive, Checks: 3, TotalChecks: 3,
+		CheckedAt: checkedAt,
+	}
+}
+
+// TestPerKeyEvidenceDecidesAdmission is the central F8 regression pin: two
+// keys share one identity record whose Alive flag is false (the identity
+// model's last-key-wins shape). Key A's own latest probe is alive and must be
+// admitted; key B's own latest probe is dead and must be denied. Pre-RC6 the
+// dead identity rejected BOTH keys.
+func TestPerKeyEvidenceDecidesAdmission(t *testing.T) {
+	now := time.Now().UTC()
+	aliveKey := rc6Node("uuid-rc6-alive", "tcp")
+	deadKey := rc6Node("uuid-rc6-dead", "ws")
+	geo := rc6Geo(false, now.Format(time.RFC3339))
+	probes := map[string]store.ProbeResult{
+		aliveKey.Key: rc6Probe(aliveKey, true, now),
+		deadKey.Key:  rc6Probe(deadKey, false, now),
+	}
+
+	sel := rank.Select([]*model.Node{aliveKey, deadKey}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour)
+	require.Len(t, sel.Nodes, 1, "each key is judged by its own latest probe result")
+	assert.Equal(t, aliveKey.Key, sel.Nodes[0].Key, "the alive key is admitted despite the dead identity record")
+	assert.False(t, geo.Alive, "admission evidence must stay on the candidate's private record")
+	assert.Equal(t, now.Format(time.RFC3339), geo.LastProbe, "the shared identity record's probe stamp must not be rewritten")
+}
+
+// TestPerKeyOwnVerdictBeatsIdentityLiveness pins the two liveness directions:
+// an own dead verdict denies even a live identity (case 2), and an own alive
+// verdict admits even a dead identity (case 3).
+func TestPerKeyOwnVerdictBeatsIdentityLiveness(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("own dead + live identity + no known-alive is denied", func(t *testing.T) {
+		n := rc6Node("uuid-rc6-own-dead", "tcp")
+		geo := rc6Geo(true, now.Format(time.RFC3339))
+		probes := map[string]store.ProbeResult{n.Key: rc6Probe(n, false, now)}
+		sel := rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour)
+		assert.Empty(t, sel.Nodes, "the identity Alive flag is not a fallback when the key has an own result")
+	})
+
+	t.Run("own alive + dead identity is admitted", func(t *testing.T) {
+		n := rc6Node("uuid-rc6-own-alive", "ws")
+		geo := rc6Geo(false, "")
+		probes := map[string]store.ProbeResult{n.Key: rc6Probe(n, true, now)}
+		sel := rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour)
+		require.Len(t, sel.Nodes, 1, "the own alive verdict is the liveness evidence")
+		assert.Equal(t, n.Key, sel.Nodes[0].Key)
+	})
+}
+
+// TestPerKeyFreshnessUsesOwnCheckedAt pins case 4: an own result older than
+// maxAliveAge is stale even while the identity record's last_probe is fresh;
+// the known-alive freshness rescue still admits it.
+func TestPerKeyFreshnessUsesOwnCheckedAt(t *testing.T) {
+	now := time.Now().UTC()
+	n := rc6Node("uuid-rc6-stale-own", "tcp")
+	geo := rc6Geo(true, now.Format(time.RFC3339)) // identity looks fresh
+	probes := map[string]store.ProbeResult{n.Key: rc6Probe(n, true, now.Add(-25*time.Hour))}
+
+	sel := rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour)
+	assert.Empty(t, sel.Nodes, "the identity last_probe cannot refresh a stale own result")
+
+	ka := map[string]store.KnownAliveRecord{
+		n.Key: {Key: n.Key, Host: n.Host, LastSeen: now.Add(-time.Minute)},
+	}
+	sel = rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour, ka)
+	require.Len(t, sel.Nodes, 1, "the known-alive freshness rescue is unchanged")
+}
+
+// TestPerKeyFreshnessIgnoresIdentityLastProbe pins case 5: a fresh own result
+// admits while the identity record's last_probe is stale or empty.
+func TestPerKeyFreshnessIgnoresIdentityLastProbe(t *testing.T) {
+	now := time.Now().UTC()
+	n := rc6Node("uuid-rc6-fresh-own", "tcp")
+	probes := map[string]store.ProbeResult{n.Key: rc6Probe(n, true, now)}
+
+	for _, lastProbe := range []string{now.Add(-48 * time.Hour).Format(time.RFC3339), ""} {
+		geo := rc6Geo(true, lastProbe)
+		sel := rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour)
+		require.Len(t, sel.Nodes, 1,
+			"own CheckedAt is the freshness evidence; identity last_probe %q must not veto it", lastProbe)
+	}
+}
+
+// TestIdentityEvidenceIsFallbackOnlyWithoutOwnResult pins case 6: the identity
+// Alive flag and last_probe decide only when the key has no own result. An
+// empty probe map still cannot admit a dead identity; a non-empty map keeps
+// the unprobed fail-closed rule (missing key needs a known-alive entry).
+func TestIdentityEvidenceIsFallbackOnlyWithoutOwnResult(t *testing.T) {
+	now := time.Now().UTC()
+	fresh := now.Format(time.RFC3339)
+	stale := now.Add(-48 * time.Hour).Format(time.RFC3339)
+
+	tests := []struct {
+		name   string
+		geo    *model.GeoRecord
+		probes map[string]store.ProbeResult
+		ka     bool
+		want   bool
+	}{
+		{
+			name: "empty probe map, live fresh identity",
+			geo:  rc6Geo(true, fresh), probes: map[string]store.ProbeResult{}, want: true,
+		},
+		{
+			name: "empty probe map, dead identity",
+			geo:  rc6Geo(false, fresh), probes: map[string]store.ProbeResult{}, want: false,
+		},
+		{
+			name: "empty probe map, live identity without probe stamp",
+			geo:  rc6Geo(true, ""), probes: map[string]store.ProbeResult{}, want: false,
+		},
+		{
+			name: "empty probe map, live identity with stale probe stamp",
+			geo:  rc6Geo(true, stale), probes: map[string]store.ProbeResult{}, want: false,
+		},
+		{
+			name: "probe map present, key absent and no known-alive",
+			geo:  rc6Geo(true, fresh),
+			probes: map[string]store.ProbeResult{
+				"unrelated-key": {Key: "unrelated-key", Alive: true, CheckedAt: now},
+			},
+			want: false,
+		},
+		{
+			name: "probe map present, key absent but known-alive",
+			geo:  rc6Geo(true, fresh),
+			probes: map[string]store.ProbeResult{
+				"unrelated-key": {Key: "unrelated-key", Alive: true, CheckedAt: now},
+			},
+			ka:   true,
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := rc6Node("uuid-rc6-fallback", "tcp")
+			var sel *model.Selection
+			if tt.ka {
+				ka := map[string]store.KnownAliveRecord{
+					n.Key: {Key: n.Key, Host: n.Host, LastSeen: now.Add(-time.Minute)},
+				}
+				sel = rank.Select([]*model.Node{n}, []*model.GeoRecord{tt.geo}, tt.probes, cfg(5), 24*time.Hour, ka)
+			} else {
+				sel = rank.Select([]*model.Node{n}, []*model.GeoRecord{tt.geo}, tt.probes, cfg(5), 24*time.Hour)
+			}
+			if tt.want {
+				require.Len(t, sel.Nodes, 1)
+				assert.Equal(t, n.Key, sel.Nodes[0].Key)
+				return
+			}
+			assert.Empty(t, sel.Nodes)
+		})
+	}
+}
+
+// TestKnownAliveRescuePerKeyPreserved pins case 7: the F7 known-alive rescue
+// is unchanged. Liveness is rescued by the record's EXISTENCE (the
+// anti-flake escape); the record's LastSeen bounds only the freshness rescue.
+func TestKnownAliveRescuePerKeyPreserved(t *testing.T) {
+	now := time.Now().UTC()
+	n := rc6Node("uuid-rc6-rescue", "tcp")
+	geo := rc6Geo(false, "") // identity contributes nothing on this path
+	freshKA := map[string]store.KnownAliveRecord{
+		n.Key: {Key: n.Key, Host: n.Host, LastSeen: now.Add(-time.Minute)},
+	}
+	staleKA := map[string]store.KnownAliveRecord{
+		n.Key: {Key: n.Key, Host: n.Host, LastSeen: now.Add(-30 * time.Hour)},
+	}
+
+	tests := []struct {
+		name  string
+		alive bool
+		at    time.Time
+		ka    map[string]store.KnownAliveRecord
+		want  bool
+	}{
+		{"own dead + fresh known-alive", false, now, freshKA, true},
+		{"own stale + fresh known-alive", true, now.Add(-30 * time.Hour), freshKA, true},
+		{"own fresh + stale known-alive: existence escape unchanged", false, now, staleKA, true},
+		{"own stale + stale known-alive: freshness rescue stays bounded", false, now.Add(-30 * time.Hour), staleKA, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probes := map[string]store.ProbeResult{n.Key: rc6Probe(n, tt.alive, tt.at)}
+			sel := rank.Select([]*model.Node{n}, []*model.GeoRecord{geo}, probes, cfg(5), 24*time.Hour, tt.ka)
+			if tt.want {
+				require.Len(t, sel.Nodes, 1)
+				return
+			}
+			assert.Empty(t, sel.Nodes)
+		})
+	}
 }
