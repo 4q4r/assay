@@ -23,6 +23,7 @@ import (
 
 	"assay/internal/config"
 	"assay/internal/model"
+	"assay/internal/pool"
 )
 
 // PoolRoute is one owner-configured routing rule into the pool (D2: the pool
@@ -191,8 +192,6 @@ const (
 	// non-blocked region (ISO-2). Global-only by owner ruling — no country
 	// or city variants.
 	poolYouTubeBalancerTag = "pool_youtube"
-	// cleanRiskBand is the owner-approved clean RiskScore ceiling (0–25).
-	cleanRiskBand = 25
 )
 
 // serviceKind names one unlock-service pool family. clean is a flag+risk
@@ -914,7 +913,7 @@ func bucketServiceEvidence(
 		// Country/city tiers exist only for the chatgpt/netflix pair;
 		// youtube is global-only by owner ruling.
 		for _, kind := range []serviceKind{serviceChatGPT, serviceNetflix} {
-			if !serviceKindQualifies(kind, gr.MediaUnlocks) {
+			if !serviceKindQualifies(kind, sn, gr) {
 				continue
 			}
 			b.global[kind] = append(b.global[kind], sn.Tag)
@@ -935,7 +934,7 @@ func bucketServiceEvidence(
 			gk := cityGroupKey{cc: sn.Country, cityKey: cityKey}
 			b.display[gk] = model.CityDisplay(b.display[gk], sn.City)
 		}
-		if serviceKindQualifies(serviceYouTube, gr.MediaUnlocks) {
+		if serviceKindQualifies(serviceYouTube, sn, gr) {
 			b.global[serviceYouTube] = append(b.global[serviceYouTube], sn.Tag)
 		}
 	}
@@ -1057,15 +1056,10 @@ func serviceGeoRecord(
 // the approved risk band when the score is CHECKED. RiskScore < 0
 // (unchecked, probes off) or a missing geo record keeps flags-only
 // membership per the owner-approved scheme; unchecked evidence never
-// fabricates a score.
+// fabricates a score. The shared implementation lives in internal/pool so
+// the rotation selector cannot drift from the render tiers.
 func cleanServicePoolQualifies(sn model.SelectedNode, gr *model.GeoRecord) bool {
-	if !sn.IsClean {
-		return false
-	}
-	if gr == nil || gr.RiskScore < 0 {
-		return true
-	}
-	return gr.RiskScore <= cleanRiskBand
+	return pool.QualifiesClean(sn, gr)
 }
 
 // serviceKindQualifies maps one unlock pool family onto its
@@ -1080,8 +1074,9 @@ func cleanServicePoolQualifies(sn model.SelectedNode, gr *model.GeoRecord) bool 
 // and the never-empty guarantee for empty strict subsets is the widening +
 // fallback chain, not fabricated membership. The TLS-intercept gate
 // (MediaUnlocks.Hijack) stays selection-level: a hijacked exit never reaches
-// any pool at all.
-func serviceKindQualifies(kind serviceKind, mu model.MediaUnlockStatus) bool {
+// any pool at all. Membership bodies live in internal/pool (shared with the
+// rotation selector).
+func serviceKindQualifies(kind serviceKind, sn model.SelectedNode, gr *model.GeoRecord) bool {
 	switch kind {
 	case serviceClean:
 		// The flags+risk family never reads MediaUnlocks — its predicate is
@@ -1089,11 +1084,11 @@ func serviceKindQualifies(kind serviceKind, mu model.MediaUnlockStatus) bool {
 		// exhaustively mapped and can never silently fall to the default.
 		return false
 	case serviceChatGPT:
-		return mu.ChatGPT != "" && mu.ChatGPT != model.UnlockBlocked
+		return pool.QualifiesChatGPT(sn, gr)
 	case serviceNetflix:
-		return mu.Netflix != "" && mu.Netflix != model.UnlockBlocked
+		return pool.QualifiesNetflix(sn, gr)
 	case serviceYouTube:
-		return mu.YouTubeRegion != "" && mu.YouTubeRegion != model.UnlockBlocked
+		return pool.QualifiesYouTube(sn, gr)
 	default:
 		return false
 	}
