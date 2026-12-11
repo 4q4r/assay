@@ -298,8 +298,10 @@ func observatoryInterval(verbatim string, active int) string {
 //
 // The services list is the hot-apply gate (2026-11-13 plan T1): RoutingService
 // serves the adrules/lsrules/bi API surface `assay apply` execs through the
-// core binary; HandlerService is registered for future outbound work (it is
-// deliberately NOT exercised by any V1 code path). The exact strings are
+// core binary; HandlerService serves the streaming-activation coordinator's
+// ado/rmo outbound add/remove against the running live config (design §4,
+// 2026-11-30) — no longer "future outbound work", it is exercised by the
+// maintain watch's probe stage. The exact strings are
 // load-bearing: infra/conf/api.go matches names case-INSENSITIVELY and
 // SILENTLY IGNORES unrecognized strings — a typo would quietly leave the
 // service unregistered (plan R2), which is why the list is pinned by test.

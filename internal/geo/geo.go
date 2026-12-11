@@ -279,33 +279,48 @@ func mergeGeoRecords(
 			// stale last_probe. Unprobed records stay byte-identical on disk.
 			continue
 		}
-		rec := &model.GeoRecord{
-			Source: n.Source, Scheme: n.Scheme, Host: n.Host, Port: n.Port,
-			FirstSeen: now.Format(time.RFC3339), LastSeen: now.Format(time.RFC3339),
-			// Phase-1 scores start unchecked; carried prev records keep theirs.
-			RiskScore: -1, ScamalyticsScore: -1, AbuseScore: -1,
-		}
-		if prev, ok := prevByKey[model.GeoIdentity(rec)]; ok {
-			rec = prev
-			rec.LastSeen = now.Format(time.RFC3339)
-		}
-		rec.ApplyProbe(pr.Alive, pr.RTTMs, pr.SpeedBPS, pr.CheckedAt)
-		applyReport(rec, reports[n.Key], pr.ExitIP)
-		// Run-count liveness (W8).
-		if pr.Alive {
-			rec.AliveStreak++
-			if waveSeq > 0 {
-				rec.AliveWaveSeq = int(waveSeq) //nolint:gosec // wave seq fits in int
-			} else {
-				rec.AliveWaveSeq++
-			}
-			rec.LastAliveAt = now.Format(time.RFC3339)
-		} else {
-			rec.AliveStreak = 0
-		}
-		records = append(records, rec)
+		prev := prevByKey[model.GeoIdentityOf(n.Scheme, n.Host, n.Port)]
+		records = append(records, BuildRecord(prev, n, pr, reports[n.Key], now, waveSeq))
 	}
 	return records, existing, nil
+}
+
+// BuildRecord folds one probe outcome and one classification report onto
+// prev, with the exact Flush semantics (ApplyProbe, applyReport,
+// AliveStreak, LastAliveAt, wave seq). prev may be nil (a new identity).
+// Exported for the streaming coordinator (design §2.2); mergeGeoRecords
+// calls the same function, so streamed records and Flush can never drift.
+//
+//nolint:dupl // the equality pin in report_sink_internal_test.go deliberately reproduces the old loop body
+func BuildRecord(
+	prev *model.GeoRecord, n *model.Node, pr store.ProbeResult,
+	report *NodeReport, now time.Time, waveSeq uint64,
+) *model.GeoRecord {
+	rec := &model.GeoRecord{
+		Source: n.Source, Scheme: n.Scheme, Host: n.Host, Port: n.Port,
+		FirstSeen: now.Format(time.RFC3339), LastSeen: now.Format(time.RFC3339),
+		// Phase-1 scores start unchecked; carried prev records keep theirs.
+		RiskScore: -1, ScamalyticsScore: -1, AbuseScore: -1,
+	}
+	if prev != nil {
+		rec = prev
+		rec.LastSeen = now.Format(time.RFC3339)
+	}
+	rec.ApplyProbe(pr.Alive, pr.RTTMs, pr.SpeedBPS, pr.CheckedAt)
+	applyReport(rec, report, pr.ExitIP)
+	// Run-count liveness (W8).
+	if pr.Alive {
+		rec.AliveStreak++
+		if waveSeq > 0 {
+			rec.AliveWaveSeq = int(waveSeq) //nolint:gosec // wave seq fits in int
+		} else {
+			rec.AliveWaveSeq++
+		}
+		rec.LastAliveAt = now.Format(time.RFC3339)
+	} else {
+		rec.AliveStreak = 0
+	}
+	return rec
 }
 
 // applyReport folds one node's ladder outcome into its cold record.

@@ -182,6 +182,13 @@ func VerifyApplied(entries []RuleEntry, wantTags []string, wantCount int) error 
 // render, never hand-assembled (plan §3.5). The file is a 0600 temp file;
 // the returned cleanup removes it (safe to call more than once).
 func WritePayloadFile(candidate map[string]any) (string, func(), error) {
+	return WritePayloadFileAt("", candidate)
+}
+
+// WritePayloadFileAt is WritePayloadFile with an explicit directory. The
+// streaming coordinator passes the probe work dir, so every payload it
+// writes lives under the approved scratch root instead of a new one.
+func WritePayloadFileAt(dir string, candidate map[string]any) (string, func(), error) {
 	routing, ok := candidate["routing"].(map[string]any)
 	if !ok {
 		return "", func() {}, errors.New("candidate render has no routing section — cannot build a hot-apply payload")
@@ -191,25 +198,7 @@ func WritePayloadFile(candidate map[string]any) (string, func(), error) {
 	if err != nil {
 		return "", func() {}, fmt.Errorf("marshal hot-apply payload: %w", err)
 	}
-	f, err := os.CreateTemp("", "assay-apply-payload-*.json")
-	if err != nil {
-		return "", func() {}, fmt.Errorf("create payload temp file: %w", err)
-	}
-	path := f.Name()
-	cleanup := func() { _ = os.Remove(path) }
-	if err = f.Chmod(0o600); err != nil {
-		cleanup()
-		return "", func() {}, fmt.Errorf("chmod payload temp file: %w", err)
-	}
-	if _, err = f.Write(raw); err != nil {
-		cleanup()
-		return "", func() {}, fmt.Errorf("write payload temp file: %w", err)
-	}
-	if err = f.Close(); err != nil {
-		cleanup()
-		return "", func() {}, fmt.Errorf("close payload temp file: %w", err)
-	}
-	return path, cleanup, nil
+	return writePayloadAt(dir, "assay-apply-payload-*.json", raw)
 }
 
 // ExecRunner is the production Runner: it execs argv[0] with argv, feeds

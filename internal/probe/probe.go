@@ -110,7 +110,26 @@ type Options struct {
 	// pre-filter dial, carried over without a verdict, or skipped. Nil (the
 	// test default) means no report.
 	Report *WaveReport
+
+	// Settle, when non-nil, receives one REAL per-node verdict at the moment
+	// it is final (the streaming-activation seam, design §1). It is called
+	// from probe worker goroutines and MUST be concurrency-safe and
+	// non-blocking for long periods. It is never called for skips (fresh /
+	// known-alive), carry-overs, canceled or unprobed slots. Nil (the
+	// production default until the coordinator is wired) keeps the engine
+	// byte-identical.
+	Settle SettleFunc
+
+	// waveNow is the wave's single clock stamp, set once by
+	// RunWithBatchFactory before any worker starts, so settle hook records
+	// and settleWave records carry the same CheckedAt.
+	waveNow time.Time
 }
+
+// SettleFunc receives one real per-node verdict at the moment it is final.
+// The result is the exact record settleWave will persist for that key
+// (outcomeFor / prefilterVerdict). Called from probe worker goroutines.
+type SettleFunc func(node *model.Node, result store.ProbeResult)
 
 // ClassifyFunc is the classification hook the probe engine invokes per alive
 // node while the batch instance is still open. exitIP carries the probe
@@ -197,6 +216,9 @@ func RunWithBatchFactory(
 	if opts.Now != nil {
 		now = opts.Now().UTC()
 	}
+	// One stamp for the whole wave: settle hook records and settleWave
+	// records must agree on CheckedAt (design §1.4).
+	opts.waveNow = now
 	// The skip sets are resolved BEFORE the pre-filter and stay as they
 	// are: a skipped node is not dialed and gets no record (owner ruling
 	// «А» (c)).
@@ -232,7 +254,11 @@ func RunWithBatchFactory(
 	// bypass; the stage reports one summary line with the drop-reason
 	// breakdown. An explicit [probe].tcp_prefilter=false skips
 	// the stage (byte-identical to the pre-wave-1 behavior).
+	beforePrefilter := ordered
 	ordered = prefilterOrdered(ctx, ordered, opts)
+	// Owner ruling «А»: an excluded node's cheap dial IS a real failed
+	// verdict. Announce it now, in input order, before batching starts.
+	emitPrefilterSettles(opts, beforePrefilter)
 
 	var outcomes []*outcome
 	if batchFactory != nil && len(ordered) > 0 {
@@ -282,6 +308,38 @@ func outcomeFor(key string, o *outcome, now time.Time) store.ProbeResult {
 		TotalChecks: o.total,
 		FailureKind: o.failureKind,
 		CheckedAt:   now,
+	}
+}
+
+// emitSettled announces one job's final verdict to the streaming seam. It
+// mirrors the engine's own finality rule (unprobedIdxs): a slot the adaptive
+// layer will retry (!completed && !alive) and a carry-over sentinel are not
+// verdicts and emit nothing. One event per job key, exactly as settleWave
+// writes one record per key.
+func emitSettled(opts Options, job *probeJob, o *outcome) {
+	if opts.Settle == nil || o == nil || o.carried() || (!o.completed && !o.alive) {
+		return
+	}
+	for _, key := range job.keys {
+		opts.Settle(job.node, outcomeFor(key, o, opts.waveNow))
+	}
+}
+
+// emitPrefilterSettles announces every pre-filter exclusion as the real
+// failed verdict it is (owner ruling «А»), in input order, immediately after
+// the pre-filter completes. These jobs never reach a batch, so this is
+// their only settle point.
+func emitPrefilterSettles(opts Options, jobs []*probeJob) {
+	if opts.Settle == nil {
+		return
+	}
+	for _, job := range jobs {
+		if !job.excluded {
+			continue
+		}
+		for _, key := range job.keys {
+			opts.Settle(job.node, prefilterVerdict(key, job.host, job.dropReason, opts.waveNow))
+		}
 	}
 }
 
@@ -540,35 +598,23 @@ func runBatchJobOnce(ctx context.Context, bf BatchFactory, jobs []*probeJob, opt
 
 	results := make([]*outcome, len(jobs))
 	runIndexedWorkers(batchConcurrency, len(jobs), func(i int) {
-		results[i] = probeNode(ctx, addrs[i], jobs[i], opts)
+		o := probeNode(ctx, addrs[i], jobs[i], opts)
+		results[i] = o
+		// Classification rides the hot instance INSIDE this worker (design
+		// §1.3): the node is fully checked (liveness + geo/media) as soon as
+		// its classifier call returns, without waiting for the batch
+		// barrier. A dead wave context skips it, exactly as the old
+		// post-pass did.
+		if o != nil && o.alive && opts.Classifier != nil && ctx.Err() == nil {
+			opts.Classifier(ctx, jobs[i].node, addrs[i], o.exitIP, o.rttMS)
+		}
+		emitSettled(opts, jobs[i], o)
 	})
 
 	if cerr := ctx.Err(); cerr != nil {
 		return results, fmt.Errorf("batch context ended mid-probe: %w", cerr)
 	}
-	// Classification rides the hot instance: every ALIVE outcome gets the
-	// full battery through its own per-node socks port BEFORE the deferred
-	// instance teardown. A dead wave context skips the pass (the adaptive
-	// layer re-decides this batch; the next wave re-classifies).
-	classifyAliveNodes(ctx, opts, jobs, addrs, results)
 	return results, nil
-}
-
-// classifyAliveNodes runs the Options.Classifier hook for every alive
-// outcome of a batch, concurrently within the batch's own probe concurrency,
-// while the batch instance is still open. The hook is best-effort by
-// contract: it never changes the probe outcomes, and a nil hook is the
-// probe-only wave.
-func classifyAliveNodes(ctx context.Context, opts Options, jobs []*probeJob, addrs []string, results []*outcome) {
-	if opts.Classifier == nil || ctx.Err() != nil {
-		return
-	}
-	runIndexedWorkers(max(opts.BatchConcurrency, 1), len(jobs), func(i int) {
-		if results[i] == nil || !results[i].alive {
-			return
-		}
-		opts.Classifier(ctx, jobs[i].node, addrs[i], results[i].exitIP, results[i].rttMS)
-	})
 }
 
 // runIndexedWorkers runs fn for every index in [0,n) on at most workers
@@ -696,6 +742,7 @@ func runJob(ctx context.Context, f Factory, job *probeJob, opts Options) *outcom
 		// and never against a dead wave context.
 		opts.Classifier(ctx, job.node, inst.Addr(), o.exitIP, o.rttMS)
 	}
+	emitSettled(opts, job, o)
 	return o
 }
 
