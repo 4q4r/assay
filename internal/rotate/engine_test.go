@@ -1,0 +1,344 @@
+package rotate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"assay/internal/model"
+	"assay/internal/pool"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// engineFakeCore is the CoreAPI seam for unit tests: it records the
+// (balancer, target) pairs the engine applies and can inject failures or hold
+// the first calls open to expose pick ordering.
+type engineFakeCore struct {
+	mu       sync.Mutex
+	calls    int
+	mappings []string
+	err      error
+	live     []string
+	listErr  error
+	before   func(ctx context.Context) error
+}
+
+func (f *engineFakeCore) OverrideBalancerTarget(ctx context.Context, balancer, target string) error {
+	if f.before != nil {
+		if err := f.before(ctx); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	f.mappings = append(f.mappings, balancer+"|"+target)
+	return nil
+}
+
+func (f *engineFakeCore) ListOutbounds(_ context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.live...), f.listErr
+}
+
+func (f *engineFakeCore) recorded() (int, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls, append([]string(nil), f.mappings...)
+}
+
+func engineNode(tag, key string, rtt float64) model.SelectedNode {
+	return model.SelectedNode{Tag: tag, Key: key, RTTMs: rtt}
+}
+
+func engineSelection(nodes ...model.SelectedNode) *model.Selection {
+	return &model.Selection{Nodes: nodes}
+}
+
+func engineSecretPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "rotate", "slot.secret")
+}
+
+func engineNew(t *testing.T, core CoreAPI, slots int, timeout time.Duration) *Engine {
+	t.Helper()
+	engine, err := New(EngineConfig{
+		Slots:          slots,
+		MaxConns:       slots * 4,
+		AcquireTimeout: timeout,
+		BalancerPrefix: "rot_",
+		SecretFile:     engineSecretPath(t),
+	}, EngineDeps{Core: core})
+	require.NoError(t, err)
+	return engine
+}
+
+func engineAcquire(t *testing.T, engine *Engine, sessionID string) *Slot {
+	t.Helper()
+	slot, err := engine.Acquire(context.Background(), sessionID)
+	require.NoError(t, err)
+	require.NotNil(t, slot)
+	return slot
+}
+
+// TestEngineAcquireMarksUsedAtAssignment drives two concurrent acquires whose
+// overrides are both held open: the picks have already happened when both
+// overrides are in flight, so a node marked used only after the RPC would be
+// handed to both slots. The two slot targets must differ.
+func TestEngineAcquireMarksUsedAtAssignment(t *testing.T) {
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	core := &engineFakeCore{before: func(ctx context.Context) error {
+		select {
+		case entered <- "call":
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	engine := engineNew(t, core, 2, time.Second)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "engine-key-a", 10),
+		engineNode("pool-test-02", "engine-key-b", 20),
+	), nil, nil)
+
+	type result struct {
+		slot *Slot
+		err  error
+	}
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() {
+			slot, err := engine.Acquire(context.Background(), fmt.Sprintf("engine-session-%d", i))
+			results <- result{slot: slot, err: err}
+		})
+	}
+
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("both overrides never became in-flight; the picker is serialized on I/O")
+		}
+	}
+	close(release)
+	wg.Wait()
+	close(results)
+
+	seen := map[string]bool{}
+	for res := range results {
+		require.NoError(t, res.err)
+		require.NotNil(t, res.slot)
+		seen[res.slot.OutboundTag] = true
+	}
+	assert.Len(t, seen, 2, "two concurrent acquires never pick the same node")
+	_, mappings := core.recorded()
+	assert.Len(t, mappings, 2)
+}
+
+// TestEngineNoReuseUntilLap pins §6.3: a released node is available again
+// only when the cursor wraps, never before every never-used candidate has
+// been assigned once.
+func TestEngineNoReuseUntilLap(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "engine-key-a", 10),
+		engineNode("pool-test-02", "engine-key-b", 20),
+	), nil, nil)
+
+	first := engineAcquire(t, engine, "engine-session-0")
+	assert.Equal(t, "pool-test-01", first.OutboundTag)
+	engine.Release(first)
+
+	second := engineAcquire(t, engine, "engine-session-1")
+	assert.Equal(t, "pool-test-02", second.OutboundTag,
+		"a used node is never picked again before the lap ends")
+	engine.Release(second)
+
+	third := engineAcquire(t, engine, "engine-session-2")
+	assert.Equal(t, "pool-test-01", third.OutboundTag,
+		"the wrapped lap makes the first node eligible again")
+	assert.Equal(t, uint64(1), engine.counters.Cycles.Load(), "one wrap = one cycle start")
+}
+
+// TestEngineCursorWrap pins the wrap mechanics on a single-node pool: every
+// second acquire is a fresh lap and every acquire re-applies the override (a
+// restarted core has lost it).
+func TestEngineCursorWrap(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(engineNode("pool-test-01", "engine-key-a", 10)), nil, nil)
+
+	for lap := range 2 {
+		slot := engineAcquire(t, engine, fmt.Sprintf("engine-session-%d", lap))
+		assert.Equal(t, "pool-test-01", slot.OutboundTag)
+		engine.Release(slot)
+	}
+
+	calls, mappings := core.recorded()
+	assert.Equal(t, 2, calls, "every acquire re-applies the override")
+	assert.Equal(t, []string{"rot_0|pool-test-01", "rot_0|pool-test-01"}, mappings)
+	assert.Equal(t, uint64(1), engine.counters.Cycles.Load(),
+		"the second lap wraps once; a release alone never increments the cycle")
+}
+
+// TestEngineExhaustionNoFallback pins R21: an empty selector intersection is
+// ErrPoolEmpty, an in-use pool is ErrExhausted, and neither path applies an
+// override — there is no direct, shared-balancer, or other fallback.
+func TestEngineExhaustionNoFallback(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 2, 40*time.Millisecond)
+	engine.Update(engineSelection(engineNode("pool-test-01", "engine-key-a", 10)), nil, nil)
+
+	held := engineAcquire(t, engine, "engine-session-0")
+	_, err := engine.Acquire(context.Background(), "engine-session-1")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted, "a candidate exists but none is available")
+	calls, _ := core.recorded()
+	assert.Equal(t, 1, calls, "the failed acquire applied no fallback override")
+
+	engine.Release(held)
+	engine.Update(engineSelection(), nil, nil)
+	_, err = engine.Acquire(context.Background(), "engine-session-2")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrPoolEmpty, "a selector matching zero nodes is a distinct state")
+	calls, _ = core.recorded()
+	assert.Equal(t, 1, calls, "an empty pool applies no override")
+}
+
+// TestEngineReapplyOverrideAfterCoreRestart pins §13.4: overrides are lost
+// with the core, so the next acquire must re-apply the mapping even when the
+// node and slot are unchanged.
+func TestEngineReapplyOverrideAfterCoreRestart(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(engineNode("pool-test-01", "engine-key-a", 10)), nil, nil)
+
+	first := engineAcquire(t, engine, "engine-session-0")
+	engine.Release(first)
+	second := engineAcquire(t, engine, "engine-session-1")
+
+	assert.Equal(t, first.User, second.User)
+	assert.Equal(t, first.Pass, second.Pass)
+	assert.Equal(t, first.OutboundTag, second.OutboundTag)
+	_, mappings := core.recorded()
+	assert.Equal(t, []string{"rot_0|pool-test-01", "rot_0|pool-test-01"}, mappings,
+		"each acquire re-applies the override after a restart")
+}
+
+// TestEngineStaleReleaseNoDoubleFree pins the Release ownership guard: once a
+// slot index is reacquired, releasing the previous Slot value must not return
+// that index to the free pool a second time (which would hand one slot to two
+// sessions and eventually deadlock the channel).
+func TestEngineStaleReleaseNoDoubleFree(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, 30*time.Millisecond)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "engine-key-a", 10),
+		engineNode("pool-test-02", "engine-key-b", 20),
+	), nil, nil)
+
+	first := engineAcquire(t, engine, "engine-session-0")
+	engine.Release(first)
+
+	second := engineAcquire(t, engine, "engine-session-1")
+	require.Equal(t, first.Index, second.Index, "the next session reuses the freed index")
+	engine.Release(first) // stale: this Slot value no longer owns the index
+
+	_, err := engine.Acquire(context.Background(), "engine-session-2")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted, "the live holder still owns the only slot")
+
+	engine.Release(second)
+	final := engineAcquire(t, engine, "engine-session-3")
+	assert.Equal(t, second.Index, final.Index)
+}
+
+// TestEngineRemovedOutbound pins the failure path: when the core rejects the
+// override (the outbound vanished), acquire fails loudly, the node leaves the
+// ring, and no panic or fallback follows.
+func TestEngineRemovedOutbound(t *testing.T) {
+	core := &engineFakeCore{err: errors.New("rpc error: outbound pool-test-01 not found")}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(engineNode("pool-test-01", "engine-key-a", 10)), nil, nil)
+
+	var slot *Slot
+	var err error
+	require.NotPanics(t, func() {
+		slot, err = engine.Acquire(context.Background(), "engine-session-0")
+	})
+	require.Error(t, err)
+	assert.Nil(t, slot)
+	assert.Contains(t, err.Error(), "not found", "the core's error is surfaced")
+	assert.Contains(t, err.Error(), "pool-test-01", "the removed target is named")
+
+	_, err = engine.Acquire(context.Background(), "engine-session-1")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExhausted, "the removed node is skipped, not retried")
+	calls, _ := core.recorded()
+	assert.Equal(t, 1, calls, "the removed node is not offered again")
+}
+
+// TestEngineGeoJoinUnlockService is the M3 end-to-end join: the caller turns
+// SelectedNode.Key into the node record, then into GeoIdentityOf, then into
+// the geo record the selector consumes. If any link uses the wrong key space,
+// the unlock service family matches zero and this acquire fails.
+func TestEngineGeoJoinUnlockService(t *testing.T) {
+	node := model.Node{Scheme: "vless", Host: "198.51.100.7", Port: 443}
+	identity := model.GeoIdentityOf(node.Scheme, node.Host, node.Port)
+	selected := engineNode("pool-test-01", identity, 10)
+
+	nodesByKey := map[string]model.Node{identity: node}
+	geoRecords := map[string]*model.GeoRecord{
+		identity: {
+			Scheme:    node.Scheme,
+			Host:      node.Host,
+			Port:      node.Port,
+			GeoSource: "self-report",
+			MediaUnlocks: model.MediaUnlockStatus{
+				ChatGPT: model.UnlockYes,
+			},
+		},
+	}
+	// The R9 join: SelectedNode.Key -> node record -> GeoIdentityOf -> record,
+	// stored back under SelectedNode.Key for pool.Match.
+	geoByKey := make(map[string]*model.GeoRecord, len(nodesByKey))
+	for _, selectedNode := range []model.SelectedNode{selected} {
+		if recordNode, ok := nodesByKey[selectedNode.Key]; ok {
+			geoByKey[selectedNode.Key] = geoRecords[model.GeoIdentityOf(
+				recordNode.Scheme, recordNode.Host, recordNode.Port)]
+		}
+	}
+
+	core := &engineFakeCore{}
+	engine, err := New(EngineConfig{
+		Slots:          1,
+		MaxConns:       4,
+		AcquireTimeout: time.Second,
+		BalancerPrefix: "rot_",
+		Selector:       pool.Selector{Service: pool.ServiceChatGPT},
+		SecretFile:     filepath.Join(t.TempDir(), "rotate", "slot.secret"),
+	}, EngineDeps{Core: core})
+	require.NoError(t, err)
+
+	engine.Update(engineSelection(selected), geoByKey, nil)
+	slot := engineAcquire(t, engine, "engine-session-0")
+	assert.Equal(t, "pool-test-01", slot.OutboundTag)
+}
