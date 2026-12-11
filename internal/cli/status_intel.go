@@ -426,10 +426,16 @@ type candidateFunnel struct {
 // probe and geo indexes. Probed is CANDIDATE COVERAGE: a current filtered
 // node whose key has a latest-per-key probe record. Alive is per-key
 // own-probe truth — not the geo identity's Alive flag and not the archive.
-// Geo Clean applies the same evidence definition as the global quality
-// section (Phase-1 evidence, ¬hosting ∧ ¬proxy) plus the hijack safety gate;
-// its distinct reasons partition the alive candidates exactly, so the drop
-// note never invents dirty-IP evidence that the candidates do not carry.
+//
+// Geo Clean applies the DASHBOARD evidence definition — phase1Evidence &&
+// ¬IsHosting && ¬IsProxy (owner ruling 2026-11-05: one evidence definition
+// everywhere), plus the hijack safety gate. It is deliberately NOT the
+// admission cleanIP gate (FlagsVerified && ¬HostingFlag && ¬ProxyFlag), which
+// only runs when [select].only_clean is enabled. The old cleanAlive counter
+// lacked FlagsVerified and counted unverified flag-free records as clean;
+// this gate fixes that fabrication. Its distinct reasons partition the alive
+// candidates exactly, so the drop note never invents dirty-IP evidence that
+// the candidates do not carry.
 func foldCandidateFunnel(
 	nodes []*model.Node,
 	geoByID map[string]*model.GeoRecord,
@@ -645,6 +651,12 @@ func topRegions(countries map[string]int, unknown int) []regionCount {
 // (unbounded rank admits candidates the display fold does not count), which
 // renders honestly as a "+" transfer, never as a negative drop.
 //
+// A negative Selected - GeoClean delta is not proof of a rank cut: the display
+// fold does not replay admission freshness ([geo].ttl), the known-alive
+// rescue, the identity-level Alive flag, [select].only_clean, or the cap, so
+// the note names the category ("admission/freshness/cap cut") instead of
+// asserting one cause.
+//
 // The Geo Clean note is REASON-DRIVEN (supersedes the 2026-11-05 dynamic
 // wording with the same principle): the drop is decomposed into the actual
 // candidate-scoped reasons — hosting/proxy evidence, missing geo/Phase-1
@@ -682,7 +694,8 @@ func buildFunnel(stages stageCounts, cf candidateFunnel, selected int) []funnelS
 		},
 		{
 			Name: "Selected", Count: selected,
-			Note: transfer(selected-cf.GeoClean, "rank cut", "rank admits beyond geo fold"),
+			Note: transfer(selected-cf.GeoClean,
+				"admission/freshness/cap cut", "rank admits beyond geo fold"),
 		},
 	}
 }

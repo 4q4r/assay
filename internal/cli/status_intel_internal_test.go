@@ -717,13 +717,32 @@ func TestStatusFunnelGeoDropNoteDynamic(t *testing.T) {
 		"the reason breakdown partitions the drop exactly")
 }
 
+// TestStatusFunnelSelectedCutNoteNeutral pins the Selected-stage wording: a
+// negative Selected - GeoClean delta can come from admission freshness, the
+// identity/known-alive decisions, [select].only_clean, or the cap, so the
+// note must name the category and never present one cause as proven.
+func TestStatusFunnelSelectedCutNoteNeutral(t *testing.T) {
+	stages := stageCounts{Nodes: 100, Filtered: 90}
+	cf := candidateFunnel{Probed: 90, Alive: 80, GeoClean: 40}
+
+	f := buildFunnel(stages, cf, 35)
+	assert.Equal(t, "-5 admission/freshness/cap cut", f[5].Note,
+		"a negative delta names the category, not one unproven cause")
+	assert.NotContains(t, f[5].Note, "rank cut")
+
+	f = buildFunnel(stages, cf, 45)
+	assert.Equal(t, "+5 rank admits beyond geo fold", f[5].Note,
+		"a positive delta is still a rank admit beyond the display fold")
+}
+
 // statusCandidateArchiveFixture writes the RC5 shape: the probe journal is
 // dominated by archive keys that no source offers any more, while the
 // CURRENT filtered candidates are a handful. The candidates cover one fresh
-// alive (k1), one stale alive (k2), one dead (k3), one unprobed (k4), and one
-// alive without any geo record (k5); the archive holds eight >7-day-old alive
-// keys with geo records. The OLD funnel counted the archive (13 probed, 11
-// alive, 10 geo-clean); the RC5 funnel must count only the 5 candidates.
+// alive (k1), one stale alive (k2), one dead (k3), one unprobed (k4), one
+// alive without any geo record (k5), and one fresh alive whose geo evidence is
+// hijack-gated (k6). The archive holds eight >7-day-old alive keys with geo
+// records. The OLD funnel counted the archive (14 probed, 12 alive, 11
+// geo-clean); the RC5 funnel must count only the 6 candidates.
 func statusCandidateArchiveFixture(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
@@ -747,7 +766,8 @@ speedtest_interval = "168h"
 	now := time.Now().UTC()
 	stamp := func(age time.Duration) string { return now.Add(-age).Format(time.RFC3339) }
 
-	// Raw store: six fetched nodes (the funnel base), two more than filtered.
+	// Raw store: six fetched nodes; the filtered wave below offers six
+	// candidates.
 	var raw []byte
 	for i := 1; i <= 6; i++ {
 		raw = fmt.Appendf(raw, "{\"raw\":\"c%d\"}\n", i)
@@ -762,6 +782,7 @@ speedtest_interval = "168h"
 		{"k3", "plugin_a", "c3.example"},
 		{"k4", "plugin_b", "c4.example"},
 		{"k5", "plugin_a", "c5.example"},
+		{"k6", "plugin_b", "c6.example"},
 	} {
 		filtered = fmt.Appendf(filtered,
 			"{\"key\":%q,\"source\":%q,\"scheme\":\"vless\",\"host\":%q,\"port\":443}\n",
@@ -772,16 +793,18 @@ speedtest_interval = "168h"
 	// Probe journal: k1 carries an older dead record PLUS the fresh alive
 	// latest result (latest-per-key must win); k2's only pass is 10 days old;
 	// k3's latest result is dead; k4 has no record at all; k5 is alive but has
-	// no geo record. a1..a8 are the stale archive (>7 days) the old funnel
-	// presented as pool potential.
+	// no geo record; k6 is alive but its geo record is hijack-gated. a1..a8
+	// are the stale archive (>7 days) the old funnel presented as pool
+	// potential.
 	probes := fmt.Sprintf(
 		"{\"key\":\"k1\",\"alive\":false,\"checked_at\":%q}\n"+
 			"{\"key\":\"k1\",\"alive\":true,\"checked_at\":%q}\n"+
 			"{\"key\":\"k2\",\"alive\":true,\"checked_at\":%q}\n"+
 			"{\"key\":\"k3\",\"alive\":false,\"checked_at\":%q}\n"+
-			"{\"key\":\"k5\",\"alive\":true,\"checked_at\":%q}\n",
+			"{\"key\":\"k5\",\"alive\":true,\"checked_at\":%q}\n"+
+			"{\"key\":\"k6\",\"alive\":true,\"checked_at\":%q}\n",
 		stamp(30*24*time.Hour), stamp(time.Hour), stamp(10*24*time.Hour),
-		stamp(time.Hour), stamp(2*time.Hour))
+		stamp(time.Hour), stamp(2*time.Hour), stamp(3*time.Hour))
 	probeBytes := []byte(probes)
 	for i := 1; i <= 8; i++ {
 		probeBytes = fmt.Appendf(probeBytes, "{\"key\":\"a%d\",\"alive\":true,\"checked_at\":%q}\n",
@@ -790,13 +813,15 @@ speedtest_interval = "168h"
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "probe-results.jsonl"), probeBytes, 0o600))
 
 	// Geo base: k1/k2 clean Phase-1 evidence, k3 hosting (not alive), k4 clean
-	// but unprobed, no record for k5. The archive records are alive with
-	// legacy flag-free rows — exactly what the old cleanAlive counter folded
-	// into "Geo Clean".
+	// but unprobed, no record for k5, k6 clean Phase-1 evidence but flagged
+	// hijack by its own media probe. The archive records are alive with legacy
+	// flag-free rows — exactly what the old cleanAlive counter folded into
+	// "Geo Clean".
 	geo := "{\"scheme\":\"vless\",\"host\":\"c1.example\",\"port\":443,\"source\":\"plugin_a\",\"country\":\"de\",\"alive\":true,\"risk_score\":12,\"is_residential\":true,\"ip_type\":\"Residential\"}\n" +
 		"{\"scheme\":\"vless\",\"host\":\"c2.example\",\"port\":443,\"source\":\"plugin_b\",\"country\":\"nl\",\"alive\":true,\"risk_score\":9,\"ip_type\":\"Residential\"}\n" +
 		"{\"scheme\":\"vless\",\"host\":\"c3.example\",\"port\":443,\"source\":\"plugin_a\",\"country\":\"us\",\"alive\":false,\"is_hosting\":true,\"hosting_flag\":true,\"ip_type\":\"DataCenter\"}\n" +
-		"{\"scheme\":\"vless\",\"host\":\"c4.example\",\"port\":443,\"source\":\"plugin_b\",\"alive\":false,\"is_residential\":true,\"ip_type\":\"Residential\"}\n"
+		"{\"scheme\":\"vless\",\"host\":\"c4.example\",\"port\":443,\"source\":\"plugin_b\",\"alive\":false,\"is_residential\":true,\"ip_type\":\"Residential\"}\n" +
+		"{\"scheme\":\"vless\",\"host\":\"c6.example\",\"port\":443,\"source\":\"plugin_b\",\"country\":\"de\",\"alive\":true,\"risk_score\":18,\"ip_type\":\"Residential\",\"media_unlocks\":{\"hijack\":true}}\n"
 	geoBytes := []byte(geo)
 	for i := 1; i <= 8; i++ {
 		geoBytes = fmt.Appendf(geoBytes,
@@ -823,13 +848,13 @@ func TestStatusFunnelCountsCandidatesNotArchive(t *testing.T) {
 	var doc statusJSONDoc
 	require.NoError(t, json.Unmarshal([]byte(s), &doc))
 
-	// 5 filtered candidates: 4 have a probe record (k1..k3, k5), 3 of those
-	// are alive by their OWN latest result (k1 fresh, k2 stale, k5 fresh; k3
-	// dead), and 2 of the alive ones carry clean geo evidence (k1, k2; k5 has
-	// no geo record). The 8 archive keys and k1's older dead record must not
-	// move any counter.
+	// 6 filtered candidates: 5 have a probe record (k1..k3, k5, k6), 4 of
+	// those are alive by their OWN latest result (k1 fresh, k2 stale, k5
+	// fresh, k6 fresh but hijacked; k3 dead), and 2 of the alive ones carry
+	// clean geo evidence (k1, k2; k5 has no geo record, k6 is hijack-gated).
+	// The 8 archive keys and k1's older dead record must not move any counter.
 	assert.Equal(t, statusJSONPipeline{
-		Fetched: 6, Filtered: 5, Probed: 4, Alive: 3, GeoClean: 2, Selected: 1,
+		Fetched: 6, Filtered: 6, Probed: 5, Alive: 4, GeoClean: 2, Selected: 1,
 	}, doc.Pipeline,
 		"the funnel counts the CURRENT candidates, never the probe-store archive")
 
@@ -838,24 +863,30 @@ func TestStatusFunnelCountsCandidatesNotArchive(t *testing.T) {
 		"the Probed note names what it counts")
 	assert.Contains(t, dashboard, "no probe record",
 		"the one current candidate without a probe record is disclosed")
-	assert.Contains(t, dashboard, "own-probe evidence: 2 <24h, 1 older",
+	assert.Contains(t, dashboard, "own-probe evidence: 3 <24h, 1 older",
 		"the Alive note shows the evidence age split")
-	assert.Contains(t, dashboard, "not geo-clean: 1 unclassified/no geo",
-		"the Geo Clean drop names the missing evidence, not the archive")
+	assert.Contains(t, dashboard, "not geo-clean: 1 unclassified/no geo, 1 hijack-gated",
+		"the Geo Clean drop names the missing evidence and the hijack gate, not the archive")
+	assert.Contains(t, dashboard, "-1 admission/freshness/cap cut",
+		"a negative Selected delta is a category, not a proven rank cut")
+	assert.NotContains(t, dashboard, "rank cut",
+		"the funnel never asserts one unproven cause for the selection delta")
 	assert.NotContains(t, dashboard, "accumulated store (latest-per-key)",
 		"the archive framing is gone from the funnel")
 }
 
-// TestStatusFunnelReplayAdmissionGates re-derives the funnel's middle stages
-// from the same artifacts with an independent implementation of the gates
-// that are reproducible without the resolved config:
+// TestStatusFunnelDisplayGatesMatchProbeTruth re-derives the funnel's middle
+// stages from the same artifacts with an independent implementation of the
+// DISPLAY predicates the dashboard promises:
 //
 //	Probed   = current candidate has a latest-per-key probe record
 //	Alive    = that record's own result is alive
 //	GeoClean = alive ∧ geo record exists ∧ Phase-1 clean evidence
 //	           (¬hosting ∧ ¬proxy) ∧ ¬hijack
 //
-// NOT replayed, and deliberately so:
+// It does not call rank.admitCandidate and is therefore NOT an admission
+// replay; it pins that the emitted counters equal the candidate-scoped
+// probe/geo truth. Admission gates deliberately not replayed here:
 //   - freshEvidence ([geo].ttl): admission reads the geo record's last_probe
 //     (plus the known-alive rescue) against the resolved config; status does
 //     not load that config, and the Alive stage answers a narrower question
@@ -869,7 +900,7 @@ func TestStatusFunnelCountsCandidatesNotArchive(t *testing.T) {
 //     (last-key-wins, RC6); F9/RC5 deliberately reports per-key own-probe
 //     truth instead, so the funnel never inherits the identity flag's stale
 //     passes.
-func TestStatusFunnelReplayAdmissionGates(t *testing.T) {
+func TestStatusFunnelDisplayGatesMatchProbeTruth(t *testing.T) {
 	cfgPath := statusCandidateArchiveFixture(t)
 	s := runStatusCaptured(t, cfgPath, func(cmd *cobra.Command) {
 		require.NoError(t, cmd.Flags().Set("json", "true"))
@@ -896,7 +927,7 @@ func TestStatusFunnelReplayAdmissionGates(t *testing.T) {
 		geoByID[model.GeoIdentity(g)] = g
 	}
 
-	var probed, alive, geoClean int
+	var probed, alive, geoClean, hijacked int
 	for _, n := range nodes {
 		pr, ok := latest[n.Key]
 		if !ok {
@@ -908,7 +939,11 @@ func TestStatusFunnelReplayAdmissionGates(t *testing.T) {
 		}
 		alive++
 		g, ok := geoByID[model.GeoIdentityOf(n.Scheme, n.Host, n.Port)]
-		if !ok || g.MediaUnlocks.Hijack {
+		if !ok {
+			continue
+		}
+		if g.MediaUnlocks.Hijack {
+			hijacked++
 			continue
 		}
 		// Phase-1 evidence predicate, written out independently of
@@ -919,13 +954,18 @@ func TestStatusFunnelReplayAdmissionGates(t *testing.T) {
 			geoClean++
 		}
 	}
-	assert.Equal(t, probed, doc.Pipeline.Probed, "Probed must equal the gate replay")
-	assert.Equal(t, alive, doc.Pipeline.Alive, "Alive must equal the gate replay")
-	assert.Equal(t, geoClean, doc.Pipeline.GeoClean, "Geo Clean must equal the gate replay")
+	assert.Equal(t, probed, doc.Pipeline.Probed, "Probed must equal the display fold")
+	assert.Equal(t, alive, doc.Pipeline.Alive, "Alive must equal the display fold")
+	assert.Equal(t, geoClean, doc.Pipeline.GeoClean, "Geo Clean must equal the display fold")
 	assert.Equal(t, len(nodes), doc.Pipeline.Filtered)
-	assert.Equal(t, 4, probed, "fixture sanity: one current candidate is unprobed")
-	assert.Equal(t, 3, alive, "fixture sanity: one latest result is dead")
-	assert.Equal(t, 2, geoClean, "fixture sanity: one alive candidate has no geo record")
+	assert.Equal(t, 5, probed, "fixture sanity: one current candidate is unprobed")
+	assert.Equal(t, 4, alive, "fixture sanity: one latest result is dead")
+	assert.Equal(t, 2, geoClean, "fixture sanity: two alive candidates are not geo-clean")
+	assert.Equal(t, 1, hijacked, "fixture sanity: one alive candidate is hijack-gated")
+
+	cf := foldCandidateFunnel(nodes, geoByID, latest, time.Now())
+	assert.Equal(t, 2, cf.GeoClean, "the clean siblings remain Geo Clean")
+	assert.Equal(t, 1, cf.Hijacked, "the hijacked alive candidate is excluded from Geo Clean")
 }
 
 // TestStatusFunnelJSONFieldsUnchanged pins the wire contract: the RC5 change
@@ -948,7 +988,7 @@ func TestStatusFunnelJSONFieldsUnchanged(t *testing.T) {
 	assert.Equal(t, []string{"alive", "fetched", "filtered", "geo_clean", "probed", "selected"}, keys,
 		"the pipeline JSON field names are unchanged by RC5")
 	assert.Equal(t, map[string]int{
-		"fetched": 6, "filtered": 5, "probed": 4, "alive": 3, "geo_clean": 2, "selected": 1,
+		"fetched": 6, "filtered": 6, "probed": 5, "alive": 4, "geo_clean": 2, "selected": 1,
 	}, pipeline)
 }
 
