@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -809,6 +810,41 @@ transport_error_in = ["timeout", "reset"]
 			cfg, err := config.Load(writeCfg(t, tc.body))
 			require.NoError(t, err)
 			assert.NotNil(t, cfg)
+		})
+	}
+}
+
+// TestRotateMillisecondsCap pins the shared ttfb_ms_gt/total_ms_gt cap at the
+// largest value whose millisecond conversion still fits time.Duration. One
+// millisecond above it must fail loudly with the TOML path in the message.
+func TestRotateMillisecondsCap(t *testing.T) {
+	if strconv.IntSize == 32 {
+		t.Skip("the millisecond cap exceeds the 32-bit int range")
+	}
+	const (
+		atCap    = int64(9223372036854)
+		aboveCap = atCap + 1
+	)
+	body := func(predicate string, value int64) string {
+		return rotateIntercept + fmt.Sprintf(`
+[[rotate.trigger]]
+name = "t"
+
+[rotate.trigger.when]
+%s = %d
+`, predicate, value)
+	}
+	for _, predicate := range []string{"ttfb_ms_gt", "total_ms_gt"} {
+		t.Run(predicate+" cap accepted", func(t *testing.T) {
+			cfg, err := config.Load(writeCfg(t, body(predicate, atCap)))
+			require.NoError(t, err)
+			require.Len(t, cfg.Rotate.Triggers, 1)
+		})
+		t.Run(predicate+" cap plus one rejected", func(t *testing.T) {
+			_, err := config.Load(writeCfg(t, body(predicate, aboveCap)))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), predicate)
+			assert.Contains(t, err.Error(), "must be <= 9223372036854")
 		})
 	}
 }
