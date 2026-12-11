@@ -145,8 +145,29 @@ type Classifier struct {
 	writeGeo func(string, []*model.GeoRecord) error
 }
 
+// progressWriter serializes writes onto the caller-supplied Progress writer.
+// A wave classifies nodes on concurrent goroutines and ClassifyNode's budget
+// watchdog writes from its own goroutine, so the caller's io.Writer (a
+// bytes.Buffer in the field report) was written concurrently — the buffer's
+// unsynchronized growth lost data under -race. One mutex per writer, held for
+// exactly one forwarding Write: the classifier's own mu guards the report
+// maps and must not be held across user I/O.
+type progressWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.w.Write(b)
+}
+
 // NewClassifier builds an empty wave accumulator.
 func NewClassifier(in ClassifyInput) *Classifier {
+	if in.Progress != nil {
+		in.Progress = &progressWriter{w: in.Progress}
+	}
 	return &Classifier{
 		in:       in,
 		reports:  map[string]NodeReport{},
