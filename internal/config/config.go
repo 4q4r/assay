@@ -1036,10 +1036,17 @@ func loadFile(path string) (*Config, []string, error) {
 	// strict decode below fails loud with its own parse error, so the probe
 	// result is simply not used in that case.
 	probe := map[string]any{}
+	var rotateRaw map[string]any
 	if perr := toml.NewDecoder(strings.NewReader(string(raw))).Decode(&probe); perr == nil {
 		if err := checkRemovedSections(probe); err != nil {
 			return nil, nil, fmt.Errorf("config %s: %w", path, err)
 		}
+		// The raw [rotate] table tells the defaults pass which keys the
+		// document actually set: a present key is never overwritten, so an
+		// explicit zero (e.g. max_replay_body = "0" = replay bodyless
+		// requests only) survives to validation instead of silently
+		// becoming the default.
+		rotateRaw, _ = probe["rotate"].(map[string]any)
 	}
 	// S4: the retired keys are detected from the RAW TOML key paths and
 	// PRUNED before the strict decode — their struct fields are deleted
@@ -1071,15 +1078,17 @@ func loadFile(path string) (*Config, []string, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
 		// A strict-decode failure must NAME the offending key, not just say
-		// "strict mode": the annotated source from StrictMissingError carries
-		// the key on its line (the plain Error() text does not).
+		// "strict mode". Only the key paths are rendered: the annotated
+		// StrictMissingError.String() echoes the surrounding document lines,
+		// which may carry passwords, Authorization headers or request
+		// bodies — §17.2 forbids logging those values.
 		if strict, ok := errors.AsType[*toml.StrictMissingError](err); ok {
-			return nil, nil, fmt.Errorf("parse config %s: %w\n%s", path, err, strict.String())
+			return nil, nil, fmt.Errorf("parse config %s: %w%s", path, err, formatStrictKeys(strict))
 		}
 		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	syncResourceConfig(cfg)
-	applyDefaults(cfg, false)
+	applyDefaults(cfg, false, rotateRaw)
 	// The retired keys are applied AFTER defaults so a re-homed value lands
 	// on top of the [core] default it replaces, and BEFORE validate so the
 	// [core] validation sees the re-homed values.
@@ -1089,6 +1098,20 @@ func loadFile(path string) (*Config, []string, error) {
 		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	return cfg, warnings, nil
+}
+
+// formatStrictKeys renders the unknown-key paths of a strict-decode failure,
+// one per line. It deliberately never prints document source: the annotated
+// StrictMissingError text echoes up to three surrounding lines, which may
+// carry secret values (§17.2). An unknown key in a table array is reported
+// without its element index (the decoder exposes no index).
+func formatStrictKeys(strict *toml.StrictMissingError) string {
+	var b strings.Builder
+	for i := range strict.Errors {
+		b.WriteString("\n  ")
+		b.WriteString(strings.Join(strict.Errors[i].Key(), "."))
+	}
+	return b.String()
 }
 
 // checkRemovedSections fails LOUD on removed layouts, naming the exact
@@ -1154,7 +1177,12 @@ func checkRemovedSections(probe map[string]any) error {
 	return nil
 }
 
-func applyDefaults(c *Config, configless bool) {
+// applyDefaults materializes every documented default. rotateRaw is the raw
+// [rotate] table from the file's lenient decode (nil on the configless path
+// or when the document has no [rotate] section): the rotate defaults fill
+// only keys the document did not set, so an explicit zero survives. Every
+// other section keeps the blind-seeding convention.
+func applyDefaults(c *Config, configless bool, rotateRaw map[string]any) {
 	syncResourceConfig(c)
 	applyResourceDefaults(&c.Resources)
 	applyResourceDefaults(&c.Resource)
@@ -1170,7 +1198,7 @@ func applyDefaults(c *Config, configless bool) {
 	applyMaintainDefaults(&c.Maintain)
 	applyHTTPDefaults(&c.HTTP)
 	applySelfUpdateDefaults(&c.SelfUpdate)
-	applyRotateDefaults(c)
+	applyRotateDefaults(c, rotateRaw)
 }
 
 // applyCoreDefaults materializes the [core] defaults: update_interval 24h,
@@ -2249,8 +2277,10 @@ type RotatePoolConfig struct {
 
 // ReturnPolicyConfig is one [[rotate.return_policy]] entry. The kind-specific
 // knobs live in the embedded ProbePolicyConfig/ChainPolicyConfig and the
-// nested Extract/Request/Match tables so strict decoding rejects every key a
-// kind does not own.
+// nested Extract/Request/Match tables. Embedded structs flatten in TOML, so
+// the strict decoder does NOT reject another kind's key: a kind = "fixed"
+// policy carrying steps decodes and the unused value is simply ignored (no
+// §11.2 rule requires cross-kind rejection).
 type ReturnPolicyConfig struct {
 	ProbePolicyConfig
 	ChainPolicyConfig
@@ -2399,150 +2429,189 @@ func (e *RawExpr) operatorCount() int {
 	return n
 }
 
-// applyRotateDefaults materializes the documented [rotate] defaults. Values
-// that are 0 mean "unset" (the W6 convention); booleans that default to true
-// (silent_swap) are pre-seeded before decode so an explicit false survives.
-func applyRotateDefaults(c *Config) {
+// applyRotateDefaults materializes the documented [rotate] defaults. raw is
+// the decoded [rotate] table: a key the document sets is never overwritten,
+// so an explicit zero (max_replay_body = "0" = replay bodyless requests
+// only, max_retries = 0 = no retries, probe_max_parallel = 0, clock_skew =
+// "0s") reaches validation instead of silently becoming the default. A nil
+// raw — the configless path or a document without [rotate] — seeds every
+// key blind. silent_swap is pre-seeded before decode so an explicit false
+// survives.
+func applyRotateDefaults(c *Config, raw map[string]any) {
 	r := &c.Rotate
-	applyRotateListenerDefaults(r)
-	applyRotateSessionDefaults(r)
-	applyRotateBufferDefaults(r)
-	applyRotateFileDefaults(c, r)
-	applyRotateProtocolDefaults(r)
+	applyRotateListenerDefaults(r, raw)
+	applyRotateSessionDefaults(r, raw)
+	applyRotateBufferDefaults(r, raw)
+	applyRotateFileDefaults(c, r, raw)
+	applyRotateProtocolDefaults(r, raw)
 	for i := range r.ReturnPolicies {
-		applyRotatePolicyDefaults(&r.ReturnPolicies[i])
+		applyRotatePolicyDefaults(&r.ReturnPolicies[i], rotateRawPolicy(raw, i))
 	}
 }
 
+// rotateHas reports whether the raw table sets key. A nil table — the
+// configless path or a document without the section — reports false for
+// every key, preserving the blind-seeding behavior.
+func rotateHas(raw map[string]any, key string) bool {
+	if raw == nil {
+		return false
+	}
+	_, ok := raw[key]
+	return ok
+}
+
+// rotateSubTable returns the raw sub-table at key (nil when absent).
+func rotateSubTable(raw map[string]any, key string) map[string]any {
+	tbl, _ := raw[key].(map[string]any)
+	return tbl
+}
+
+// rotateRawPolicy returns the raw i-th [[rotate.return_policy]] table (nil
+// when the raw form is unavailable).
+func rotateRawPolicy(raw map[string]any, i int) map[string]any {
+	list, _ := raw["return_policy"].([]any)
+	if i < 0 || i >= len(list) {
+		return nil
+	}
+	tbl, _ := list[i].(map[string]any)
+	return tbl
+}
+
 // applyRotateListenerDefaults seeds the listener shape and probe capacity.
-func applyRotateListenerDefaults(r *RotateConfig) {
-	if r.Bind == "" {
+func applyRotateListenerDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "bind") {
 		r.Bind = rotateDefaultBind
 	}
-	if r.Slots == 0 {
+	if !rotateHas(raw, "slots") {
 		r.Slots = rotateDefaultSlots
 	}
-	if r.MaxConns == 0 {
+	if !rotateHas(raw, "max_conns") {
 		r.MaxConns = rotateDefaultMaxConns
 	}
-	if r.InternalPort == 0 {
+	if !rotateHas(raw, "internal_port") {
 		r.InternalPort = rotateDefaultInternalPort
 	}
-	if r.InternalUDPPort == 0 {
+	if !rotateHas(raw, "internal_udp_port") {
 		r.InternalUDPPort = rotateDefaultInternalUDPPort
 	}
-	if r.ProbeMaxParallel == 0 {
+	if !rotateHas(raw, "probe_max_parallel") {
 		r.ProbeMaxParallel = rotateDefaultProbeMaxParallel
 	}
-	if r.InterceptPorts == nil {
+	if !rotateHas(raw, "intercept_ports") {
 		r.InterceptPorts = []int{rotateDefaultInterceptPort}
 	}
 }
 
 // applyRotateSessionDefaults seeds the §7.5 session and retry deadlines.
-func applyRotateSessionDefaults(r *RotateConfig) {
-	if r.AcquireTimeout.Duration == 0 {
+func applyRotateSessionDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "acquire_timeout") {
 		r.AcquireTimeout.Duration = rotateDefaultAcquireTimeout
 	}
-	if r.DialTimeout.Duration == 0 {
+	if !rotateHas(raw, "dial_timeout") {
 		r.DialTimeout.Duration = rotateDefaultDialTimeout
 	}
-	if r.HandshakeTimeout.Duration == 0 {
+	if !rotateHas(raw, "handshake_timeout") {
 		r.HandshakeTimeout.Duration = rotateDefaultHandshakeTimeout
 	}
-	if r.IdleTimeout.Duration == 0 {
+	if !rotateHas(raw, "idle_timeout") {
 		r.IdleTimeout.Duration = rotateDefaultIdleTimeout
 	}
-	if r.MaxRetries == 0 {
+	if !rotateHas(raw, "max_retries") {
 		r.MaxRetries = rotateDefaultMaxRetries
 	}
-	if r.RetryDeadline.Duration == 0 {
+	if !rotateHas(raw, "retry_deadline") {
 		r.RetryDeadline.Duration = rotateDefaultRetryDeadline
 	}
 }
 
 // applyRotateBufferDefaults seeds the §9.2 replay buffers.
-func applyRotateBufferDefaults(r *RotateConfig) {
-	if r.MaxReplayBody.Bytes == 0 {
+func applyRotateBufferDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "max_replay_body") {
 		r.MaxReplayBody.Bytes = rotateDefaultMaxReplayBody
 	}
-	if r.InspectBody.Bytes == 0 {
+	if !rotateHas(raw, "inspect_body") {
 		r.InspectBody.Bytes = rotateDefaultInspectBody
 	}
-	if r.OpaqueRetryBuffer.Bytes == 0 {
+	if !rotateHas(raw, "opaque_retry_buffer") {
 		r.OpaqueRetryBuffer.Bytes = rotateDefaultOpaqueRetryBuffer
 	}
 }
 
 // applyRotateFileDefaults keeps the state and control artifacts under the
 // data dir.
-func applyRotateFileDefaults(c *Config, r *RotateConfig) {
-	if r.StateFile == "" {
+func applyRotateFileDefaults(c *Config, r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "state_file") {
 		r.StateFile = filepath.Join(c.DataDir, "rotate", "return-state.json")
 	}
-	if r.Control.Socket == "" {
+	rawControl := rotateSubTable(raw, "control")
+	if !rotateHas(rawControl, "socket") {
 		r.Control.Socket = filepath.Join(c.DataDir, "rotate", "control.sock")
 	}
-	if r.Control.TokenFile == "" {
+	if !rotateHas(rawControl, "token_file") {
 		r.Control.TokenFile = filepath.Join(c.DataDir, "rotate", "control.token")
 	}
 }
 
 // applyRotateProtocolDefaults seeds the mimicry fallback, the QUIC listener
 // limits and the pool selector.
-func applyRotateProtocolDefaults(r *RotateConfig) {
-	if r.Mimicry.OnReplayFailure == "" {
+func applyRotateProtocolDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(rotateSubTable(raw, "mimicry"), "on_replay_failure") {
 		r.Mimicry.OnReplayFailure = rotateReplayPassthrough
 	}
-	if r.QUIC.MaxFlows == 0 {
+	rawQUIC := rotateSubTable(raw, "quic")
+	if !rotateHas(rawQUIC, "max_flows") {
 		r.QUIC.MaxFlows = rotateDefaultMaxFlows
 	}
-	if r.QUIC.MaxUDPPayload == 0 {
+	if !rotateHas(rawQUIC, "max_udp_payload") {
 		r.QUIC.MaxUDPPayload = rotateDefaultMaxUDPPayload
 	}
-	if r.Pool.Service == "" {
+	rawPool := rotateSubTable(raw, "pool")
+	if !rotateHas(rawPool, "service") {
 		r.Pool.Service = rotatePoolAll
 	}
-	if r.Pool.ServiceMode == "" {
+	if !rotateHas(rawPool, "service_mode") {
 		r.Pool.ServiceMode = rotatePoolAll
 	}
-	if r.Pool.Order == "" {
+	if !rotateHas(rawPool, "order") {
 		r.Pool.Order = rotateOrderRTT
 	}
-	if r.Pool.Return == "" {
+	if !rotateHas(rawPool, "return") {
 		r.Pool.Return = rotateKindCycle
 	}
 }
 
 // applyRotatePolicyDefaults materializes the kind-scoped defaults §6.5.4 and
-// §6.5.5 state; nothing is invented for a knob the spec leaves unset.
-func applyRotatePolicyDefaults(p *ReturnPolicyConfig) {
+// §6.5.5 state; nothing is invented for a knob the spec leaves unset, and a
+// value the policy table sets is never overwritten.
+func applyRotatePolicyDefaults(p *ReturnPolicyConfig, raw map[string]any) {
 	switch p.Kind {
 	case rotateKindProbe:
-		if p.Concurrency == 0 {
+		if !rotateHas(raw, "concurrency") {
 			p.Concurrency = rotateDefaultProbeConcurrency
 		}
-		if p.RatePerSec == 0 {
+		if !rotateHas(raw, "rate_per_sec") {
 			p.RatePerSec = rotateDefaultProbeRatePerSec
 		}
 	case rotateKindExtract:
-		if p.From == "" {
+		if !rotateHas(raw, "from") {
 			p.From = rotateFromTrigger
 		}
+		rawExtract := rotateSubTable(raw, "extract")
 		if p.Extract != nil {
-			if p.Extract.ClockSkew.Duration == 0 {
+			if !rotateHas(rawExtract, "clock_skew") {
 				p.Extract.ClockSkew.Duration = rotateDefaultClockSkew
 			}
-			if p.Extract.MaxClockSkew.Duration == 0 {
+			if !rotateHas(rawExtract, "max_clock_skew") {
 				p.Extract.MaxClockSkew.Duration = rotateDefaultMaxClockSkew
 			}
 		}
 	}
+	rawRequest := rotateSubTable(raw, "request")
 	if p.Request != nil {
-		if p.Request.Timeout.Duration == 0 {
+		if !rotateHas(rawRequest, "timeout") {
 			p.Request.Timeout.Duration = rotateDefaultProbeTimeout
 		}
-		if p.Request.MaxResponseBody.Bytes == 0 {
+		if !rotateHas(rawRequest, "max_response_body") {
 			p.Request.MaxResponseBody.Bytes = rotateDefaultProbeResponseBody
 		}
 	}
@@ -2717,8 +2786,11 @@ func validateRotatePaths(c *Config) error {
 }
 
 // validateRotatePathUnderDataDir rejects a path that escapes the data dir.
+// Both sides are home-expanded first: data_dir may be spelled with "~"
+// while the state/control path is absolute under the expanded dir, and the
+// two spellings still name the same location.
 func validateRotatePathUnderDataDir(dataDir, key, p string) error {
-	rel, err := filepath.Rel(filepath.Clean(dataDir), filepath.Clean(p))
+	rel, err := filepath.Rel(filepath.Clean(ExpandHome(dataDir)), filepath.Clean(ExpandHome(p)))
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%s must be under the assay data dir", key)
 	}

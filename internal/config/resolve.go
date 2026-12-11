@@ -421,7 +421,9 @@ func configless(home string) (*Resolved, error) {
 		Rotate:     RotateConfig{SilentSwap: true},
 		Configless: true,
 	}
-	applyDefaults(cfg, true)
+	// The configless path has no raw document: every rotate default is
+	// seeded blind (nil raw), the documented behavior.
+	applyDefaults(cfg, true, nil)
 	syncResourceConfig(cfg)
 	res := &Resolved{Config: cfg, Source: SourceConfigless}
 	if violation := XDGDataDirViolation(); violation != "" {

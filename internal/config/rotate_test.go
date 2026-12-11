@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,6 +105,85 @@ func TestRotateSilentSwapExplicitFalse(t *testing.T) {
 	assert.False(t, cfg.Rotate.SilentSwap)
 }
 
+// TestRotateExplicitZerosSurvive pins the presence-aware defaulting rule: a
+// [rotate] key the document sets is never overwritten by its default, so the
+// zeros the spec gives meaning to reach the runtime unchanged, and a zero the
+// spec rejects fails validation naming its path.
+func TestRotateExplicitZerosSurvive(t *testing.T) {
+	t.Run("max_replay_body 0 with inspect_body 0 disables replay bodies", func(t *testing.T) {
+		cfg := load(t, rotateOn+"max_replay_body = \"0\"\ninspect_body = \"0\"\n")
+		assert.Zero(t, cfg.Rotate.MaxReplayBody.Bytes, "0 = replay bodyless requests only (§9.2)")
+		assert.Zero(t, cfg.Rotate.InspectBody.Bytes)
+	})
+	t.Run("max_replay_body 0 alone fails the inspect_body coupling", func(t *testing.T) {
+		_, err := config.Load(writeCfg(t, rotateOn+"max_replay_body = \"0\"\n"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rotate.inspect_body")
+	})
+	t.Run("max_retries 0 disables retries", func(t *testing.T) {
+		cfg := load(t, rotateOn+"max_retries = 0\n")
+		assert.Zero(t, cfg.Rotate.MaxRetries)
+	})
+	t.Run("probe_max_parallel 0 survives without a probe policy", func(t *testing.T) {
+		cfg := load(t, rotateOn+"probe_max_parallel = 0\n")
+		assert.Zero(t, cfg.Rotate.ProbeMaxParallel)
+	})
+	t.Run("clock_skew 0 survives", func(t *testing.T) {
+		cfg := load(t, rotateOn+rotateProfile+`
+[[rotate.return_policy]]
+name = "ex"
+kind = "extract"
+from = "request"
+on_missing = "evict"
+
+[rotate.return_policy.extract]
+source = "header"
+name = "Retry-After"
+format = "retry_after"
+scope = "node"
+clock_skew = "0s"
+
+[rotate.return_policy.request]
+url = "https://example.com/quota"
+`)
+		require.Len(t, cfg.Rotate.ReturnPolicies, 1)
+		require.NotNil(t, cfg.Rotate.ReturnPolicies[0].Extract)
+		assert.Zero(t, cfg.Rotate.ReturnPolicies[0].Extract.ClockSkew.Duration)
+		assert.Equal(t, 24*time.Hour, cfg.Rotate.ReturnPolicies[0].Extract.MaxClockSkew.Duration,
+			"the unset sibling still takes its default")
+	})
+}
+
+// TestRotateConfiglessSilentSwapDefault pins the configless pre-seed: with no
+// rotate section in any file, silent_swap defaults ON and the rest of the
+// [rotate] defaults are seeded blind (nil raw).
+func TestRotateConfiglessSilentSwapDefault(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", "")
+	res, err := config.Resolve("", t.TempDir(), t.TempDir())
+	require.NoError(t, err)
+	require.Equal(t, config.SourceConfigless, res.Source)
+	assert.True(t, res.Config.Rotate.SilentSwap, "D9: silent swap is on by default")
+	assert.Equal(t, 8, res.Config.Rotate.Slots, "configless still seeds every rotate default")
+	assert.Equal(t, 256, res.Config.Rotate.MaxConns)
+	assert.Equal(t, 3, res.Config.Rotate.MaxRetries)
+}
+
+// TestRotateTildeDataDirContainment pins the data-dir containment check
+// against unexpanded spellings: data_dir written with "~" and an artifact
+// path absolute under the expanded dir name the same location and must pass.
+func TestRotateTildeDataDirContainment(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	require.NotEmpty(t, home)
+
+	dir := filepath.Join(home, "assay-tilde-containment")
+	stateFile := filepath.Join(dir, "return-state.json")
+	body := "data_dir = \"~/assay-tilde-containment\"\n\n[rotate]\nenabled = false\n" +
+		fmt.Sprintf("state_file = %q\n", stateFile)
+	cfg := load(t, body)
+	assert.Equal(t, stateFile, cfg.Rotate.StateFile)
+}
+
 // TestRotateTriggerSilentSwapOptional pins the D9 tri-state at the trigger
 // level: absence is "inherit the global value" (nil), an explicit false is a
 // real override and must not collapse into the inherited default.
@@ -163,6 +244,7 @@ func TestRotateValidationMatrix(t *testing.T) {
 		{"http_port collides with internal_port", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 10812\n", "rotate.internal_port"},
 		{"http_port collides with internal_udp_port", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 10813\n", "rotate.internal_udp_port"},
 		{"http_port collides with core socks", "data_dir = \"d\"\n[core]\nsocks_port = 18080\n[rotate]\nenabled = true\nhttp_port = 18080\n", "core.socks_port"},
+		{"internal_port collides with a configured core socks_port", "data_dir = \"d\"\n[core]\nsocks_port = 10812\n[rotate]\nenabled = true\nhttp_port = 18080\n", "rotate.internal_port"},
 
 		// Bind and listener auth.
 		{"non-loopback bind without opt-in", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nbind = \"0.0.0.0\"\n", "rotate.allow_non_loopback"},
@@ -171,7 +253,9 @@ func TestRotateValidationMatrix(t *testing.T) {
 
 		// Slots and connection limits.
 		{"slots above the ceiling", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nslots = 65\n", "rotate.slots"},
+		{"explicit slots 0 is invalid, never re-defaulted", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nslots = 0\n", "rotate.slots"},
 		{"max_conns below slots", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nmax_conns = 4\n", "rotate.max_conns"},
+		{"explicit max_conns 0 is invalid, never re-defaulted", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nmax_conns = 0\n", "rotate.max_conns"},
 		{"max_conns above the ceiling", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nmax_conns = 4097\n", "rotate.max_conns"},
 		{"negative probe_max_parallel", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nprobe_max_parallel = -1\n", "rotate.probe_max_parallel"},
 
@@ -187,6 +271,7 @@ func TestRotateValidationMatrix(t *testing.T) {
 		{"empty city", rotateOn + "[rotate.pool]\ncities = [\"\"]\n", "rotate.pool.cities"},
 
 		// Timeouts.
+		{"explicit acquire_timeout 0 is invalid, never re-defaulted", rotateOn + "acquire_timeout = \"0s\"\n", "rotate.acquire_timeout"},
 		{"negative acquire_timeout", rotateOn + "acquire_timeout = \"-1s\"\n", "rotate.acquire_timeout"},
 		{"negative dial_timeout", rotateOn + "dial_timeout = \"-1s\"\n", "rotate.dial_timeout"},
 		{"negative handshake_timeout", rotateOn + "handshake_timeout = \"-1s\"\n", "rotate.handshake_timeout"},
@@ -495,8 +580,10 @@ func TestRotateStrictDecode(t *testing.T) {
 		body string
 		want string
 	}{
-		{"unknown rotate key", "data_dir = \"d\"\n[rotate]\nenabled = false\nbogus_key = 1\n", "bogus_key"},
-		{"unknown pool key", "data_dir = \"d\"\n[rotate.pool]\nservice = \"all\"\nbogus_key = 1\n", "bogus_key"},
+		{"unknown rotate key", "data_dir = \"d\"\n[rotate]\nenabled = false\nbogus_key = 1\n", "rotate.bogus_key"},
+		{"unknown pool key", "data_dir = \"d\"\n[rotate.pool]\nservice = \"all\"\nbogus_key = 1\n", "rotate.pool.bogus_key"},
+		{"unknown quic key", "data_dir = \"d\"\n[rotate.quic]\nbogus_key = 1\n", "rotate.quic.bogus_key"},
+		{"unknown control key", "data_dir = \"d\"\n[rotate.control]\nbogus_key = 1\n", "rotate.control.bogus_key"},
 		{"unknown trigger key", "data_dir = \"d\"\n[[rotate.trigger]]\nname = \"t\"\nwat = 1\n", "wat"},
 		{"unknown predicate key", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nintercept = true\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ { status_in = [429], zzz = 1 } ]\n", "zzz"},
 		{"removed replay_methods", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_methods = [\"GET\"]\n", "replay_methods"},
@@ -533,6 +620,19 @@ url = "https://example.com/quota"
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "rotate.return_policy[0].extract.scope")
 	})
+}
+
+// TestRotateStrictDecodeHidesSource pins §17.2: a strict-decode failure names
+// the unknown key path and never echoes surrounding document lines, which may
+// carry passwords, Authorization headers or request bodies.
+func TestRotateStrictDecodeHidesSource(t *testing.T) {
+	body := "data_dir = \"d\"\n\n[rotate]\nenabled = false\n" +
+		"password = \"hunter2-secret\"\nbogus_key = 1\n"
+	_, err := config.Load(writeCfg(t, body))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rotate.bogus_key", "the error must name the key path")
+	assert.NotContains(t, err.Error(), "hunter2-secret", "the error must never echo document source")
+	assert.NotContains(t, err.Error(), "password", "no surrounding line may leak")
 }
 
 // TestRotateMimicryBuildGate pins the D20 build gate: the config layer
