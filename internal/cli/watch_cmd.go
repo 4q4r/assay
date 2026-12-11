@@ -547,7 +547,9 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 		// single-node job) — the probe stage is the longest legitimate
 		// in-wave beat gap.
 		stages.probe = func(c *cobra.Command, cc *config.Config) error {
-			return runProbe(c, cc, 0, opts.speedtest, beat, stages.cache)
+			// Same streaming gate as the one-shot maintain wave (design
+			// §4.7): the daemon streams only when activation is enabled.
+			return runProbeWith(c, cc, 0, opts.speedtest, beat, stages.cache, !opts.noActivate)
 		}
 		// Bind the daemon's stop channel to the post-activation health
 		// warm-up wait so SIGTERM interrupts the wait promptly without

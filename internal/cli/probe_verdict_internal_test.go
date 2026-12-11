@@ -547,7 +547,7 @@ func TestFlushClassifierPreservesFreshPassBesideCarriedFailure(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetOut(&bytes.Buffer{})
 	clf := geo.NewClassifier(geo.ClassifyInput{DataDir: f.p.dataDir})
-	flushClassifier(clf, cmd, f.p, nodes, now, nil, results)
+	flushClassifier(clf, cmd, nodes, now, 0, nil, results)
 	records, err := store.ReadGeo(f.p.geoBase)
 	require.NoError(t, err)
 	require.Len(t, records, 1)

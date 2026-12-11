@@ -35,6 +35,7 @@ import (
 	"assay/internal/render"
 	"assay/internal/stats"
 	"assay/internal/store"
+	"assay/internal/stream"
 	"assay/internal/timeoutcal"
 	"assay/internal/ui"
 
@@ -869,17 +870,17 @@ func classifierFor(cfg *config.Config, p paths, progress io.Writer) *geo.Classif
 // flush REWRITES geo-base outside the wave cache's Set discipline, so the
 // cache's geo entry is invalidated: later consumers re-read the written
 // file (audit F1 write-invalidation contract).
+//
+// wave is read ONCE by runProbeWith and shared with the streaming coordinator
+// (design §4.7): BuildRecord's wave-stamped bookkeeping and this Flush must
+// see the same sequence, so neither side re-reads the store.
 func flushClassifier(
-	clf *geo.Classifier, cmd *cobra.Command, p paths, nodes []*model.Node, started time.Time, r *waveRecordCache,
+	clf *geo.Classifier, cmd *cobra.Command, nodes []*model.Node, started time.Time, wave uint64, r *waveRecordCache,
 	results []store.ProbeResult,
 ) {
 	probeByKey := make(map[string]store.ProbeResult, len(results))
 	for _, result := range results {
 		probeByKey[result.Key] = result
-	}
-	wave := uint64(0)
-	if ws, werr := store.ReadWaveState(p.waveState); werr == nil {
-		wave = ws.CurrentWaveSeq
 	}
 	if _, _, ferr := clf.Flush(cmd.OutOrStdout(), nodes, probeByKey, wave, started); ferr != nil {
 		outf(cmd.OutOrStdout(), "ERROR: classification flush failed: %v\n", ferr)
@@ -888,13 +889,97 @@ func flushClassifier(
 	r.InvalidateGeo()
 }
 
+// streamingSession is the CLI's narrow view of the stream coordinator — the
+// three methods T5 wires (design §4.7). Production is *stream.Session; the
+// §8.5 wiring tests inject a fake so they touch no core and no temp instance.
+type streamingSession interface {
+	OnSettle(node *model.Node, result store.ProbeResult)
+	OnReport(node *model.Node, report geo.NodeReport)
+	Close()
+}
+
+// streamOpen is the stream.Open seam: production is the real coordinator; the
+// §8.5 wiring tests swap it to pin the disabled/wiring paths hermetically.
+var streamOpen = func(cfg stream.Config) (streamingSession, error) {
+	sess, err := stream.Open(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// probeRunStage is the probe-engine entry seam: the §8.5 wiring tests drive
+// the probe stage with a fake verdict producer instead of spawning temp cores
+// on the production port band.
+var probeRunStage = probe.RunWithBatchFactory
+
+// openStreamingSession requests the wave's streaming coordinator. It returns
+// nil — never an error — whenever streaming is unavailable: classification is
+// off, the probe journal cannot be read, or stream.Open refuses the live
+// config. Each failure prints exactly one loud line; the wave continues and
+// the tail stays authoritative (design §4.7). On success the classifier
+// report sink and the probe settle seam are wired to the session.
+//
+//nolint:ireturn // the narrow seam interface is the contract the wiring tests fake
+func openStreamingSession(
+	cmd *cobra.Command, cfg *config.Config, p paths, nodes []*model.Node,
+	ka map[string]store.KnownAliveRecord, waveSeq uint64, clf *geo.Classifier, opts *probe.Options,
+) streamingSession {
+	if clf == nil {
+		return nil
+	}
+	latest, err := store.LatestProbeByKey(p.probeResults)
+	if err != nil {
+		outf(cmd.OutOrStdout(), "streaming: disabled — read probe journal: %v; nodes go live at the wave tail\n", err)
+		return nil
+	}
+	sess, err := streamOpen(stream.Config{
+		Cfg:           cfg,
+		Nodes:         nodes,
+		Latest:        latest,
+		KnownAlive:    ka,
+		LivePath:      ownLivePath(p),
+		SelectionPath: p.selection,
+		GeoBasePath:   p.geoBase,
+		WorkDir:       p.workDir,
+		WaveSeq:       waveSeq,
+		Render:        ownRenderKnobs(cfg),
+		Routes:        toRenderRoutes(cfg.Render.PoolRoutes),
+		Client:        hotapply.NewClient(coreXrayBin(cfg), cfg.Core.APIPort),
+		Out:           cmd.OutOrStdout(),
+		Now:           time.Now().UTC(),
+	})
+	if err != nil {
+		outf(cmd.OutOrStdout(), "streaming: disabled — %v; nodes go live at the wave tail\n", err)
+		return nil
+	}
+	clf.SetReportSink(sess.OnReport)
+	opts.Settle = sess.OnSettle
+	return sess
+}
+
 // runProbe runs the probe stage. heartbeat feeds the daemon's self-watchdog
 // per completed probe batch / single-node job (ADDENDUM §1; nil on one-shot
-// CLI runs).
+// CLI runs). It is the non-streaming entry: standalone `assay probe` and the
+// existing tests keep this exact signature and behavior; the maintain/watch
+// waves call runProbeWith with streaming requested.
 //
-//nolint:cyclop // runProbe orchestrates the whole probe stage (probe + merged classification)
+//nolint:unparam // heartbeat is part of the fixed stage signature (design §4.7)
 func runProbe(
 	cmd *cobra.Command, cfg *config.Config, limit int, speedtest bool, heartbeat func(), r *waveRecordCache,
+) error {
+	return runProbeWith(cmd, cfg, limit, speedtest, heartbeat, r, false)
+}
+
+// runProbeWith is runProbe plus the streaming request. streaming=true is
+// passed only by the maintain/watch probe stages and only when activation is
+// enabled (--no-activate suppresses streaming: its "live config not touched"
+// promise, design §4.7/§9).
+//
+//nolint:cyclop,gocognit // runProbeWith orchestrates the whole probe stage
+func runProbeWith(
+	cmd *cobra.Command, cfg *config.Config, limit int, speedtest bool, heartbeat func(), r *waveRecordCache,
+	streaming bool,
 ) error {
 	classifyStart := time.Now()
 	p := newPaths(cfg)
@@ -902,6 +987,14 @@ func runProbe(
 	defer func() { _ = os.RemoveAll(p.workDir) }()
 	// Increment the global wave sequence (run-count liveness).
 	_, _ = store.IncrementWaveState(p.waveState)
+	// The incremented sequence is the wave identity every artifact of this run
+	// stamps. Read it ONCE and share it: the streaming coordinator's
+	// BuildRecord bookkeeping and the deferred classifier flush must agree
+	// exactly (design §4.7), so neither side re-reads the store later.
+	waveSeq := uint64(0)
+	if ws, werr := store.ReadWaveState(p.waveState); werr == nil {
+		waveSeq = ws.CurrentWaveSeq
+	}
 	// Apply calibrated timeout from previous wave, if enabled.
 	if cfg.Probe.CalibrationEnabled {
 		if st, err := timeoutcal.Load(p.dataDir); err == nil {
@@ -966,12 +1059,41 @@ func runProbe(
 	if clf != nil {
 		opts.Classifier = clf.ClassifyNode
 	}
-	results, err := probe.RunWithBatchFactory(context.Background(), nodes, factory, batchFactory, opts, p.probeResults)
+	// Streaming activation (design §3–§7, T5): the maintain/watch probe stage
+	// optionally streams each final verdict into the running core. The whole
+	// feature is inert unless the caller asked for it and classification is
+	// enabled; a nil session is never an error path — the wave always
+	// continues and the tail (select → render → activate) stays authoritative.
+	//
+	// Writer doctrine (design §3.5, §7): during the probe stage the stream
+	// coordinator is the ONLY writer of live.json and selection.json, and it
+	// writes them in one serialized transaction (core verified → live.json →
+	// selection.json). The tail's runSelect then overwrites selection.json as
+	// the canonical re-rank and the activate stage owns live.json from the
+	// candidate; no other code writes either file. Both writers are
+	// wave-serialized: the coordinator is closed before this stage returns.
+	var sess streamingSession
+	if streaming {
+		sess = openStreamingSession(cmd, cfg, p, nodes, ka, waveSeq, clf, &opts)
+		if sess != nil {
+			// Safety net: Close is idempotent. The explicit Close after the
+			// probe return below runs first (design §4.7 ordering).
+			defer sess.Close()
+		}
+	}
+	results, err := probeRunStage(context.Background(), nodes, factory, batchFactory, opts, p.probeResults)
+	if sess != nil {
+		// Final apply cycle + one summary line BEFORE the durable stores:
+		// streamed live.json/selection.json land before the known-alive/
+		// journal updates and before the deferred classifier flush (design
+		// §4.7 ordering).
+		sess.Close()
+	}
 	if err != nil {
 		return err
 	}
 	if clf != nil {
-		defer flushClassifier(clf, cmd, p, nodes, classifyStart, r, results)
+		defer flushClassifier(clf, cmd, nodes, classifyStart, waveSeq, r, results)
 	}
 	// probe.Run rewrote the probe journal inside the store layer
 	// (AppendProbeResults): any journal entry the wave cached before the
@@ -1148,10 +1270,18 @@ func runSelect(cmd *cobra.Command, cfg *config.Config, r *waveRecordCache) error
 		ka = map[string]store.KnownAliveRecord{}
 	}
 	sel := rank.Select(nodes, geoRecs, probeByKey, cfg.Select, cfg.Geo.TTL.Duration, ka)
-	// Authoritative point of the selection-store sync fix: selection.json has
-	// exactly ONE writer — this stage — and rank only emits keys present in
-	// the store it was handed, so after this write every selected key exists
-	// in the store. The PRIOR manifest may still reference keys the store
+	// selection.json writer doctrine (design §3.5/§3.6): the file has exactly
+	// TWO wave-serialized writers — the streaming coordinator during the probe
+	// stage (in the same transaction as live.json) and THIS stage at the wave
+	// tail. The tail runs after the probe stage closed the coordinator and is
+	// the FINAL authority: this rank.Select overwrites the streamed manifest,
+	// so a streamed node the canonical rules do not admit disappears here. No
+	// other code writes selection.json.
+	//
+	// Authoritative point of the selection-store sync fix: this stage writes
+	// after rank, and rank only emits keys present in the store it was handed,
+	// so after this write every selected key exists in the store. The PRIOR
+	// manifest may still reference keys the store
 	// dropped (a wave rewrote the filtered set and aborted before this
 	// re-rank — probe/prune failure or the shutdown checkpoint; production
 	// evidence 2026-11-18): each such key is named loud here, so the healing
@@ -1279,6 +1409,13 @@ func runRender(cmd *cobra.Command, cfg *config.Config, r *waveRecordCache) error
 // ownLivePath is the core's live config artifact (S4: the fixed
 // <data>/rendered/live.json — the file the core manager spawns, restarts
 // and rolls back).
+//
+// live.json writer doctrine (design §3.5/§7): two wave-serialized writers —
+// the streaming coordinator during the probe stage (core apply verified, then
+// one atomic write in the same transaction as selection.json) and the
+// activate stage at the wave tail (candidate gate → dated backup →
+// atomicReplace → core restart). runRenderOwnTarget writes candidate.json and
+// never live.json for a non-empty selection. No other code writes live.json.
 func ownLivePath(p paths) string {
 	return filepath.Join(p.dataDir, "rendered", "live.json")
 }
@@ -1547,7 +1684,10 @@ func defaultMaintainStages(opts maintainOptions, mgr *core.Manager) *maintainSta
 		parse:  runParse,
 		filter: func(c *cobra.Command, cfg *config.Config) error { return runFilter(c, cfg, 0) },
 		probe: func(c *cobra.Command, cfg *config.Config) error {
-			return runProbe(c, cfg, 0, opts.speedtest, nil, cache)
+			// The wave's probe stage requests streaming exactly when the wave
+			// is allowed to touch the live config (design §4.7/§9):
+			// --no-activate keeps its "live config not touched" promise.
+			return runProbeWith(c, cfg, 0, opts.speedtest, nil, cache, !opts.noActivate)
 		},
 		pluginStatsEnrich: func(c *cobra.Command, cc *config.Config) error {
 			return runPluginStatsEnrichment(c, cc, waveReg, cache)
