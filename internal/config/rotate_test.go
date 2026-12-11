@@ -184,6 +184,40 @@ func TestRotateTildeDataDirContainment(t *testing.T) {
 	assert.Equal(t, stateFile, cfg.Rotate.StateFile)
 }
 
+// TestRotateTildeDataDirEmptyControlDefaults pins the Windows shape of the
+// seeded control paths without depending on the runner OS: the defaults are
+// built with filepath.Join on the raw "~" spelling, so on Windows they carry
+// the native separator after the tilde ("~\assay-tilde-containment\rotate\
+// control.sock"), which ExpandHome must expand exactly like "~/". The
+// forward-slash data_dir is the spelling the CI failure came from; the
+// native-separator one pins the expansion branch itself. §11.1 spells both
+// control paths as "".
+func TestRotateTildeDataDirEmptyControlDefaults(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	require.NotEmpty(t, home)
+
+	dir := filepath.Join(home, "assay-tilde-containment")
+	cases := []struct {
+		name    string
+		dataDir string
+	}{
+		{"data_dir with the native separator", "~" + string(filepath.Separator) + "assay-tilde-containment"},
+		{"data_dir with the forward slash", "~/assay-tilde-containment"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf("data_dir = %q\n\n[rotate]\nenabled = false\n\n"+
+				"[rotate.control]\nsocket = \"\"\ntoken_file = \"\"\n", tc.dataDir)
+			cfg := load(t, body)
+			assert.Equal(t, filepath.Join(dir, "rotate", "control.sock"),
+				config.ExpandHome(cfg.Rotate.Control.Socket))
+			assert.Equal(t, filepath.Join(dir, "rotate", "control.token"),
+				config.ExpandHome(cfg.Rotate.Control.TokenFile))
+		})
+	}
+}
+
 // TestRotateDocumentedEmptyPathDefaults pins the §11.1 annotated example: it
 // spells state_file, [rotate.control] socket and token_file as empty strings
 // commented "default <data>/rotate/...", so an empty value means "use the

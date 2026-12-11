@@ -2028,9 +2028,14 @@ func detectTotalRAMMB() int {
 	return 4096
 }
 
-// ExpandHome replaces a leading ~ with the user home directory.
+// ExpandHome replaces a leading ~ with the user home directory. Both the
+// "~/" spelling and the native-separator spelling ("~\\..." on Windows) are
+// recognized: a default built with filepath.Join("~/data", ...) carries the
+// platform separator after the tilde, and a path left unexpanded because of
+// that would fail every containment check that compares it with the expanded
+// data dir.
 func ExpandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
 		home, err := os.UserHomeDir()
 		if err == nil {
 			return filepath.Join(home, strings.TrimPrefix(p, "~"))
