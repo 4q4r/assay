@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,12 +20,8 @@ import (
 	"assay/internal/config"
 )
 
-// exprPtr returns a pointer to value; the RawExpr grammar distinguishes an
-// absent key (nil) from an explicit zero value.
-func exprPtr[T any](value T) *T {
-	return &value
-}
-
+// exprDuration makes a session_age_gt duration value; the RawExpr grammar
+// distinguishes an absent key (nil) from an explicit zero value.
 func exprDuration(value time.Duration) *config.Duration {
 	return &config.Duration{Duration: value}
 }
@@ -34,7 +31,7 @@ func exprStatus(status int) config.RawExpr {
 }
 
 func exprHeaderEquals(name, value string) config.RawExpr {
-	return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueEquals: exprPtr(value)}}
+	return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueEquals: new(value)}}
 }
 
 func exprMustCompile(t *testing.T, raw config.RawExpr) *Expr {
@@ -52,11 +49,11 @@ func TestExprPrecedence(t *testing.T) {
 		{All: []config.RawExpr{
 			exprHeaderEquals("X-Rate-Limited", "1"),
 			{Any: []config.RawExpr{
-				{TTFBMSGT: exprPtr(3000)},
-				{TotalMSGT: exprPtr(10000)},
+				{TTFBMSGT: new(3000)},
+				{TotalMSGT: new(10000)},
 			}},
 		}},
-		{Not: &config.RawExpr{BodyContains: exprPtr("captcha")}},
+		{Not: &config.RawExpr{BodyContains: new("captcha")}},
 	}}
 	expr := exprMustCompile(t, raw)
 
@@ -166,7 +163,7 @@ func TestExprShortCircuitAll(t *testing.T) {
 		exprStatus(200),
 		{Any: []config.RawExpr{
 			exprStatus(500),
-			{RequestsGT: exprPtr(0)},
+			{RequestsGT: new(0)},
 		}},
 	}})
 
@@ -248,7 +245,7 @@ func TestExprDepthAndSizeLimits(t *testing.T) {
 
 	t.Run("depth eight accepted", func(t *testing.T) {
 		raw := exprStatus(200)
-		for i := 0; i < exprMaxDepth-1; i++ {
+		for range exprMaxDepth - 1 {
 			inner := raw
 			raw = config.RawExpr{Not: &inner}
 		}
@@ -259,7 +256,7 @@ func TestExprDepthAndSizeLimits(t *testing.T) {
 
 	t.Run("depth nine rejected", func(t *testing.T) {
 		raw := exprStatus(200)
-		for i := 0; i < exprMaxDepth; i++ {
+		for range exprMaxDepth {
 			inner := raw
 			raw = config.RawExpr{Not: &inner}
 		}
@@ -283,7 +280,7 @@ func TestExprInvalidShapeRejected(t *testing.T) {
 		},
 		{
 			name: "two operators",
-			raw:  config.RawExpr{StatusIn: []int{200}, RequestsGT: exprPtr(1)},
+			raw:  config.RawExpr{StatusIn: []int{200}, RequestsGT: new(1)},
 			want: "node must carry exactly one operator or predicate, got 2",
 		},
 		{
@@ -295,19 +292,19 @@ func TestExprInvalidShapeRejected(t *testing.T) {
 			name: "header with two modes",
 			raw: config.RawExpr{Header: &config.PredicateConfig{
 				Name:        "X-Test",
-				ValueEquals: exprPtr("1"),
-				Present:     exprPtr(true),
+				ValueEquals: new("1"),
+				Present:     new(true),
 			}},
 			want: "must carry exactly one of value_equals, value_matches, present",
 		},
 		{
 			name: "header with an empty name",
-			raw:  config.RawExpr{Header: &config.PredicateConfig{ValueEquals: exprPtr("1")}},
+			raw:  config.RawExpr{Header: &config.PredicateConfig{ValueEquals: new("1")}},
 			want: "header.name must be non-empty",
 		},
 		{
 			name: "cookie with an empty name",
-			raw:  config.RawExpr{Cookie: &config.PredicateConfig{Present: exprPtr(true)}},
+			raw:  config.RawExpr{Cookie: &config.PredicateConfig{Present: new(true)}},
 			want: "cookie.name must be non-empty",
 		},
 		{
@@ -327,12 +324,12 @@ func TestExprInvalidShapeRejected(t *testing.T) {
 		},
 		{
 			name: "ttfb not positive",
-			raw:  config.RawExpr{TTFBMSGT: exprPtr(0)},
+			raw:  config.RawExpr{TTFBMSGT: new(0)},
 			want: "ttfb_ms_gt must be > 0",
 		},
 		{
 			name: "total not positive",
-			raw:  config.RawExpr{TotalMSGT: exprPtr(-1)},
+			raw:  config.RawExpr{TotalMSGT: new(-1)},
 			want: "total_ms_gt must be > 0",
 		},
 		{
@@ -342,7 +339,7 @@ func TestExprInvalidShapeRejected(t *testing.T) {
 		},
 		{
 			name: "negative requests",
-			raw:  config.RawExpr{RequestsGT: exprPtr(-1)},
+			raw:  config.RawExpr{RequestsGT: new(-1)},
 			want: "requests_gt must be >= 0",
 		},
 		{
@@ -387,31 +384,31 @@ func TestExprBadRE2Rejected(t *testing.T) {
 			name: "invalid header value_matches",
 			raw: config.RawExpr{Header: &config.PredicateConfig{
 				Name:         "X-Test",
-				ValueMatches: exprPtr("("),
+				ValueMatches: new("("),
 			}},
 			want: "when.header.value_matches: invalid RE2 pattern",
 		},
 		{
 			name: "invalid body_matches",
-			raw:  config.RawExpr{BodyMatches: exprPtr("[")},
+			raw:  config.RawExpr{BodyMatches: new("[")},
 			want: "when.body_matches: invalid RE2 pattern",
 		},
 		{
 			name: "oversized header value_matches",
 			raw: config.RawExpr{Header: &config.PredicateConfig{
 				Name:         "X-Test",
-				ValueMatches: exprPtr(strings.Repeat("a", exprMaxRegexBytes+1)),
+				ValueMatches: new(strings.Repeat("a", exprMaxRegexBytes+1)),
 			}},
 			want: "value_matches must be <= 1024 bytes",
 		},
 		{
 			name: "oversized body_matches",
-			raw:  config.RawExpr{BodyMatches: exprPtr(strings.Repeat("a", exprMaxRegexBytes+1))},
+			raw:  config.RawExpr{BodyMatches: new(strings.Repeat("a", exprMaxRegexBytes+1))},
 			want: "body_matches must be <= 1024 bytes",
 		},
 		{
 			name: "oversized body_contains",
-			raw:  config.RawExpr{BodyContains: exprPtr(strings.Repeat("a", exprMaxBodyLiteral+1))},
+			raw:  config.RawExpr{BodyContains: new(strings.Repeat("a", exprMaxBodyLiteral+1))},
 			want: "body_contains must be <= 4096 bytes",
 		},
 	}
@@ -428,7 +425,7 @@ func TestExprBadRE2Rejected(t *testing.T) {
 func TestExprHeaderCaseInsensitive(t *testing.T) {
 	equal := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
 		Name:        "x-rate-limited",
-		ValueEquals: exprPtr("1"),
+		ValueEquals: new("1"),
 	}})
 	cases := []struct {
 		name    string
@@ -476,7 +473,7 @@ func TestExprHeaderCaseInsensitive(t *testing.T) {
 
 	matches := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
 		Name:         "X-Rate-Limited",
-		ValueMatches: exprPtr("^lim"),
+		ValueMatches: new("^lim"),
 	}})
 	if !matches.Eval(Facts{Headers: http.Header{"x-rate-limited": {"limited-by-upstream"}}}) {
 		t.Fatal("value_matches did not match a non-canonical header key")
@@ -484,7 +481,7 @@ func TestExprHeaderCaseInsensitive(t *testing.T) {
 
 	present := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
 		Name:    "X-Rate-Limited",
-		Present: exprPtr(true),
+		Present: new(true),
 	}})
 	if !present.Eval(Facts{Headers: http.Header{"x-rate-limited": {"anything"}}}) {
 		t.Fatal("present did not find a non-canonical header key")
@@ -495,13 +492,75 @@ func TestExprHeaderCaseInsensitive(t *testing.T) {
 
 	absent := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
 		Name:    "X-Rate-Limited",
-		Present: exprPtr(false),
+		Present: new(false),
 	}})
 	if absent.Eval(Facts{Headers: http.Header{"x-rate-limited": {"anything"}}}) {
 		t.Fatal("present = false matched an existing header")
 	}
 	if !absent.Eval(Facts{}) {
 		t.Fatal("present = false did not match a missing header")
+	}
+}
+
+// TestExprHeaderCaseVariantDeterminism is the regression for the review
+// finding: evaluation used to stop at the first map-iterated equal-fold key,
+// so the same header set could match or not match depending on Go's
+// randomized map order.
+func TestExprHeaderCaseVariantDeterminism(t *testing.T) {
+	scenarios := []struct {
+		name    string
+		headers http.Header
+	}{
+		{
+			name: "two non-canonical variants",
+			headers: http.Header{
+				"x-test": {"0"},
+				"X-TEST": {"1"},
+			},
+		},
+		{
+			name: "canonical key loses to a variant",
+			headers: http.Header{
+				"X-Test": {"0"},
+				"x-test": {"1"},
+			},
+		},
+	}
+	equalsOne := exprMustCompile(t, exprHeaderEquals("X-Test", "1"))
+	equalsMissing := exprMustCompile(t, exprHeaderEquals("X-Test", "2"))
+	matches := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
+		Name:         "X-Test",
+		ValueMatches: new("^1$"),
+	}})
+	present := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
+		Name:    "X-Test",
+		Present: new(true),
+	}})
+	absent := exprMustCompile(t, config.RawExpr{Header: &config.PredicateConfig{
+		Name:    "X-Test",
+		Present: new(false),
+	}})
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			for range 20 {
+				facts := Facts{Headers: scenario.headers}
+				if !equalsOne.Eval(facts) {
+					t.Fatal("value_equals depended on map iteration order")
+				}
+				if !matches.Eval(facts) {
+					t.Fatal("value_matches depended on map iteration order")
+				}
+				if !present.Eval(facts) {
+					t.Fatal("present depended on map iteration order")
+				}
+				if absent.Eval(facts) {
+					t.Fatal("present = false matched an existing equal-fold header")
+				}
+				if equalsMissing.Eval(facts) {
+					t.Fatal("value_equals matched a value no equal-fold variant carries")
+				}
+			}
+		})
 	}
 }
 
@@ -519,7 +578,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 
 	equals := exprMustCompile(t, config.RawExpr{Cookie: &config.PredicateConfig{
 		Name:        "sid",
-		ValueEquals: exprPtr("second"),
+		ValueEquals: new("second"),
 	}})
 	if !equals.Eval(facts) {
 		t.Fatal("cookie value_equals did not match the second Set-Cookie with the same name")
@@ -527,7 +586,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 
 	matches := exprMustCompile(t, config.RawExpr{Cookie: &config.PredicateConfig{
 		Name:         "sid",
-		ValueMatches: exprPtr("^sec"),
+		ValueMatches: new("^sec"),
 	}})
 	if !matches.Eval(facts) {
 		t.Fatal("cookie value_matches did not match the second Set-Cookie with the same name")
@@ -535,7 +594,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 
 	caseSensitive := exprMustCompile(t, config.RawExpr{Cookie: &config.PredicateConfig{
 		Name:        "SID",
-		ValueEquals: exprPtr("second"),
+		ValueEquals: new("second"),
 	}})
 	if caseSensitive.Eval(facts) {
 		t.Fatal("cookie names must be case-sensitive")
@@ -543,7 +602,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 
 	present := exprMustCompile(t, config.RawExpr{Cookie: &config.PredicateConfig{
 		Name:    "theme",
-		Present: exprPtr(true),
+		Present: new(true),
 	}})
 	if !present.Eval(facts) {
 		t.Fatal("cookie present did not find theme")
@@ -551,7 +610,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 
 	absent := exprMustCompile(t, config.RawExpr{Cookie: &config.PredicateConfig{
 		Name:    "theme",
-		Present: exprPtr(false),
+		Present: new(false),
 	}})
 	if absent.Eval(facts) {
 		t.Fatal("cookie present = false matched an existing cookie")
@@ -564,7 +623,7 @@ func TestExprMultipleSetCookie(t *testing.T) {
 }
 
 func TestExprBodyPrefixBoundary(t *testing.T) {
-	contains := exprMustCompile(t, config.RawExpr{BodyContains: exprPtr("world")})
+	contains := exprMustCompile(t, config.RawExpr{BodyContains: new("world")})
 	if !contains.Eval(Facts{BodyPrefix: []byte("hello world")}) {
 		t.Fatal("body_contains did not match inside the prefix")
 	}
@@ -575,7 +634,7 @@ func TestExprBodyPrefixBoundary(t *testing.T) {
 		t.Fatal("body_contains matched an empty prefix")
 	}
 
-	matches := exprMustCompile(t, config.RawExpr{BodyMatches: exprPtr("world$")})
+	matches := exprMustCompile(t, config.RawExpr{BodyMatches: new("world$")})
 	if !matches.Eval(Facts{BodyPrefix: []byte("hello world")}) {
 		t.Fatal("body_matches did not match the prefix end")
 	}
@@ -583,17 +642,17 @@ func TestExprBodyPrefixBoundary(t *testing.T) {
 		t.Fatal("body_matches matched beyond the truncated prefix")
 	}
 
-	anchored := exprMustCompile(t, config.RawExpr{BodyMatches: exprPtr("^hello")})
+	anchored := exprMustCompile(t, config.RawExpr{BodyMatches: new("^hello")})
 	if !anchored.Eval(Facts{BodyPrefix: []byte("hello wor")}) {
 		t.Fatal("body_matches did not match the prefix start")
 	}
 
-	straddle := exprMustCompile(t, config.RawExpr{BodyContains: exprPtr("lo wor")})
+	straddle := exprMustCompile(t, config.RawExpr{BodyContains: new("lo wor")})
 	if !straddle.Eval(Facts{BodyPrefix: []byte("hello wor")}) {
 		t.Fatal("body_contains did not match a literal that fits the prefix")
 	}
 
-	empty := exprMustCompile(t, config.RawExpr{BodyContains: exprPtr("")})
+	empty := exprMustCompile(t, config.RawExpr{BodyContains: new("")})
 	if !empty.Eval(Facts{}) {
 		t.Fatal("an empty body_contains literal must match an empty prefix")
 	}
@@ -618,7 +677,7 @@ func TestExprZeroAllocs(t *testing.T) {
 			name: "header value_equals",
 			raw: config.RawExpr{Header: &config.PredicateConfig{
 				Name:        "X-Rate-Limited",
-				ValueEquals: exprPtr("1"),
+				ValueEquals: new("1"),
 			}},
 			facts: Facts{Headers: http.Header{"X-Rate-Limited": {"1"}}},
 		},
@@ -626,7 +685,7 @@ func TestExprZeroAllocs(t *testing.T) {
 			name: "cookie value_equals",
 			raw: config.RawExpr{Cookie: &config.PredicateConfig{
 				Name:        "sid",
-				ValueEquals: exprPtr("abc"),
+				ValueEquals: new("abc"),
 			}},
 			facts: Facts{Cookies: []*http.Cookie{{Name: "sid", Value: "abc"}}},
 		},
@@ -649,7 +708,7 @@ func TestExprZeroAllocs(t *testing.T) {
 }
 
 func TestExprRuntimePredicates(t *testing.T) {
-	ttfb := exprMustCompile(t, config.RawExpr{TTFBMSGT: exprPtr(100)})
+	ttfb := exprMustCompile(t, config.RawExpr{TTFBMSGT: new(100)})
 	if ttfb.Eval(Facts{TTFB: 100 * time.Millisecond}) {
 		t.Fatal("ttfb_ms_gt matched an equal duration")
 	}
@@ -657,7 +716,7 @@ func TestExprRuntimePredicates(t *testing.T) {
 		t.Fatal("ttfb_ms_gt did not match a greater duration")
 	}
 
-	total := exprMustCompile(t, config.RawExpr{TotalMSGT: exprPtr(50)})
+	total := exprMustCompile(t, config.RawExpr{TotalMSGT: new(50)})
 	if total.Eval(Facts{Total: 50 * time.Millisecond}) {
 		t.Fatal("total_ms_gt matched an equal duration")
 	}
@@ -681,12 +740,51 @@ func TestExprRuntimePredicates(t *testing.T) {
 		t.Fatal("session_age_gt = 0 did not match a positive age")
 	}
 
-	requests := exprMustCompile(t, config.RawExpr{RequestsGT: exprPtr(3)})
+	requests := exprMustCompile(t, config.RawExpr{RequestsGT: new(3)})
 	if requests.Eval(Facts{Requests: 3}) {
 		t.Fatal("requests_gt matched an equal count")
 	}
 	if !requests.Eval(Facts{Requests: 4}) {
 		t.Fatal("requests_gt did not match a greater count")
+	}
+}
+
+// TestExprMillisecondsBoundary pins the cap shared with the config validator:
+// the largest value whose millisecond conversion fits time.Duration compiles,
+// and one millisecond above it is rejected loudly.
+func TestExprMillisecondsBoundary(t *testing.T) {
+	// The cap exceeds math.MaxInt32 and the TOML layer cannot deliver it into
+	// an int on 32-bit hosts, so the boundary only exists on 64-bit builds.
+	if strconv.IntSize == 32 {
+		t.Skip("the millisecond cap exceeds the 32-bit int range")
+	}
+	atCap := exprMaxMilliseconds
+	aboveCap := int(atCap + 1)
+	shapes := []struct {
+		name  string
+		build func(value int) config.RawExpr
+	}{
+		{
+			name:  "ttfb_ms_gt",
+			build: func(value int) config.RawExpr { return config.RawExpr{TTFBMSGT: &value} },
+		},
+		{
+			name:  "total_ms_gt",
+			build: func(value int) config.RawExpr { return config.RawExpr{TotalMSGT: &value} },
+		},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name+" cap accepted", func(t *testing.T) {
+			if _, err := Compile(shape.build(int(atCap))); err != nil {
+				t.Fatalf("Compile() error = %v, want the cap accepted", err)
+			}
+		})
+		t.Run(shape.name+" cap plus one rejected", func(t *testing.T) {
+			_, err := Compile(shape.build(aboveCap))
+			if err == nil || !strings.Contains(err.Error(), "must be <= 9223372036854") {
+				t.Fatalf("Compile() error = %v, want the cap rejection", err)
+			}
+		})
 	}
 }
 
@@ -737,7 +835,21 @@ func TestExprTransportErrorClasses(t *testing.T) {
 			want: "tls",
 		},
 		{name: "tls alert", err: tls.AlertError(40), want: "tls"},
+		{
+			name: "tls certificate verification",
+			err:  &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}},
+			want: "tls",
+		},
 		{name: "x509 unknown authority", err: x509.UnknownAuthorityError{}, want: "tls"},
+		{name: "x509 hostname", err: x509.HostnameError{Host: "example.com"}, want: "tls"},
+		{name: "x509 certificate invalid", err: x509.CertificateInvalidError{Reason: x509.Expired}, want: "tls"},
+		{name: "x509 insecure algorithm", err: x509.InsecureAlgorithmError(x509.MD5WithRSA), want: "tls"},
+		{name: "x509 system roots", err: x509.SystemRootsError{}, want: "tls"},
+		{
+			name: "wrapped x509 hostname",
+			err:  fmt.Errorf("verify certificate: %w", x509.HostnameError{Host: "example.com"}),
+			want: "tls",
+		},
 		{name: "connection refused", err: syscall.ECONNREFUSED, want: "refused"},
 		{
 			name: "wrapped connection refused",
@@ -747,6 +859,8 @@ func TestExprTransportErrorClasses(t *testing.T) {
 		{name: "eof", err: io.EOF, want: "eof"},
 		{name: "unexpected eof", err: io.ErrUnexpectedEOF, want: "eof"},
 		{name: "wrapped eof", err: fmt.Errorf("read body: %w", io.EOF), want: "eof"},
+		{name: "tls text only", err: errors.New("tls: boom"), want: ""},
+		{name: "x509 text only", err: errors.New("x509: boom"), want: ""},
 		{name: "unknown", err: errors.New("boom"), want: ""},
 	}
 
@@ -772,23 +886,77 @@ func TestExprTransportErrorClasses(t *testing.T) {
 	}
 }
 
+// TestExprTransportClassPrecedence pins the classifier order
+// timeout > reset > tls > dns > refused > eof as ruling R24 states it.
+// errors.Join keeps both failures in one tree, so only precedence decides.
+func TestExprTransportClassPrecedence(t *testing.T) {
+	dnsFailure := &net.DNSError{Err: "no such host", Name: "example.com", IsNotFound: true}
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "timeout outranks reset",
+			err:  errors.Join(context.DeadlineExceeded, syscall.ECONNRESET),
+			want: "timeout",
+		},
+		{
+			name: "reset outranks tls",
+			err:  errors.Join(syscall.ECONNRESET, tls.AlertError(40)),
+			want: "reset",
+		},
+		{
+			name: "tls outranks dns",
+			err:  errors.Join(tls.AlertError(40), dnsFailure),
+			want: "tls",
+		},
+		{
+			name: "dns outranks refused",
+			err:  errors.Join(dnsFailure, syscall.ECONNREFUSED),
+			want: "dns",
+		},
+		{
+			name: "refused outranks eof",
+			err:  errors.Join(syscall.ECONNREFUSED, io.EOF),
+			want: "refused",
+		},
+		{
+			name: "unknown does not outrank eof",
+			err:  errors.Join(errors.New("boom"), io.EOF),
+			want: "eof",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := exprTransportClassName(classifyTransportError(testCase.err)); got != testCase.want {
+				t.Fatalf("classifyTransportError() = %q, want %q", got, testCase.want)
+			}
+			expr := exprMustCompile(t, config.RawExpr{TransportErrorIn: []string{testCase.want}})
+			if !expr.Eval(Facts{TransportErr: testCase.err}) {
+				t.Fatalf("%q expression did not match a joined error", testCase.want)
+			}
+		})
+	}
+}
+
 func TestExprFuzzNeverPanics(t *testing.T) {
 	raws := []config.RawExpr{
 		exprStatus(200),
 		exprHeaderEquals("X-Test", "1"),
-		{Header: &config.PredicateConfig{Name: "X-Test", ValueMatches: exprPtr("^1$")}},
-		{Cookie: &config.PredicateConfig{Name: "sid", ValueEquals: exprPtr("v")}},
-		{Cookie: &config.PredicateConfig{Name: "sid", Present: exprPtr(false)}},
-		{BodyContains: exprPtr("needle")},
-		{BodyMatches: exprPtr("(?i)needle")},
-		{TTFBMSGT: exprPtr(1)},
-		{TotalMSGT: exprPtr(1)},
+		{Header: &config.PredicateConfig{Name: "X-Test", ValueMatches: new("^1$")}},
+		{Cookie: &config.PredicateConfig{Name: "sid", ValueEquals: new("v")}},
+		{Cookie: &config.PredicateConfig{Name: "sid", Present: new(false)}},
+		{BodyContains: new("needle")},
+		{BodyMatches: new("(?i)needle")},
+		{TTFBMSGT: new(1)},
+		{TotalMSGT: new(1)},
 		{SessionAgeGT: exprDuration(time.Nanosecond)},
-		{RequestsGT: exprPtr(0)},
+		{RequestsGT: new(0)},
 		{TransportErrorIn: []string{"timeout", "reset", "tls", "dns", "refused", "eof"}},
 		{All: []config.RawExpr{exprStatus(200), exprHeaderEquals("X-Test", "1")}},
 		{Any: []config.RawExpr{exprStatus(200), exprHeaderEquals("X-Test", "1")}},
-		{Not: &config.RawExpr{BodyContains: exprPtr("needle")}},
+		{Not: &config.RawExpr{BodyContains: new("needle")}},
 	}
 	hostileFacts := []Facts{
 		{},
@@ -828,8 +996,8 @@ func FuzzExpr(f *testing.F) {
 	f.Add(uint8(11), "", "", "", 0, 0, 0, 0, uint8(7))
 	f.Add(uint8(12), "X-Test", "1", "needle", 200, 100, 200, 3, uint8(6))
 
-	f.Fuzz(func(t *testing.T, shape uint8, name, value, body string, status, milliseconds, ageMilliseconds, requests int, classSelector uint8) {
-		expr, err := Compile(exprFuzzRaw(shape, name, value, body, status, milliseconds, ageMilliseconds, requests, classSelector))
+	f.Fuzz(func(_ *testing.T, shape uint8, name, value, body string, status, milliseconds, ageMilliseconds, requests int, classSelector uint8) {
+		expr, err := Compile(exprFuzzRaw(shape, name, value, body, status, milliseconds, ageMilliseconds, requests))
 		if err != nil {
 			return
 		}
@@ -837,37 +1005,37 @@ func FuzzExpr(f *testing.F) {
 	})
 }
 
-func exprFuzzRaw(shape uint8, name, value, body string, status, milliseconds, ageMilliseconds, requests int, classSelector uint8) config.RawExpr {
+func exprFuzzRaw(shape uint8, name, value, body string, status, milliseconds, ageMilliseconds, requests int) config.RawExpr {
 	switch shape % 13 {
 	case 0:
 		return config.RawExpr{StatusIn: []int{status}}
 	case 1:
-		return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueEquals: exprPtr(value)}}
+		return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueEquals: new(value)}}
 	case 2:
-		return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueMatches: exprPtr(value)}}
+		return config.RawExpr{Header: &config.PredicateConfig{Name: name, ValueMatches: new(value)}}
 	case 3:
-		return config.RawExpr{Cookie: &config.PredicateConfig{Name: name, ValueEquals: exprPtr(value)}}
+		return config.RawExpr{Cookie: &config.PredicateConfig{Name: name, ValueEquals: new(value)}}
 	case 4:
-		return config.RawExpr{Cookie: &config.PredicateConfig{Name: name, Present: exprPtr(true)}}
+		return config.RawExpr{Cookie: &config.PredicateConfig{Name: name, Present: new(true)}}
 	case 5:
-		return config.RawExpr{BodyContains: exprPtr(body)}
+		return config.RawExpr{BodyContains: new(body)}
 	case 6:
-		return config.RawExpr{BodyMatches: exprPtr(body)}
+		return config.RawExpr{BodyMatches: new(body)}
 	case 7:
-		return config.RawExpr{TTFBMSGT: exprPtr(milliseconds)}
+		return config.RawExpr{TTFBMSGT: new(milliseconds)}
 	case 8:
-		return config.RawExpr{TotalMSGT: exprPtr(milliseconds)}
+		return config.RawExpr{TotalMSGT: new(milliseconds)}
 	case 9:
 		return config.RawExpr{SessionAgeGT: exprDuration(time.Duration(ageMilliseconds) * time.Millisecond)}
 	case 10:
-		return config.RawExpr{RequestsGT: exprPtr(requests)}
+		return config.RawExpr{RequestsGT: new(requests)}
 	case 11:
 		return config.RawExpr{Any: []config.RawExpr{
-			exprFuzzRaw(shape/2, name, value, body, status, milliseconds, ageMilliseconds, requests, classSelector),
-			exprFuzzRaw(shape/3, name, value, body, status, milliseconds, ageMilliseconds, requests, classSelector),
+			exprFuzzRaw(shape/2, name, value, body, status, milliseconds, ageMilliseconds, requests),
+			exprFuzzRaw(shape/3, name, value, body, status, milliseconds, ageMilliseconds, requests),
 		}}
 	default:
-		child := exprFuzzRaw(shape/2, name, value, body, status, milliseconds, ageMilliseconds, requests, classSelector)
+		child := exprFuzzRaw(shape/2, name, value, body, status, milliseconds, ageMilliseconds, requests)
 		return config.RawExpr{Not: &child}
 	}
 }

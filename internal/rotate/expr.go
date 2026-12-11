@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/textproto"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -44,6 +46,9 @@ const (
 	exprMaxBodyLiteral = 4 << 10
 	exprStatusMin      = 100
 	exprStatusMax      = 599
+	// exprMaxMilliseconds caps ms predicates at the largest value whose
+	// millisecond conversion still fits time.Duration without overflow.
+	exprMaxMilliseconds = int64(math.MaxInt64) / int64(time.Millisecond)
 )
 
 // Expr is one compiled trigger expression. It is immutable after Compile and
@@ -107,19 +112,9 @@ type exprNode struct {
 func (n *exprNode) eval(f *Facts) bool {
 	switch n.kind {
 	case exprAll:
-		for i := range n.children {
-			if !n.children[i].eval(f) {
-				return false
-			}
-		}
-		return true
+		return n.evalAll(f)
 	case exprAny:
-		for i := range n.children {
-			if n.children[i].eval(f) {
-				return true
-			}
-		}
-		return false
+		return n.evalAny(f)
 	case exprNot:
 		return !n.children[0].eval(f)
 	case exprStatusIn:
@@ -147,52 +142,108 @@ func (n *exprNode) eval(f *Facts) bool {
 	return false
 }
 
-// evalHeader looks the canonical header name up directly and falls back to an
-// equal-fold scan for non-canonical keys. Any value of a repeated header may
-// satisfy value_equals or value_matches.
-func (n *exprNode) evalHeader(f *Facts) bool {
-	values, ok := f.Headers[n.name]
-	if !ok {
-		for key, candidate := range f.Headers {
-			if strings.EqualFold(key, n.name) {
-				values, ok = candidate, true
-				break
-			}
+// evalAll applies the conjunction, stopping at the first false child.
+func (n *exprNode) evalAll(f *Facts) bool {
+	for i := range n.children {
+		if !n.children[i].eval(f) {
+			return false
 		}
 	}
-	switch n.mode {
-	case exprPresent:
-		return ok
-	case exprAbsent:
-		return !ok
-	case exprValueEquals:
-		if !ok {
-			return false
+	return true
+}
+
+// evalAny applies the disjunction, stopping at the first true child.
+func (n *exprNode) evalAny(f *Facts) bool {
+	for i := range n.children {
+		if n.children[i].eval(f) {
+			return true
 		}
-		if len(values) == 0 {
-			return n.value == ""
-		}
-		for _, value := range values {
-			if value == n.value {
-				return true
-			}
-		}
-		return false
-	case exprValueMatches:
-		if !ok {
-			return false
-		}
-		if len(values) == 0 {
-			return n.pattern.MatchString("")
-		}
-		for _, value := range values {
-			if n.pattern.MatchString(value) {
-				return true
-			}
-		}
-		return false
 	}
 	return false
+}
+
+// evalHeader applies the predicate across every case-insensitive spelling of
+// the header name. The canonical key is probed first; any other equal-fold key
+// is considered as well, so map iteration order never decides the outcome.
+func (n *exprNode) evalHeader(f *Facts) bool {
+	canonical, present := f.Headers[n.name]
+	switch n.mode {
+	case exprPresent:
+		return exprHeaderPresent(f.Headers, n.name, present)
+	case exprAbsent:
+		return !exprHeaderPresent(f.Headers, n.name, present)
+	case exprValueEquals:
+		return exprHeaderValueEquals(f.Headers, n.name, canonical, present, n.value)
+	case exprValueMatches:
+		return exprHeaderValueMatches(f.Headers, n.name, canonical, present, n.pattern)
+	}
+	return false
+}
+
+// exprHeaderPresent reports whether the canonical key or any equal-fold
+// variant exists. A key present with an empty value list still counts.
+func exprHeaderPresent(headers http.Header, name string, canonicalPresent bool) bool {
+	if canonicalPresent {
+		return true
+	}
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// exprHeaderValueEquals reports whether any value of any equal-fold variant
+// equals want. An existing header with no values behaves like one empty value.
+func exprHeaderValueEquals(
+	headers http.Header, name string, canonical []string, canonicalPresent bool, want string,
+) bool {
+	if canonicalPresent && exprHeaderValuesEqual(canonical, want) {
+		return true
+	}
+	for key, values := range headers {
+		if key == name || !strings.EqualFold(key, name) {
+			continue
+		}
+		if exprHeaderValuesEqual(values, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHeaderValuesEqual(values []string, want string) bool {
+	if len(values) == 0 {
+		return want == ""
+	}
+	return slices.Contains(values, want)
+}
+
+// exprHeaderValueMatches mirrors exprHeaderValueEquals for RE2 patterns. An
+// existing header with no values is matched against the empty string.
+func exprHeaderValueMatches(
+	headers http.Header, name string, canonical []string, canonicalPresent bool, pattern *regexp.Regexp,
+) bool {
+	if canonicalPresent && exprHeaderValuesMatch(canonical, pattern) {
+		return true
+	}
+	for key, values := range headers {
+		if key == name || !strings.EqualFold(key, name) {
+			continue
+		}
+		if exprHeaderValuesMatch(values, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHeaderValuesMatch(values []string, pattern *regexp.Regexp) bool {
+	if len(values) == 0 {
+		return pattern.MatchString("")
+	}
+	return slices.ContainsFunc(values, pattern.MatchString)
 }
 
 // evalCookie applies the predicate to every cookie with the exact,
@@ -224,6 +275,8 @@ func (n *exprNode) evalCookie(f *Facts) bool {
 		return false
 	case exprAbsent:
 		return !found
+	case exprValueEquals, exprValueMatches:
+		return false
 	}
 	return false
 }
@@ -248,37 +301,61 @@ func classifyTransportError(err error) exprTransportClass {
 	if err == nil {
 		return 0
 	}
-	var netErr net.Error
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
-		(errors.As(err, &netErr) && netErr.Timeout()) {
+	switch {
+	case exprIsTimeout(err):
 		return exprTransportTimeout
-	}
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+	case exprIsReset(err):
 		return exprTransportReset
+	case exprIsTLSError(err):
+		return exprTransportTLS
+	case exprIsDNSError(err):
+		return exprTransportDNS
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return exprTransportRefused
+	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+		return exprTransportEOF
 	}
+	return 0
+}
+
+func exprIsTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout())
+}
+
+func exprIsReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
+// exprIsTLSError recognizes only the typed TLS and X.509 failures. The set is
+// closed on purpose: an unknown error text must not become a TLS class, so
+// there is no string-prefix fallback.
+func exprIsTLSError(err error) bool {
+	return exprIsTLSProtocolError(err) || exprIsX509Error(err)
+}
+
+func exprIsTLSProtocolError(err error) bool {
 	var recordErr tls.RecordHeaderError
 	var alertErr tls.AlertError
 	var certErr *tls.CertificateVerificationError
+	return errors.As(err, &recordErr) || errors.As(err, &alertErr) || errors.As(err, &certErr)
+}
+
+func exprIsX509Error(err error) bool {
 	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &recordErr) || errors.As(err, &alertErr) ||
-		errors.As(err, &certErr) || errors.As(err, &unknownAuthority) {
-		return exprTransportTLS
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return exprTransportDNS
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
-		return exprTransportRefused
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return exprTransportEOF
-	}
-	message := err.Error()
-	if strings.HasPrefix(message, "tls:") || strings.HasPrefix(message, "x509:") {
-		return exprTransportTLS
-	}
-	return 0
+	var hostname x509.HostnameError
+	var invalidCertificate x509.CertificateInvalidError
+	var insecureAlgorithm x509.InsecureAlgorithmError
+	var systemRoots x509.SystemRootsError
+	return errors.As(err, &unknownAuthority) || errors.As(err, &hostname) ||
+		errors.As(err, &invalidCertificate) || errors.As(err, &insecureAlgorithm) ||
+		errors.As(err, &systemRoots)
+}
+
+func exprIsDNSError(err error) bool {
+	_, ok := errors.AsType[*net.DNSError](err)
+	return ok
 }
 
 // Compile turns a decoded config.RawExpr into an immutable evaluator. It
@@ -393,7 +470,9 @@ func compileStatusIn(path string, values []int) (exprNode, error) {
 	return exprNode{kind: exprStatusIn, status: statuses}, nil
 }
 
-func compileHTTPPredicate(kind exprKind, path string, predicate *config.PredicateConfig, header bool) (exprNode, error) {
+func compileHTTPPredicate(
+	kind exprKind, path string, predicate *config.PredicateConfig, header bool,
+) (exprNode, error) {
 	if predicate.Name == "" {
 		return exprNode{}, fmt.Errorf("%s.name must be non-empty", path)
 	}
@@ -466,6 +545,9 @@ func compileBodyMatches(path, pattern string) (exprNode, error) {
 func compileMilliseconds(kind exprKind, path string, value int) (exprNode, error) {
 	if value <= 0 {
 		return exprNode{}, fmt.Errorf("%s must be > 0", path)
+	}
+	if int64(value) > exprMaxMilliseconds {
+		return exprNode{}, fmt.Errorf("%s must be <= %d", path, exprMaxMilliseconds)
 	}
 	return exprNode{kind: kind, duration: time.Duration(value) * time.Millisecond}, nil
 }
