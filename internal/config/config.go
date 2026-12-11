@@ -7,15 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
 
+	"assay/internal/mimicry/capability"
 	"assay/internal/platform"
 )
 
@@ -845,6 +851,7 @@ type Config struct {
 	Maintain   MaintainConfig   `toml:"maintain"`
 	HTTP       HTTPConfig       `toml:"http"`
 	SelfUpdate SelfUpdateConfig `toml:"self_update"`
+	Rotate     RotateConfig     `toml:"rotate"`
 	// Configless marks the built-in-defaults resolution (SourceConfigless):
 	// the W12 stage boundary's key since the external mode died (the retired
 	// template/target emptiness used to carry it). Never decoded from any
@@ -1029,8 +1036,19 @@ func loadFile(path string) (*Config, []string, error) {
 	// strict decode below fails loud with its own parse error, so the probe
 	// result is simply not used in that case.
 	probe := map[string]any{}
+	var rotateRaw map[string]any
 	if perr := toml.NewDecoder(strings.NewReader(string(raw))).Decode(&probe); perr == nil {
 		if err := checkRemovedSections(probe); err != nil {
+			return nil, nil, fmt.Errorf("config %s: %w", path, err)
+		}
+		// The raw [rotate] table tells the defaults pass which keys the
+		// document actually set: a present key is never overwritten, so an
+		// explicit zero (e.g. max_replay_body = "0" = replay bodyless
+		// requests only) survives to validation instead of silently
+		// becoming the default. Keys are folded to the decoder's
+		// case-insensitive form first, so [Rotate] / STATE_FILE are seen.
+		rotateRaw, err = foldRotateRaw(probe)
+		if err != nil {
 			return nil, nil, fmt.Errorf("config %s: %w", path, err)
 		}
 	}
@@ -1056,14 +1074,25 @@ func loadFile(path string) (*Config, []string, error) {
 		// AutoUpdate default ON (D4) is pre-seeded BEFORE decode so an
 		// explicit false survives (the SelfUpdate.Enabled precedent).
 		Core: CoreConfig{AutoUpdate: true},
+		// rotate.silent_swap defaults ON (D9); pre-seeded before decode so
+		// an explicit false survives, matching the AutoUpdate precedent.
+		Rotate: RotateConfig{SilentSwap: true},
 	}
 	dec := toml.NewDecoder(strings.NewReader(string(strictSource)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
+		// A strict-decode failure must NAME the offending key, not just say
+		// "strict mode". Only the key paths are rendered: the annotated
+		// StrictMissingError.String() echoes the surrounding document lines,
+		// which may carry passwords, Authorization headers or request
+		// bodies — §17.2 forbids logging those values.
+		if strict, ok := errors.AsType[*toml.StrictMissingError](err); ok {
+			return nil, nil, fmt.Errorf("parse config %s: %w%s", path, err, formatStrictKeys(strict))
+		}
 		return nil, nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	syncResourceConfig(cfg)
-	applyDefaults(cfg, false)
+	applyDefaults(cfg, false, rotateRaw)
 	// The retired keys are applied AFTER defaults so a re-homed value lands
 	// on top of the [core] default it replaces, and BEFORE validate so the
 	// [core] validation sees the re-homed values.
@@ -1073,6 +1102,20 @@ func loadFile(path string) (*Config, []string, error) {
 		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	return cfg, warnings, nil
+}
+
+// formatStrictKeys renders the unknown-key paths of a strict-decode failure,
+// one per line. It deliberately never prints document source: the annotated
+// StrictMissingError text echoes up to three surrounding lines, which may
+// carry secret values (§17.2). An unknown key in a table array is reported
+// without its element index (the decoder exposes no index).
+func formatStrictKeys(strict *toml.StrictMissingError) string {
+	var b strings.Builder
+	for i := range strict.Errors {
+		b.WriteString("\n  ")
+		b.WriteString(strings.Join(strict.Errors[i].Key(), "."))
+	}
+	return b.String()
 }
 
 // checkRemovedSections fails LOUD on removed layouts, naming the exact
@@ -1138,7 +1181,12 @@ func checkRemovedSections(probe map[string]any) error {
 	return nil
 }
 
-func applyDefaults(c *Config, configless bool) {
+// applyDefaults materializes every documented default. rotateRaw is the raw
+// [rotate] table from the file's lenient decode (nil on the configless path
+// or when the document has no [rotate] section): the rotate defaults fill
+// only keys the document did not set, so an explicit zero survives. Every
+// other section keeps the blind-seeding convention.
+func applyDefaults(c *Config, configless bool, rotateRaw map[string]any) {
 	syncResourceConfig(c)
 	applyResourceDefaults(&c.Resources)
 	applyResourceDefaults(&c.Resource)
@@ -1154,6 +1202,7 @@ func applyDefaults(c *Config, configless bool) {
 	applyMaintainDefaults(&c.Maintain)
 	applyHTTPDefaults(&c.HTTP)
 	applySelfUpdateDefaults(&c.SelfUpdate)
+	applyRotateDefaults(c, rotateRaw)
 }
 
 // applyCoreDefaults materializes the [core] defaults: update_interval 24h,
@@ -1675,10 +1724,8 @@ func validate(c *Config) error {
 	if err := validateActivate(c.Activate); err != nil {
 		return err
 	}
-	if c.Fetch.CacheMaxAge != nil {
-		if err := validateNonNegative("fetch.cache_max_age", c.Fetch.CacheMaxAge.Duration); err != nil {
-			return err
-		}
+	if err := validateFetchCacheAge(c.Fetch); err != nil {
+		return err
 	}
 	if err := validatePlugins(c.Plugins); err != nil {
 		return err
@@ -1686,7 +1733,19 @@ func validate(c *Config) error {
 	if err := validateProbe(c.Probe); err != nil {
 		return err
 	}
+	if err := validateRotate(c); err != nil {
+		return err
+	}
 	return validateNonNegative("probe.skip_fresh_within", c.Probe.SkipFreshWithin.Duration)
+}
+
+// validateFetchCacheAge keeps the optional fetch freshness window
+// sign-correct (nil = unset, the default applies later).
+func validateFetchCacheAge(f FetchConfig) error {
+	if f.CacheMaxAge == nil {
+		return nil
+	}
+	return validateNonNegative("fetch.cache_max_age", f.CacheMaxAge.Duration)
 }
 
 // validateProbe carries the W14 structural checks: a negative attempt/worker
@@ -1969,13 +2028,1789 @@ func detectTotalRAMMB() int {
 	return 4096
 }
 
-// ExpandHome replaces a leading ~ with the user home directory.
+// ExpandHome replaces a leading ~ with the user home directory. Both the
+// "~/" spelling and the native-separator spelling ("~\\..." on Windows) are
+// recognized: a default built with filepath.Join("~/data", ...) carries the
+// platform separator after the tilde, and a path left unexpanded because of
+// that would fail every containment check that compares it with the expanded
+// data dir.
 func ExpandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
 		home, err := os.UserHomeDir()
 		if err == nil {
 			return filepath.Join(home, strings.TrimPrefix(p, "~"))
 		}
 	}
 	return p
+}
+
+// ---------------------------------------------------------------------------
+// [rotate] rotation proxy (spec §11, §18.2)
+// ---------------------------------------------------------------------------
+
+// Rotate defaults and bounds. The values are the documented ones from spec
+// §11.1, §7.5, §6.5.4, §6.5.5 and §11.2; keys without a stated default keep
+// their type's zero value.
+const (
+	rotateDefaultBind              = "127.0.0.1"
+	rotateDefaultSlots             = 8
+	rotateDefaultMaxConns          = 256
+	rotateDefaultMaxRetries        = 3
+	rotateDefaultInternalPort      = 10812
+	rotateDefaultInternalUDPPort   = 10813
+	rotateDefaultInterceptPort     = 443
+	rotateDefaultAcquireTimeout    = 5 * time.Second
+	rotateDefaultDialTimeout       = 10 * time.Second
+	rotateDefaultHandshakeTimeout  = 10 * time.Second
+	rotateDefaultIdleTimeout       = 2 * time.Minute
+	rotateDefaultRetryDeadline     = 45 * time.Second
+	rotateDefaultMaxReplayBody     = 1 << 20
+	rotateDefaultInspectBody       = 64 << 10
+	rotateDefaultOpaqueRetryBuffer = 16 << 10
+	rotateDefaultProbeMaxParallel  = 2
+	rotateDefaultProbeAttempts     = 3
+	rotateDefaultProbeConcurrency  = 2
+	rotateDefaultProbeRatePerSec   = 1
+	rotateDefaultProbeTimeout      = 10 * time.Second
+	rotateDefaultProbeResponseBody = 64 << 10
+	rotateDefaultClockSkew         = 5 * time.Second
+	rotateDefaultMaxClockSkew      = 24 * time.Hour
+	rotateDefaultMaxFlows          = 8
+	rotateDefaultMaxUDPPayload     = 1400
+	rotateMaxSlots                 = 64
+	rotateMaxConnsCeiling          = 4096
+	rotatePortMin                  = 1
+	rotatePortMax                  = 65535
+	rotateRetryDeadlineFloor       = time.Second
+	rotateMaxRetriesCap            = 10
+	rotateMaxReplayBodyCap         = 16 << 20
+	rotateOpaqueRetryBufferCap     = 64 << 10
+	rotateExprMaxNodes             = 64
+	rotateExprMaxDepth             = 8
+	rotateExprMaxChildren          = 16
+	rotateExprMaxRegexBytes        = 1024
+	rotateExprMaxBodyLiteral       = 4 << 10
+	rotateRequestMaxBody           = 64 << 10
+	rotateRequestMaxResponseBody   = 16 << 20
+	rotateMinUDPPayload            = 1200
+	rotateMaxUDPPayload            = 1452
+	rotateMaxChainSteps            = 8
+	rotateMaxProbeAttempts         = 10
+	rotateStatusMin                = 100
+	rotateStatusMax                = 599
+)
+
+// Rotation enum spellings. Constants keep the validation, the defaults and
+// the reference checks on one spelling.
+const (
+	rotateKindCycle   = "cycle"
+	rotateKindFixed   = "fixed"
+	rotateKindProbe   = "probe"
+	rotateKindExtract = "extract"
+	rotateKindChain   = "chain"
+
+	rotateFromTrigger = "trigger"
+	rotateFromRequest = "request"
+
+	rotateOnMissingFallback = "fallback"
+	rotateOnMissingEvict    = "evict"
+
+	rotateOnExhaustedEvict = "evict"
+	rotateOnExhaustedCool  = "cool"
+
+	rotateOnFailureEvict = "evict"
+
+	rotateReplayPassthrough = "passthrough"
+	rotateReplayProfile     = "profile"
+	rotateReplayFail        = "fail"
+
+	rotateSourceHeader = "header"
+	rotateSourceBody   = "body"
+
+	rotateScopeNode   = "node"
+	rotateScopePool   = "pool"
+	rotateScopeGlobal = "global"
+
+	rotatePoolAll     = "all"
+	rotatePoolAny     = "any"
+	rotateOrderRTT    = "rtt"
+	rotateOrderSpeed  = "speed"
+	rotateOrderStable = "stable"
+)
+
+// rotateHostnameRE accepts DNS hostnames: dot-separated labels of letters,
+// digits and inner hyphens.
+var rotateHostnameRE = regexp.MustCompile(
+	`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`,
+)
+
+// rotatePolicyNameRE is the documented return-policy name alphabet.
+var rotatePolicyNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+// rotatePolicyKinds is the closed set of return-policy kinds (§11.2).
+var rotatePolicyKinds = map[string]bool{
+	rotateKindCycle:   true,
+	rotateKindFixed:   true,
+	rotateKindProbe:   true,
+	rotateKindExtract: true,
+	rotateKindChain:   true,
+}
+
+// rotatePoolServices is the closed pool-service set (§11.2).
+var rotatePoolServices = map[string]bool{
+	rotatePoolAll: true,
+	"clean":       true,
+	"chatgpt":     true,
+	"netflix":     true,
+	"youtube":     true,
+}
+
+// rotatePoolOrders is the closed pool ordering set (§11.2).
+var rotatePoolOrders = map[string]bool{
+	rotateOrderRTT:    true,
+	rotateOrderSpeed:  true,
+	rotateOrderStable: true,
+}
+
+// rotateExtractFormats is the closed extract parsing set (§6.5.5).
+var rotateExtractFormats = map[string]bool{
+	"duration":    true,
+	"retry_after": true,
+	"unix":        true,
+	"rfc3339":     true,
+	"http_date":   true,
+}
+
+// rotateTransportErrors is the closed transport-error classifier set (§8.2).
+var rotateTransportErrors = map[string]bool{
+	"timeout": true,
+	"reset":   true,
+	"tls":     true,
+	"dns":     true,
+	"refused": true,
+	"eof":     true,
+}
+
+// rotateProfiles is the closed mimicry profile set (§15.11).
+var rotateProfiles = map[string]bool{
+	"chrome":  true,
+	"firefox": true,
+	"safari":  true,
+	"edge":    true,
+}
+
+// RotateConfig is the [rotate] table: the client-facing rotation proxy that
+// runs inside `assay watch`. Every switch is a plain bool — false is a
+// meaningful, safe value and there is no hidden third state; only a
+// trigger's silent_swap is an optional override (*bool, absence inherits).
+type RotateConfig struct {
+	Enabled            bool                 `toml:"enabled"`
+	Bind               string               `toml:"bind"`
+	HTTPPort           int                  `toml:"http_port"`
+	Slots              int                  `toml:"slots"`
+	MaxConns           int                  `toml:"max_conns"`
+	InternalPort       int                  `toml:"internal_port"`
+	InternalUDPPort    int                  `toml:"internal_udp_port"`
+	AcquireTimeout     Duration             `toml:"acquire_timeout"`
+	DialTimeout        Duration             `toml:"dial_timeout"`
+	HandshakeTimeout   Duration             `toml:"handshake_timeout"`
+	IdleTimeout        Duration             `toml:"idle_timeout"`
+	MaxSessionAge      Duration             `toml:"max_session_age"`
+	MaxSessionRequests int                  `toml:"max_session_requests"`
+	ExhaustionWait     Duration             `toml:"exhaustion_wait"`
+	SilentSwap         bool                 `toml:"silent_swap"`
+	MaxRetries         int                  `toml:"max_retries"`
+	RetryDeadline      Duration             `toml:"retry_deadline"`
+	MaxReplayBody      ByteSize             `toml:"max_replay_body"`
+	InspectBody        ByteSize             `toml:"inspect_body"`
+	OpaqueRetryBuffer  ByteSize             `toml:"opaque_retry_buffer"`
+	Intercept          bool                 `toml:"intercept"`
+	InterceptPorts     []int                `toml:"intercept_ports"`
+	InterceptBypass    []string             `toml:"intercept_bypass"`
+	AllowNonLoopback   bool                 `toml:"allow_non_loopback"`
+	Username           string               `toml:"username"`
+	Password           string               `toml:"password"`
+	ProbeMaxParallel   int                  `toml:"probe_max_parallel"`
+	StateFile          string               `toml:"state_file"`
+	Mimicry            RotateMimicryConfig  `toml:"mimicry"`
+	Control            RotateControlConfig  `toml:"control"`
+	QUIC               RotateQUICConfig     `toml:"quic"`
+	Pool               RotatePoolConfig     `toml:"pool"`
+	ReturnPolicies     []ReturnPolicyConfig `toml:"return_policy"`
+	Triggers           []TriggerConfig      `toml:"trigger"`
+}
+
+// RotateMimicryConfig is the [rotate.mimicry] block: browser-faithful TLS/h2
+// on assay-originated flows. profile has NO default (§15.11).
+type RotateMimicryConfig struct {
+	Enabled         bool     `toml:"enabled"`
+	Profile         string   `toml:"profile"`
+	H2              bool     `toml:"h2"`
+	OnReplayFailure string   `toml:"on_replay_failure"`
+	OriginAffinity  bool     `toml:"origin_affinity"`
+	AffinityWindow  Duration `toml:"affinity_window"`
+	BluntMimicry    bool     `toml:"blunt_mimicry"`
+}
+
+// RotateControlConfig is the loopback Unix-socket control surface (§12.2).
+type RotateControlConfig struct {
+	Socket    string `toml:"socket"`
+	TokenFile string `toml:"token_file"`
+}
+
+// RotateQUICConfig is the opt-in CONNECT-UDP listener (§15.8).
+type RotateQUICConfig struct {
+	Enabled       bool   `toml:"enabled"`
+	Bind          string `toml:"bind"`
+	Port          int    `toml:"port"`
+	Host          string `toml:"host"`
+	MaxFlows      int    `toml:"max_flows"`
+	MaxUDPPayload int    `toml:"max_udp_payload"`
+}
+
+// RotatePoolConfig is the [rotate.pool] selector: the same service predicates
+// the render uses, expressed for the rotation engine.
+type RotatePoolConfig struct {
+	Service          string   `toml:"service"`
+	Services         []string `toml:"services"`
+	ServiceMode      string   `toml:"service_mode"`
+	Return           string   `toml:"return"`
+	Countries        []string `toml:"countries"`
+	ExcludeCountries []string `toml:"exclude_countries"`
+	Cities           []string `toml:"cities"`
+	ExcludeCities    []string `toml:"exclude_cities"`
+	Order            string   `toml:"order"`
+	Limit            int      `toml:"limit"`
+	MinSpeedBPS      int64    `toml:"min_speed_bps"`
+	MaxRTTMS         int      `toml:"max_rtt_ms"`
+}
+
+// ReturnPolicyConfig is one [[rotate.return_policy]] entry. The kind-specific
+// knobs live in the embedded ProbePolicyConfig/ChainPolicyConfig and the
+// nested Extract/Request/Match tables. Embedded structs flatten in TOML, so
+// the strict decoder does NOT reject another kind's key: a kind = "fixed"
+// policy carrying steps decodes and the unused value is simply ignored (no
+// §11.2 rule requires cross-kind rejection).
+type ReturnPolicyConfig struct {
+	ProbePolicyConfig
+	ChainPolicyConfig
+
+	Name      string               `toml:"name"`
+	Kind      string               `toml:"kind"`
+	Cooldown  Duration             `toml:"cooldown"`
+	Jitter    Duration             `toml:"jitter"`
+	Min       Duration             `toml:"min"`
+	Max       Duration             `toml:"max"`
+	From      string               `toml:"from"`
+	OnMissing string               `toml:"on_missing"`
+	Fallback  string               `toml:"fallback"`
+	Extract   *ExtractPolicyConfig `toml:"extract"`
+	Request   *ProbeRequestConfig  `toml:"request"`
+	Match     *RawExpr             `toml:"match"`
+}
+
+// ProbePolicyConfig carries the probe knobs (§6.5.4).
+type ProbePolicyConfig struct {
+	InitialDelay Duration `toml:"initial_delay"`
+	Attempts     int      `toml:"attempts"`
+	Backoff      Duration `toml:"backoff"`
+	BackoffMax   Duration `toml:"backoff_max"`
+	Concurrency  int      `toml:"concurrency"`
+	RatePerSec   float64  `toml:"rate_per_sec"`
+	OnExhausted  string   `toml:"on_exhausted"`
+}
+
+// ChainPolicyConfig carries the chain knobs (§6.5.2).
+type ChainPolicyConfig struct {
+	Steps     []string `toml:"steps"`
+	OnFailure string   `toml:"on_failure"`
+}
+
+// ExtractPolicyConfig is the [rotate.return_policy.extract] table (§6.5.5).
+type ExtractPolicyConfig struct {
+	Source       string   `toml:"source"`
+	Name         string   `toml:"name"`
+	JSONPath     string   `toml:"json_path"`
+	Regex        string   `toml:"regex"`
+	Format       string   `toml:"format"`
+	Scope        string   `toml:"scope"`
+	Gate         string   `toml:"gate"`
+	Min          Duration `toml:"min"`
+	Max          Duration `toml:"max"`
+	ClockSkew    Duration `toml:"clock_skew"`
+	MaxClockSkew Duration `toml:"max_clock_skew"`
+}
+
+// ProbeRequestConfig is the bounded request shared by probes and
+// from = "request" extracts (§6.5.4, §17.5).
+type ProbeRequestConfig struct {
+	URL             string            `toml:"url"`
+	Method          string            `toml:"method"`
+	Headers         map[string]string `toml:"headers"`
+	Body            string            `toml:"body"`
+	Timeout         Duration          `toml:"timeout"`
+	MaxResponseBody ByteSize          `toml:"max_response_body"`
+	FollowRedirects bool              `toml:"follow_redirects"`
+}
+
+// TriggerConfig is one [[rotate.trigger]] entry. SilentSwap is a tri-state:
+// nil inherits the global [rotate].silent_swap (D9).
+type TriggerConfig struct {
+	Name       string   `toml:"name"`
+	Return     string   `toml:"return"`
+	SilentSwap *bool    `toml:"silent_swap"`
+	When       *RawExpr `toml:"when"`
+}
+
+// RawExpr is the decoded §8.2 expression tree. Presence is carried by nil
+// versus non-nil: a slice key that is absent is nil while an explicitly
+// empty array is non-nil, and a pointer key absent is nil while an explicit
+// zero value is a real pointer. Exactly one key is set per node; the config
+// validator enforces the limits and compiles every RE2 pattern at load, and
+// rotate.Compile re-parses the already validated tree.
+type RawExpr struct {
+	All              []RawExpr        `toml:"all"`
+	Any              []RawExpr        `toml:"any"`
+	Not              *RawExpr         `toml:"not"`
+	StatusIn         []int            `toml:"status_in"`
+	Header           *PredicateConfig `toml:"header"`
+	Cookie           *PredicateConfig `toml:"cookie"`
+	BodyContains     *string          `toml:"body_contains"`
+	BodyMatches      *string          `toml:"body_matches"`
+	TTFBMSGT         *int             `toml:"ttfb_ms_gt"`
+	TotalMSGT        *int             `toml:"total_ms_gt"`
+	SessionAgeGT     *Duration        `toml:"session_age_gt"`
+	RequestsGT       *int             `toml:"requests_gt"`
+	TransportErrorIn []string         `toml:"transport_error_in"`
+}
+
+// PredicateConfig is one header/cookie predicate: name plus exactly one of
+// value_equals, value_matches or present (§8.2).
+type PredicateConfig struct {
+	Name         string  `toml:"name"`
+	ValueEquals  *string `toml:"value_equals"`
+	ValueMatches *string `toml:"value_matches"`
+	Present      *bool   `toml:"present"`
+}
+
+// operatorCount reports how many operator/predicate keys this node carries;
+// the grammar requires exactly one.
+func (e *RawExpr) operatorCount() int {
+	n := 0
+	if e.All != nil {
+		n++
+	}
+	if e.Any != nil {
+		n++
+	}
+	if e.Not != nil {
+		n++
+	}
+	if e.StatusIn != nil {
+		n++
+	}
+	if e.Header != nil {
+		n++
+	}
+	if e.Cookie != nil {
+		n++
+	}
+	if e.BodyContains != nil {
+		n++
+	}
+	if e.BodyMatches != nil {
+		n++
+	}
+	if e.TTFBMSGT != nil {
+		n++
+	}
+	if e.TotalMSGT != nil {
+		n++
+	}
+	if e.SessionAgeGT != nil {
+		n++
+	}
+	if e.RequestsGT != nil {
+		n++
+	}
+	if e.TransportErrorIn != nil {
+		n++
+	}
+	return n
+}
+
+// applyRotateDefaults materializes the documented [rotate] defaults. raw is
+// the decoded [rotate] table: a key the document sets is never overwritten,
+// so an explicit zero (max_replay_body = "0" = replay bodyless requests
+// only, max_retries = 0 = no retries, probe_max_parallel = 0, clock_skew =
+// "0s") reaches validation instead of silently becoming the default. A nil
+// raw — the configless path or a document without [rotate] — seeds every
+// key blind. silent_swap is pre-seeded before decode so an explicit false
+// survives.
+func applyRotateDefaults(c *Config, raw map[string]any) {
+	r := &c.Rotate
+	applyRotateListenerDefaults(r, raw)
+	applyRotateSessionDefaults(r, raw)
+	applyRotateBufferDefaults(r, raw)
+	applyRotateFileDefaults(c, r)
+	applyRotateProtocolDefaults(r, raw)
+	for i := range r.ReturnPolicies {
+		applyRotatePolicyDefaults(&r.ReturnPolicies[i], rotateRawPolicy(raw, i))
+	}
+}
+
+// foldRotateRaw captures the document's [rotate] table for the defaults pass
+// and folds every key to the form the decoder matches case-insensitively, so
+// [Rotate], [rotate.control] SOCKET or STATE_FILE are seen by the presence
+// checks (go-toml v2 resolves struct tags through unmarshaler.lookupFold:
+// ASCII A–Z fold, strings.ToLower for a non-ASCII key). Without the fold an
+// explicit value written in another case decodes into its field and is then
+// silently replaced by the default. A nil table — no [rotate] section — keeps
+// the blind-seeding behavior.
+func foldRotateRaw(probe map[string]any) (map[string]any, error) {
+	var spellings []string
+	for key := range probe {
+		if foldRotateKey(key) == "rotate" {
+			spellings = append(spellings, key)
+		}
+	}
+	slices.Sort(spellings)
+	if len(spellings) == 0 {
+		return nil, nil
+	}
+	if len(spellings) > 1 {
+		return nil, rotateFoldError("rotate", spellings[0], spellings[1], "table")
+	}
+	tbl, _ := probe[spellings[0]].(map[string]any)
+	if tbl == nil {
+		return nil, nil
+	}
+	return foldRotateTable("rotate", tbl)
+}
+
+// foldRotateTable folds one raw rotate table to lowercase keys, recursing into
+// every nested table and table-array element. path names the table for the
+// error message.
+func foldRotateTable(path string, tbl map[string]any) (map[string]any, error) {
+	keys := make([]string, 0, len(tbl))
+	for key := range tbl {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	folded := make(map[string]any, len(tbl))
+	spelling := make(map[string]string, len(tbl))
+	for _, key := range keys {
+		lower := foldRotateKey(key)
+		if first, ok := spelling[lower]; ok {
+			return nil, rotateFoldError(path, first, key, "field")
+		}
+		spelling[lower] = key
+		value, err := foldRotateValue(path+"."+lower, lower, tbl[key])
+		if err != nil {
+			return nil, err
+		}
+		folded[lower] = value
+	}
+	return folded, nil
+}
+
+// foldRotateValue folds the tables nested under one key: a sub-table, or the
+// table elements of a table array. A request headers table is left as written:
+// it decodes into map[string]string and the decoder keeps those keys exact, so
+// folding them would diverge from the decode.
+func foldRotateValue(path, key string, value any) (any, error) {
+	switch val := value.(type) {
+	case map[string]any:
+		if key == "headers" {
+			return val, nil
+		}
+		return foldRotateTable(path, val)
+	case []any:
+		elems := make([]any, len(val))
+		for i, elem := range val {
+			tbl, ok := elem.(map[string]any)
+			if !ok {
+				elems[i] = elem
+				continue
+			}
+			folded, err := foldRotateTable(path+"["+strconv.Itoa(i)+"]", tbl)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = folded
+		}
+		return elems, nil
+	default:
+		return value, nil
+	}
+}
+
+// foldRotateKey lowercases a TOML key exactly the way the go-toml v2 decoder
+// resolves struct tags (unmarshaler.lookupFold): ASCII bytes fold A–Z, and a
+// key carrying a non-ASCII byte falls back to strings.ToLower.
+func foldRotateKey(key string) string {
+	for i := range len(key) {
+		if key[i] >= 0x80 {
+			return strings.ToLower(key)
+		}
+	}
+	b := []byte(key)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// rotateFoldError is the loud refusal for two spellings that fold together.
+// The decoder resolves them to one field in an order the Go maps it decodes
+// through do not define, so the effective value would be document-order
+// dependent — the loader refuses instead of guessing.
+func rotateFoldError(where, a, b, noun string) error {
+	return fmt.Errorf(
+		"%s: %q and %q differ only by case and decode into the same %s, "+
+			"so the effective value is ambiguous — keep exactly one spelling",
+		where, a, b, noun,
+	)
+}
+
+// rotateHas reports whether the raw table sets key. A nil table — the
+// configless path or a document without the section — reports false for
+// every key, preserving the blind-seeding behavior.
+func rotateHas(raw map[string]any, key string) bool {
+	if raw == nil {
+		return false
+	}
+	_, ok := raw[key]
+	return ok
+}
+
+// rotateSubTable returns the raw sub-table at key (nil when absent).
+func rotateSubTable(raw map[string]any, key string) map[string]any {
+	tbl, _ := raw[key].(map[string]any)
+	return tbl
+}
+
+// rotateRawPolicy returns the raw i-th [[rotate.return_policy]] table (nil
+// when the raw form is unavailable).
+func rotateRawPolicy(raw map[string]any, i int) map[string]any {
+	list, _ := raw["return_policy"].([]any)
+	if i < 0 || i >= len(list) {
+		return nil
+	}
+	tbl, _ := list[i].(map[string]any)
+	return tbl
+}
+
+// applyRotateListenerDefaults seeds the listener shape and probe capacity.
+func applyRotateListenerDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "bind") {
+		r.Bind = rotateDefaultBind
+	}
+	if !rotateHas(raw, "slots") {
+		r.Slots = rotateDefaultSlots
+	}
+	if !rotateHas(raw, "max_conns") {
+		r.MaxConns = rotateDefaultMaxConns
+	}
+	if !rotateHas(raw, "internal_port") {
+		r.InternalPort = rotateDefaultInternalPort
+	}
+	if !rotateHas(raw, "internal_udp_port") {
+		r.InternalUDPPort = rotateDefaultInternalUDPPort
+	}
+	if !rotateHas(raw, "probe_max_parallel") {
+		r.ProbeMaxParallel = rotateDefaultProbeMaxParallel
+	}
+	if !rotateHas(raw, "intercept_ports") {
+		r.InterceptPorts = []int{rotateDefaultInterceptPort}
+	}
+}
+
+// applyRotateSessionDefaults seeds the §7.5 session and retry deadlines.
+func applyRotateSessionDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "acquire_timeout") {
+		r.AcquireTimeout.Duration = rotateDefaultAcquireTimeout
+	}
+	if !rotateHas(raw, "dial_timeout") {
+		r.DialTimeout.Duration = rotateDefaultDialTimeout
+	}
+	if !rotateHas(raw, "handshake_timeout") {
+		r.HandshakeTimeout.Duration = rotateDefaultHandshakeTimeout
+	}
+	if !rotateHas(raw, "idle_timeout") {
+		r.IdleTimeout.Duration = rotateDefaultIdleTimeout
+	}
+	if !rotateHas(raw, "max_retries") {
+		r.MaxRetries = rotateDefaultMaxRetries
+	}
+	if !rotateHas(raw, "retry_deadline") {
+		r.RetryDeadline.Duration = rotateDefaultRetryDeadline
+	}
+}
+
+// applyRotateBufferDefaults seeds the §9.2 replay buffers.
+func applyRotateBufferDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(raw, "max_replay_body") {
+		r.MaxReplayBody.Bytes = rotateDefaultMaxReplayBody
+	}
+	if !rotateHas(raw, "inspect_body") {
+		r.InspectBody.Bytes = rotateDefaultInspectBody
+	}
+	if !rotateHas(raw, "opaque_retry_buffer") {
+		r.OpaqueRetryBuffer.Bytes = rotateDefaultOpaqueRetryBuffer
+	}
+}
+
+// applyRotateFileDefaults keeps the state and control artifacts under the
+// data dir. An empty value means "use the documented default" — the §11.1
+// annotated example spells all three keys as "" — the same empty-means-inherit
+// rule [rotate.quic].bind follows. A non-empty value stays authoritative.
+func applyRotateFileDefaults(c *Config, r *RotateConfig) {
+	if r.StateFile == "" {
+		r.StateFile = filepath.Join(c.DataDir, "rotate", "return-state.json")
+	}
+	if r.Control.Socket == "" {
+		r.Control.Socket = filepath.Join(c.DataDir, "rotate", "control.sock")
+	}
+	if r.Control.TokenFile == "" {
+		r.Control.TokenFile = filepath.Join(c.DataDir, "rotate", "control.token")
+	}
+}
+
+// applyRotateProtocolDefaults seeds the mimicry fallback, the QUIC listener
+// limits and the pool selector.
+func applyRotateProtocolDefaults(r *RotateConfig, raw map[string]any) {
+	if !rotateHas(rotateSubTable(raw, "mimicry"), "on_replay_failure") {
+		r.Mimicry.OnReplayFailure = rotateReplayPassthrough
+	}
+	rawQUIC := rotateSubTable(raw, "quic")
+	if !rotateHas(rawQUIC, "max_flows") {
+		r.QUIC.MaxFlows = rotateDefaultMaxFlows
+	}
+	if !rotateHas(rawQUIC, "max_udp_payload") {
+		r.QUIC.MaxUDPPayload = rotateDefaultMaxUDPPayload
+	}
+	rawPool := rotateSubTable(raw, "pool")
+	if !rotateHas(rawPool, "service") {
+		r.Pool.Service = rotatePoolAll
+	}
+	if !rotateHas(rawPool, "service_mode") {
+		r.Pool.ServiceMode = rotatePoolAll
+	}
+	if !rotateHas(rawPool, "order") {
+		r.Pool.Order = rotateOrderRTT
+	}
+	if !rotateHas(rawPool, "return") {
+		r.Pool.Return = rotateKindCycle
+	}
+}
+
+// applyRotatePolicyDefaults materializes the kind-scoped defaults §6.5.4 and
+// §6.5.5 state; nothing is invented for a knob the spec leaves unset, and a
+// value the policy table sets is never overwritten.
+func applyRotatePolicyDefaults(p *ReturnPolicyConfig, raw map[string]any) {
+	switch p.Kind {
+	case rotateKindProbe:
+		if !rotateHas(raw, "attempts") {
+			p.Attempts = rotateDefaultProbeAttempts
+		}
+		if !rotateHas(raw, "concurrency") {
+			p.Concurrency = rotateDefaultProbeConcurrency
+		}
+		if !rotateHas(raw, "rate_per_sec") {
+			p.RatePerSec = rotateDefaultProbeRatePerSec
+		}
+	case rotateKindExtract:
+		if !rotateHas(raw, "from") {
+			p.From = rotateFromTrigger
+		}
+		rawExtract := rotateSubTable(raw, "extract")
+		if p.Extract != nil {
+			if !rotateHas(rawExtract, "clock_skew") {
+				p.Extract.ClockSkew.Duration = rotateDefaultClockSkew
+			}
+			if !rotateHas(rawExtract, "max_clock_skew") {
+				p.Extract.MaxClockSkew.Duration = rotateDefaultMaxClockSkew
+			}
+		}
+	}
+	rawRequest := rotateSubTable(raw, "request")
+	if p.Request != nil {
+		if !rotateHas(rawRequest, "timeout") {
+			p.Request.Timeout.Duration = rotateDefaultProbeTimeout
+		}
+		if !rotateHas(rawRequest, "max_response_body") {
+			p.Request.MaxResponseBody.Bytes = rotateDefaultProbeResponseBody
+		}
+	}
+}
+
+// rotateHasProbeExtract reports whether any return policy needs the mimicry
+// profile or the reserved probe capacity (§11.2).
+func rotateHasProbeExtract(r *RotateConfig) bool {
+	for i := range r.ReturnPolicies {
+		switch r.ReturnPolicies[i].Kind {
+		case rotateKindProbe, rotateKindExtract:
+			return true
+		}
+	}
+	return false
+}
+
+// validateRotate enforces every §11.2 rule as a hard error naming the TOML
+// key. Listener/QUIC checks run only for an active listener (a disabled
+// section is inert, §11.3); every other rule always applies.
+func validateRotate(c *Config) error {
+	if err := validateRotateStatic(c); err != nil {
+		return err
+	}
+	return validateRotateActivation(c)
+}
+
+// validateRotateStatic carries every rule that also applies to a disabled
+// section (a 0-value [rotate] must stay valid for old configs).
+func validateRotateStatic(c *Config) error {
+	r := &c.Rotate
+	if err := validateRotateSizing(r); err != nil {
+		return err
+	}
+	if err := validateRotateTimeouts(r); err != nil {
+		return err
+	}
+	if err := validateRotateBuffers(r); err != nil {
+		return err
+	}
+	if err := validateRotatePaths(c); err != nil {
+		return err
+	}
+	if err := validateRotateBind(r); err != nil {
+		return err
+	}
+	if err := validateRotatePool(r); err != nil {
+		return err
+	}
+	names, err := validateRotatePolicyDeclarations(r)
+	if err != nil {
+		return err
+	}
+	if err := validateRotateTriggerDeclarations(r); err != nil {
+		return err
+	}
+	if err := validateRotatePolicyKnobs(r); err != nil {
+		return err
+	}
+	if err := validateRotatePolicyRefs(r, names); err != nil {
+		return err
+	}
+	if err := validateRotateTriggers(r, names); err != nil {
+		return err
+	}
+	return validateRotateMimicry(r, rotateHasProbeExtract(r))
+}
+
+// validateRotateActivation carries the listener checks that only matter for
+// an enabled section (§11.3: a disabled [rotate] is inert).
+func validateRotateActivation(c *Config) error {
+	r := &c.Rotate
+	if r.Intercept && r.HTTPPort == 0 {
+		return errors.New("rotate.intercept = true requires rotate.http_port != 0 (there is no listener to intercept)")
+	}
+	if r.QUIC.Enabled && !r.Enabled {
+		return errors.New("rotate.quic.enabled = true requires rotate.enabled = true")
+	}
+	if !r.Enabled {
+		return nil
+	}
+	if err := validateRotateListener(c); err != nil {
+		return err
+	}
+	return validateRotateQUIC(c)
+}
+
+// validateRotateSizing carries the slot and connection bounds.
+func validateRotateSizing(r *RotateConfig) error {
+	if r.Slots < 1 || r.Slots > rotateMaxSlots {
+		return fmt.Errorf("rotate.slots must be within 1..%d", rotateMaxSlots)
+	}
+	if r.MaxConns < r.Slots {
+		return errors.New("rotate.max_conns must be >= rotate.slots")
+	}
+	if r.MaxConns > rotateMaxConnsCeiling {
+		return fmt.Errorf("rotate.max_conns must be <= %d", rotateMaxConnsCeiling)
+	}
+	if r.ProbeMaxParallel < 0 {
+		return errors.New("rotate.probe_max_parallel must be >= 0")
+	}
+	if rotateHasProbeExtract(r) && (r.ProbeMaxParallel < 1 || r.ProbeMaxParallel >= r.Slots) {
+		return errors.New("rotate.probe_max_parallel must be within 1..slots-1 when a probe or extract policy exists")
+	}
+	return nil
+}
+
+// validateRotateTimeouts carries the §7.5 deadline rules.
+func validateRotateTimeouts(r *RotateConfig) error {
+	for _, knob := range []struct {
+		name string
+		val  time.Duration
+	}{
+		{"rotate.acquire_timeout", r.AcquireTimeout.Duration},
+		{"rotate.dial_timeout", r.DialTimeout.Duration},
+		{"rotate.handshake_timeout", r.HandshakeTimeout.Duration},
+		{"rotate.idle_timeout", r.IdleTimeout.Duration},
+	} {
+		if knob.val <= 0 {
+			return fmt.Errorf("%s must be > 0", knob.name)
+		}
+	}
+	if r.MaxSessionAge.Duration < 0 {
+		return errors.New("rotate.max_session_age must be >= 0")
+	}
+	if r.MaxSessionRequests < 0 {
+		return errors.New("rotate.max_session_requests must be >= 0")
+	}
+	if r.ExhaustionWait.Duration < 0 || r.ExhaustionWait.Duration > r.AcquireTimeout.Duration {
+		return errors.New("rotate.exhaustion_wait must be >= 0 and <= rotate.acquire_timeout")
+	}
+	if r.RetryDeadline.Duration < rotateRetryDeadlineFloor {
+		return fmt.Errorf("rotate.retry_deadline must be >= %s", rotateRetryDeadlineFloor)
+	}
+	return nil
+}
+
+// validateRotateBuffers carries the buffer and replay bounds (§9.2).
+func validateRotateBuffers(r *RotateConfig) error {
+	if r.MaxReplayBody.Bytes > rotateMaxReplayBodyCap {
+		return fmt.Errorf("rotate.max_replay_body must be <= %d bytes (16 MiB)", rotateMaxReplayBodyCap)
+	}
+	if r.InspectBody.Bytes > r.MaxReplayBody.Bytes {
+		return errors.New("rotate.inspect_body must be <= rotate.max_replay_body")
+	}
+	if r.OpaqueRetryBuffer.Bytes > rotateOpaqueRetryBufferCap {
+		return fmt.Errorf("rotate.opaque_retry_buffer must be <= %d bytes (64 KiB)", rotateOpaqueRetryBufferCap)
+	}
+	if r.MaxRetries < 0 || r.MaxRetries > rotateMaxRetriesCap {
+		return fmt.Errorf("rotate.max_retries must be within 0..%d", rotateMaxRetriesCap)
+	}
+	return nil
+}
+
+// validateRotatePaths keeps the state file and the control surface inside the
+// data dir, and the control socket a .sock Unix path (§11.2 Control/State).
+func validateRotatePaths(c *Config) error {
+	r := &c.Rotate
+	if err := validateRotatePathUnderDataDir(c.DataDir, "rotate.state_file", r.StateFile); err != nil {
+		return err
+	}
+	if strings.Contains(r.Control.Socket, "://") {
+		return errors.New("rotate.control.socket must be a unix socket path, not a TCP address")
+	}
+	if !strings.HasSuffix(r.Control.Socket, ".sock") {
+		return errors.New("rotate.control.socket must end in .sock")
+	}
+	if err := validateRotatePathUnderDataDir(c.DataDir, "rotate.control.socket", r.Control.Socket); err != nil {
+		return err
+	}
+	return validateRotatePathUnderDataDir(c.DataDir, "rotate.control.token_file", r.Control.TokenFile)
+}
+
+// validateRotatePathUnderDataDir rejects a path that escapes the data dir.
+// Both sides are home-expanded first: data_dir may be spelled with "~"
+// while the state/control path is absolute under the expanded dir, and the
+// two spellings still name the same location.
+func validateRotatePathUnderDataDir(dataDir, key, p string) error {
+	rel, err := filepath.Rel(filepath.Clean(ExpandHome(dataDir)), filepath.Clean(ExpandHome(p)))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s must be under the assay data dir", key)
+	}
+	return nil
+}
+
+// validateRotateBind enforces the loopback default, the opt-in and the
+// both-or-neither listener auth (§17.1).
+func validateRotateBind(r *RotateConfig) error {
+	if (r.Username == "") != (r.Password == "") {
+		if r.Username == "" {
+			return errors.New("rotate.username must be set when rotate.password is set")
+		}
+		return errors.New("rotate.password must be set when rotate.username is set")
+	}
+	if rotateIsLoopbackBind(r.Bind) {
+		return nil
+	}
+	if !r.AllowNonLoopback {
+		return errors.New("rotate.bind must be loopback unless rotate.allow_non_loopback = true")
+	}
+	if r.Username == "" {
+		return errors.New("rotate.username and rotate.password are required when rotate.bind is non-loopback")
+	}
+	return nil
+}
+
+// rotateIsLoopbackBind reports whether a bind target is loopback-only.
+func rotateIsLoopbackBind(bind string) bool {
+	if bind == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(bind)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validateRotatePool carries the pool selector rules (§11.2 Pool selector).
+func validateRotatePool(r *RotateConfig) error {
+	p := &r.Pool
+	if !rotatePoolServices[p.Service] {
+		return errors.New("rotate.pool.service must be one of all, clean, chatgpt, netflix, youtube")
+	}
+	for _, s := range p.Services {
+		if !rotatePoolServices[s] {
+			return errors.New("rotate.pool.services entries must be one of all, clean, chatgpt, netflix, youtube")
+		}
+	}
+	if p.ServiceMode != rotatePoolAll && p.ServiceMode != rotatePoolAny {
+		return errors.New("rotate.pool.service_mode must be all or any")
+	}
+	if !rotatePoolOrders[p.Order] {
+		return errors.New("rotate.pool.order must be rtt, speed or stable")
+	}
+	if p.Limit < 0 {
+		return errors.New("rotate.pool.limit must be >= 0")
+	}
+	if p.MinSpeedBPS < 0 {
+		return errors.New("rotate.pool.min_speed_bps must be >= 0")
+	}
+	if p.MaxRTTMS < 0 {
+		return errors.New("rotate.pool.max_rtt_ms must be >= 0")
+	}
+	if err := validateRotateCountries("rotate.pool.countries", p.Countries); err != nil {
+		return err
+	}
+	if err := validateRotateCountries("rotate.pool.exclude_countries", p.ExcludeCountries); err != nil {
+		return err
+	}
+	if err := validateRotateNonEmptyStrings("rotate.pool.cities", p.Cities); err != nil {
+		return err
+	}
+	return validateRotateNonEmptyStrings("rotate.pool.exclude_cities", p.ExcludeCities)
+}
+
+// validateRotateCountries accepts ISO-3166 alpha-2 codes and the documented
+// "unknown" bucket.
+func validateRotateCountries(key string, values []string) error {
+	for _, v := range values {
+		if strings.EqualFold(v, "unknown") {
+			continue
+		}
+		if len(v) != 2 || !rotateIsASCIILetter(v[0]) || !rotateIsASCIILetter(v[1]) {
+			return fmt.Errorf("%s entries must be ISO-3166 alpha-2 or \"unknown\"", key)
+		}
+	}
+	return nil
+}
+
+// rotateIsASCIILetter reports whether b is an ASCII letter.
+func rotateIsASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// validateRotateNonEmptyStrings rejects empty list entries.
+func validateRotateNonEmptyStrings(key string, values []string) error {
+	if slices.Contains(values, "") {
+		return fmt.Errorf("%s entries must be non-empty", key)
+	}
+	return nil
+}
+
+// validateRotatePolicyDeclarations checks names, uniqueness and kinds, and
+// returns the name → index table the reference checks use.
+func validateRotatePolicyDeclarations(r *RotateConfig) (map[string]int, error) {
+	names := make(map[string]int, len(r.ReturnPolicies))
+	for i := range r.ReturnPolicies {
+		p := &r.ReturnPolicies[i]
+		base := fmt.Sprintf("rotate.return_policy[%d]", i)
+		if p.Name == "" {
+			return nil, fmt.Errorf("%s.name must be non-empty", base)
+		}
+		if !rotatePolicyNameRE.MatchString(p.Name) {
+			return nil, fmt.Errorf("%s.name must match [a-z0-9_-]+", base)
+		}
+		if _, dup := names[p.Name]; dup {
+			return nil, fmt.Errorf("%s.name: duplicate return policy %q", base, p.Name)
+		}
+		if !rotatePolicyKinds[p.Kind] {
+			return nil, fmt.Errorf("%s.kind must be one of cycle, fixed, probe, extract, chain", base)
+		}
+		names[p.Name] = i
+	}
+	return names, nil
+}
+
+// validateRotateTriggerDeclarations checks trigger names and uniqueness.
+func validateRotateTriggerDeclarations(r *RotateConfig) error {
+	seen := make(map[string]struct{}, len(r.Triggers))
+	for i := range r.Triggers {
+		t := &r.Triggers[i]
+		base := fmt.Sprintf("rotate.trigger[%d]", i)
+		if t.Name == "" {
+			return fmt.Errorf("%s.name must be non-empty", base)
+		}
+		if _, dup := seen[t.Name]; dup {
+			return fmt.Errorf("%s.name: duplicate trigger name %q", base, t.Name)
+		}
+		seen[t.Name] = struct{}{}
+		if t.When == nil {
+			return fmt.Errorf("%s.when is required", base)
+		}
+	}
+	return nil
+}
+
+// validateRotatePolicyKnobs dispatches the per-kind knob rules.
+func validateRotatePolicyKnobs(r *RotateConfig) error {
+	for i := range r.ReturnPolicies {
+		p := &r.ReturnPolicies[i]
+		base := fmt.Sprintf("rotate.return_policy[%d]", i)
+		var err error
+		switch p.Kind {
+		case rotateKindFixed:
+			err = validateRotateFixed(base, p)
+		case rotateKindProbe:
+			err = validateRotateProbe(base, p, r)
+		case rotateKindExtract:
+			err = validateRotateExtract(base, p)
+		case rotateKindChain:
+			err = validateRotateChainShape(base, p)
+		case rotateKindCycle:
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRotateFixed carries the fixed-policy clamps (§6.5.3).
+func validateRotateFixed(base string, p *ReturnPolicyConfig) error {
+	if p.Cooldown.Duration < 0 {
+		return fmt.Errorf("%s.cooldown must be >= 0", base)
+	}
+	if p.Jitter.Duration < 0 {
+		return fmt.Errorf("%s.jitter must be >= 0", base)
+	}
+	if p.Min.Duration < 0 {
+		return fmt.Errorf("%s.min must be >= 0", base)
+	}
+	if p.Max.Duration < 0 {
+		return fmt.Errorf("%s.max must be >= 0", base)
+	}
+	if p.Max.Duration > 0 && p.Max.Duration < p.Min.Duration {
+		return fmt.Errorf("%s.max must be >= %s.min", base, base)
+	}
+	if p.Jitter.Duration > p.Cooldown.Duration {
+		return fmt.Errorf("%s.jitter must be <= %s.cooldown", base, base)
+	}
+	return nil
+}
+
+// validateRotateProbe carries the probe-policy rules (§6.5.4).
+func validateRotateProbe(base string, p *ReturnPolicyConfig, r *RotateConfig) error {
+	if p.Request == nil || p.Request.URL == "" {
+		return fmt.Errorf("%s.request is required for kind = \"probe\"", base)
+	}
+	if p.Match == nil {
+		return fmt.Errorf("%s.match is required for kind = \"probe\"", base)
+	}
+	if err := validateRawExpr(base+".match", p.Match, r.Intercept); err != nil {
+		return err
+	}
+	if p.Attempts < 1 || p.Attempts > rotateMaxProbeAttempts {
+		return fmt.Errorf("%s.attempts must be within 1..%d", base, rotateMaxProbeAttempts)
+	}
+	if p.InitialDelay.Duration < 0 {
+		return fmt.Errorf("%s.initial_delay must be >= 0", base)
+	}
+	if p.Backoff.Duration < 0 {
+		return fmt.Errorf("%s.backoff must be >= 0", base)
+	}
+	if p.BackoffMax.Duration < p.Backoff.Duration {
+		return fmt.Errorf("%s.backoff_max must be >= %s.backoff", base, base)
+	}
+	if p.Concurrency < 1 || p.Concurrency > r.ProbeMaxParallel {
+		return fmt.Errorf("%s.concurrency must be within 1..rotate.probe_max_parallel", base)
+	}
+	if p.RatePerSec <= 0 {
+		return fmt.Errorf("%s.rate_per_sec must be > 0", base)
+	}
+	switch p.OnExhausted {
+	case rotateOnExhaustedEvict, rotateOnExhaustedCool:
+	default:
+		return fmt.Errorf("%s.on_exhausted must be evict or cool", base)
+	}
+	return validateRotateRequest(base+".request", p.Request)
+}
+
+// validateRotateExtract carries the extract-policy rules of §6.5.5.
+func validateRotateExtract(base string, p *ReturnPolicyConfig) error {
+	if p.From != rotateFromTrigger && p.From != rotateFromRequest {
+		return fmt.Errorf("%s.from must be \"trigger\" or \"request\"", base)
+	}
+	e := p.Extract
+	if e == nil {
+		return fmt.Errorf("%s.extract is required for kind = \"extract\"", base)
+	}
+	if err := validateRotateExtractSelector(base, e); err != nil {
+		return err
+	}
+	if err := validateRotateExtractTiming(base, e); err != nil {
+		return err
+	}
+	if err := validateRotateExtractRequest(base, p); err != nil {
+		return err
+	}
+	return validateRotateOnMissing(base, p)
+}
+
+// validateRotateExtractSelector validates the selector, source, pattern and
+// format of an extract table.
+func validateRotateExtractSelector(base string, e *ExtractPolicyConfig) error {
+	selectors := 0
+	if e.Name != "" {
+		selectors++
+	}
+	if e.JSONPath != "" {
+		selectors++
+	}
+	if e.Regex != "" {
+		selectors++
+	}
+	if selectors != 1 {
+		return fmt.Errorf("%s.extract must set exactly one of name, json_path, regex", base)
+	}
+	switch e.Source {
+	case rotateSourceHeader:
+		if e.Name == "" {
+			return fmt.Errorf("%s.extract: source \"header\" requires the name selector", base)
+		}
+	case rotateSourceBody:
+		if e.JSONPath == "" && e.Regex == "" {
+			return fmt.Errorf("%s.extract: source \"body\" requires json_path or regex", base)
+		}
+	default:
+		return fmt.Errorf("%s.extract.source must be \"header\" or \"body\"", base)
+	}
+	if e.Regex != "" {
+		if len(e.Regex) > rotateExprMaxRegexBytes {
+			return fmt.Errorf("%s.extract.regex must be <= %d bytes", base, rotateExprMaxRegexBytes)
+		}
+		if _, err := regexp.Compile(e.Regex); err != nil {
+			return fmt.Errorf("%s.extract.regex: invalid RE2 pattern: %w", base, err)
+		}
+	}
+	if !rotateExtractFormats[e.Format] {
+		return fmt.Errorf("%s.extract.format must be duration, retry_after, unix, rfc3339 or http_date", base)
+	}
+	return validateRotateExtractScope(base, e)
+}
+
+// validateRotateExtractScope validates the mandatory scope and its gate.
+func validateRotateExtractScope(base string, e *ExtractPolicyConfig) error {
+	if e.Scope == "" {
+		return fmt.Errorf("%s.extract.scope is required (node, pool or global)", base)
+	}
+	switch e.Scope {
+	case rotateScopeNode:
+	case rotateScopePool, rotateScopeGlobal:
+		if e.Gate == "" {
+			return fmt.Errorf("%s.extract.gate is required when scope = %q", base, e.Scope)
+		}
+	default:
+		return fmt.Errorf("%s.extract.scope must be node, pool or global", base)
+	}
+	return nil
+}
+
+// validateRotateExtractTiming validates the duration clamps and clock skew.
+func validateRotateExtractTiming(base string, e *ExtractPolicyConfig) error {
+	if e.Min.Duration < 0 {
+		return fmt.Errorf("%s.extract.min must be >= 0", base)
+	}
+	if e.Max.Duration < 0 {
+		return fmt.Errorf("%s.extract.max must be >= 0", base)
+	}
+	if e.Max.Duration > 0 && e.Max.Duration < e.Min.Duration {
+		return fmt.Errorf("%s.extract.max must be >= %s.extract.min", base, base)
+	}
+	if e.ClockSkew.Duration < 0 {
+		return fmt.Errorf("%s.extract.clock_skew must be >= 0", base)
+	}
+	if e.MaxClockSkew.Duration <= e.ClockSkew.Duration {
+		return fmt.Errorf("%s.extract.max_clock_skew must exceed %s.extract.clock_skew", base, base)
+	}
+	return nil
+}
+
+// validateRotateExtractRequest validates the request leg of from = "request".
+func validateRotateExtractRequest(base string, p *ReturnPolicyConfig) error {
+	if p.From != rotateFromRequest {
+		return nil
+	}
+	if p.Request == nil || p.Request.URL == "" {
+		return fmt.Errorf("%s.request.url is required when from = \"request\"", base)
+	}
+	return validateRotateRequest(base+".request", p.Request)
+}
+
+// validateRotateOnMissing validates the on_missing fallback clause.
+func validateRotateOnMissing(base string, p *ReturnPolicyConfig) error {
+	switch p.OnMissing {
+	case rotateOnMissingEvict:
+	case rotateOnMissingFallback:
+		if p.Fallback == "" {
+			return fmt.Errorf("%s.fallback must be set when on_missing = \"fallback\"", base)
+		}
+	default:
+		return fmt.Errorf("%s.on_missing must be fallback or evict", base)
+	}
+	return nil
+}
+
+// validateRotateChainShape carries the chain step-count rule; the reference
+// checks run once the whole policy table is known.
+func validateRotateChainShape(base string, p *ReturnPolicyConfig) error {
+	if len(p.Steps) < 1 || len(p.Steps) > rotateMaxChainSteps {
+		return fmt.Errorf("%s.steps must have 1..%d entries", base, rotateMaxChainSteps)
+	}
+	return nil
+}
+
+// validateRotateRequest carries the shared bounded-request rules (§17.5).
+func validateRotateRequest(base string, req *ProbeRequestConfig) error {
+	parsed, err := url.Parse(req.URL)
+	if err != nil {
+		return fmt.Errorf("%s.url does not parse: %w", base, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("%s.url: scheme %q is not allowed (http or https only)", base, parsed.Scheme)
+	}
+	if len(req.Body) > rotateRequestMaxBody {
+		return fmt.Errorf("%s.body must be <= %d bytes", base, rotateRequestMaxBody)
+	}
+	if req.Timeout.Duration <= 0 {
+		return fmt.Errorf("%s.timeout must be > 0", base)
+	}
+	if req.MaxResponseBody.Bytes < 1 || req.MaxResponseBody.Bytes > rotateRequestMaxResponseBody {
+		return fmt.Errorf("%s.max_response_body must be within 1..%d bytes (16 MiB)", base, rotateRequestMaxResponseBody)
+	}
+	return nil
+}
+
+// validateRotatePolicyRefs resolves pool/trigger/step/fallback references and
+// the chain/extract cross-policy rules (§11.2 Policy refs, Extract).
+func validateRotatePolicyRefs(r *RotateConfig, names map[string]int) error {
+	if r.Pool.Return != rotateKindCycle {
+		if _, ok := names[r.Pool.Return]; !ok {
+			return fmt.Errorf("rotate.pool.return: unknown return policy %q", r.Pool.Return)
+		}
+	}
+	referenced := rotateTriggerReturnSet(r)
+	for i := range r.ReturnPolicies {
+		p := &r.ReturnPolicies[i]
+		base := fmt.Sprintf("rotate.return_policy[%d]", i)
+		if p.Kind == rotateKindChain {
+			if err := validateRotateChainRefs(base, p, names, r.ReturnPolicies); err != nil {
+				return err
+			}
+		}
+		if p.Kind == rotateKindExtract && p.From == rotateFromTrigger && !referenced[p.Name] {
+			return fmt.Errorf("%s.from = \"trigger\" requires a trigger with return = %q", base, p.Name)
+		}
+		if p.Fallback != "" {
+			idx, ok := names[p.Fallback]
+			if !ok || r.ReturnPolicies[idx].Kind != rotateKindFixed {
+				return fmt.Errorf("%s.fallback must name a fixed policy", base)
+			}
+		}
+	}
+	return nil
+}
+
+// rotateTriggerReturnSet is the set of policies some trigger overrides with.
+func rotateTriggerReturnSet(r *RotateConfig) map[string]bool {
+	refs := make(map[string]bool, len(r.Triggers))
+	for i := range r.Triggers {
+		if name := r.Triggers[i].Return; name != "" {
+			refs[name] = true
+		}
+	}
+	return refs
+}
+
+// validateRotateChainRefs resolves a chain's steps and on_failure (§6.5.2).
+func validateRotateChainRefs(
+	base string,
+	p *ReturnPolicyConfig,
+	names map[string]int,
+	policies []ReturnPolicyConfig,
+) error {
+	for _, step := range p.Steps {
+		idx, ok := names[step]
+		if !ok {
+			return fmt.Errorf("%s.steps: unknown return policy %q", base, step)
+		}
+		switch policies[idx].Kind {
+		case rotateKindFixed, rotateKindProbe:
+		case rotateKindExtract:
+			if policies[idx].From != rotateFromRequest {
+				return fmt.Errorf("%s.steps: extract step %q must use from = \"request\"", base, step)
+			}
+		default:
+			return fmt.Errorf("%s.steps: %q is a %s policy; chain steps must be fixed, probe or extract",
+				base, step, policies[idx].Kind)
+		}
+	}
+	if p.OnFailure == rotateOnFailureEvict {
+		return nil
+	}
+	idx, ok := names[p.OnFailure]
+	if p.OnFailure == "" || !ok || policies[idx].Kind != rotateKindFixed {
+		return fmt.Errorf("%s.on_failure must be \"evict\" or a fixed policy", base)
+	}
+	return nil
+}
+
+// validateRotateTriggers validates the trigger expressions and return
+// overrides (§8.2, §11.2).
+func validateRotateTriggers(r *RotateConfig, names map[string]int) error {
+	for i := range r.Triggers {
+		t := &r.Triggers[i]
+		base := fmt.Sprintf("rotate.trigger[%d]", i)
+		if err := validateRawExpr(base+".when", t.When, r.Intercept); err != nil {
+			return err
+		}
+		if t.Return == "" || t.Return == rotateKindCycle {
+			continue
+		}
+		if _, ok := names[t.Return]; !ok {
+			return fmt.Errorf("%s.return: unknown return policy %q", base, t.Return)
+		}
+	}
+	return nil
+}
+
+// validateRotateMimicry carries the mimicry rules (§11.2, §15.11).
+func validateRotateMimicry(r *RotateConfig, hasProbeExtract bool) error {
+	m := &r.Mimicry
+	if m.Profile != "" && !rotateProfiles[m.Profile] {
+		return errors.New("rotate.mimicry.profile must be chrome, firefox, safari or edge (or empty for capture-only)")
+	}
+	if (hasProbeExtract || m.OnReplayFailure == rotateReplayProfile) && m.Profile == "" {
+		return errors.New("rotate.mimicry.profile must be set when a probe or extract return policy exists " +
+			"or rotate.mimicry.on_replay_failure = \"profile\"")
+	}
+	if m.Enabled && !r.Intercept {
+		return errors.New("rotate.mimicry.enabled = true requires rotate.intercept = true")
+	}
+	if m.Enabled && !capability.Supported {
+		return errors.New("rotate.mimicry.enabled = true requires a build with the mimicry wrapper " +
+			"(-tags nomimicry rejects it)")
+	}
+	if m.H2 && !m.Enabled {
+		return errors.New("rotate.mimicry.h2 = true requires rotate.mimicry.enabled = true")
+	}
+	switch m.OnReplayFailure {
+	case rotateReplayPassthrough, rotateReplayProfile, rotateReplayFail:
+	default:
+		return errors.New("rotate.mimicry.on_replay_failure must be passthrough, profile or fail")
+	}
+	if m.AffinityWindow.Duration < 0 {
+		return errors.New("rotate.mimicry.affinity_window must be >= 0")
+	}
+	return nil
+}
+
+// validateRotateListener carries the active-listener rules (§11.2 Listener,
+// Interception).
+func validateRotateListener(c *Config) error {
+	if err := validateRotateListenerPort(c); err != nil {
+		return err
+	}
+	return validateRotateIntercept(&c.Rotate)
+}
+
+// validateRotateListenerPort validates the client-facing port and every
+// documented collision (§11.2, §11.3).
+func validateRotateListenerPort(c *Config) error {
+	r := &c.Rotate
+	if r.HTTPPort == 0 {
+		return errors.New("rotate.http_port must be set when rotate.enabled = true")
+	}
+	if !rotateInRange(r.HTTPPort) {
+		return fmt.Errorf("rotate.http_port must be within %d..%d", rotatePortMin, rotatePortMax)
+	}
+	if r.HTTPPort == r.InternalPort {
+		return errors.New("rotate.http_port must differ from rotate.internal_port")
+	}
+	if r.HTTPPort == r.InternalUDPPort {
+		return errors.New("rotate.http_port must differ from rotate.internal_udp_port")
+	}
+	if r.QUIC.Enabled && r.HTTPPort == r.QUIC.Port {
+		return errors.New("rotate.http_port must differ from rotate.quic.port")
+	}
+	if err := validateRotateCoreCollision(r.HTTPPort, "rotate.http_port", c.Core); err != nil {
+		return err
+	}
+	if err := validateRotateReservedCollision(r.HTTPPort, "rotate.http_port"); err != nil {
+		return err
+	}
+	return validateRotateInternalPorts(c)
+}
+
+// validateRotateIntercept validates the MITM opt-in surface.
+func validateRotateIntercept(r *RotateConfig) error {
+	if !r.Intercept {
+		return nil
+	}
+	if len(r.InterceptPorts) == 0 {
+		return errors.New("rotate.intercept_ports must be non-empty when rotate.intercept = true")
+	}
+	for _, port := range r.InterceptPorts {
+		if !rotateInRange(port) {
+			return fmt.Errorf("rotate.intercept_ports entries must be within %d..%d", rotatePortMin, rotatePortMax)
+		}
+	}
+	for _, glob := range r.InterceptBypass {
+		if _, err := path.Match(glob, ""); err != nil {
+			return errors.New("rotate.intercept_bypass entries must be valid host globs")
+		}
+	}
+	return nil
+}
+
+// validateRotateInternalPorts keeps the loopback in-rot ports distinct.
+func validateRotateInternalPorts(c *Config) error {
+	r := &c.Rotate
+	if r.InternalPort == r.InternalUDPPort {
+		return errors.New("rotate.internal_port must differ from rotate.internal_udp_port")
+	}
+	if !rotateInRange(r.InternalPort) {
+		return fmt.Errorf("rotate.internal_port must be within %d..%d", rotatePortMin, rotatePortMax)
+	}
+	if !rotateInRange(r.InternalUDPPort) {
+		return fmt.Errorf("rotate.internal_udp_port must be within %d..%d", rotatePortMin, rotatePortMax)
+	}
+	if err := validateRotateCoreCollision(r.InternalPort, "rotate.internal_port", c.Core); err != nil {
+		return err
+	}
+	if err := validateRotateReservedCollision(r.InternalPort, "rotate.internal_port"); err != nil {
+		return err
+	}
+	if err := validateRotateCoreCollision(r.InternalUDPPort, "rotate.internal_udp_port", c.Core); err != nil {
+		return err
+	}
+	return validateRotateReservedCollision(r.InternalUDPPort, "rotate.internal_udp_port")
+}
+
+// validateRotateCoreCollision rejects a port colliding with the [core] ports.
+func validateRotateCoreCollision(port int, key string, core CoreConfig) error {
+	for _, other := range []struct {
+		port int
+		name string
+	}{
+		{core.SocksPort, "core.socks_port"},
+		{core.HTTPPort, "core.http_port"},
+		{core.APIPort, "core.api_port"},
+	} {
+		if port == other.port {
+			return fmt.Errorf("%s must differ from %s (%d)", key, other.name, other.port)
+		}
+	}
+	return nil
+}
+
+// rotateReservedPorts are the owner's documented reserved ports (§11.3).
+var rotateReservedPorts = []struct {
+	port int
+	name string
+}{
+	{10808, "the owner's reserved SOCKS port 10808"},
+	{10809, "the owner's reserved HTTP port 10809"},
+	{15490, "the owner's reserved API port 15490"},
+}
+
+// validateRotateReservedCollision rejects a collision with a reserved port.
+func validateRotateReservedCollision(port int, key string) error {
+	for _, reserved := range rotateReservedPorts {
+		if port == reserved.port {
+			return fmt.Errorf("%s must differ from %s", key, reserved.name)
+		}
+	}
+	return nil
+}
+
+// rotateInRange reports whether v is a valid TCP/UDP port.
+func rotateInRange(v int) bool {
+	return v >= rotatePortMin && v <= rotatePortMax
+}
+
+// validateRotateQUIC carries the QUIC listener rules (§11.2 QUIC).
+func validateRotateQUIC(c *Config) error {
+	r := &c.Rotate
+	q := &r.QUIC
+	if !q.Enabled {
+		return nil
+	}
+	if err := validateRotateQUICAddress(c, q); err != nil {
+		return err
+	}
+	if err := validateRotateQUICLimits(r, q); err != nil {
+		return err
+	}
+	bind := q.Bind
+	if bind == "" {
+		bind = r.Bind
+	}
+	if !rotateIsLoopbackBind(bind) && (!r.AllowNonLoopback || r.Username == "") {
+		return errors.New("rotate.quic.bind: a non-loopback bind requires rotate.allow_non_loopback = true " +
+			"and listener auth")
+	}
+	return nil
+}
+
+// validateRotateQUICAddress validates the QUIC port and host name.
+func validateRotateQUICAddress(c *Config, q *RotateQUICConfig) error {
+	r := &c.Rotate
+	if q.Port == 0 {
+		return errors.New("rotate.quic.port must be set when rotate.quic.enabled = true")
+	}
+	if !rotateInRange(q.Port) {
+		return fmt.Errorf("rotate.quic.port must be within %d..%d", rotatePortMin, rotatePortMax)
+	}
+	if q.Port == r.HTTPPort {
+		return errors.New("rotate.quic.port must differ from rotate.http_port")
+	}
+	if q.Port == r.InternalPort {
+		return errors.New("rotate.quic.port must differ from rotate.internal_port")
+	}
+	if q.Port == r.InternalUDPPort {
+		return errors.New("rotate.quic.port must differ from rotate.internal_udp_port")
+	}
+	if err := validateRotateCoreCollision(q.Port, "rotate.quic.port", c.Core); err != nil {
+		return err
+	}
+	if err := validateRotateReservedCollision(q.Port, "rotate.quic.port"); err != nil {
+		return err
+	}
+	if q.Host == "" {
+		return errors.New("rotate.quic.host must be set when rotate.quic.enabled = true")
+	}
+	if !rotateValidHost(q.Host) {
+		return errors.New("rotate.quic.host must be a DNS name or IP literal without scheme, port or path")
+	}
+	return nil
+}
+
+// validateRotateQUICLimits validates the per-flow and datagram bounds.
+func validateRotateQUICLimits(r *RotateConfig, q *RotateQUICConfig) error {
+	if q.MaxFlows < 1 || q.MaxFlows > r.Slots {
+		return errors.New("rotate.quic.max_flows must be within 1..rotate.slots")
+	}
+	if q.MaxUDPPayload < rotateMinUDPPayload || q.MaxUDPPayload > rotateMaxUDPPayload {
+		return fmt.Errorf("rotate.quic.max_udp_payload must be within %d..%d", rotateMinUDPPayload, rotateMaxUDPPayload)
+	}
+	return nil
+}
+
+// rotateValidHost accepts a DNS hostname or an IP literal without scheme,
+// port or path.
+func rotateValidHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/: \t") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	return rotateHostnameRE.MatchString(host)
+}
+
+// validateRawExpr validates one decoded §8.2 tree: exactly one operator or
+// predicate per node, 1..16 children for all/any, 64 nodes, depth 8, and
+// every RE2 pattern compiled at load.
+func validateRawExpr(name string, e *RawExpr, intercept bool) error {
+	nodes := 0
+	return walkRawExpr(name, e, 1, &nodes, intercept)
+}
+
+// walkRawExpr is the recursive node walk shared by triggers and probe
+// matchers.
+func walkRawExpr(name string, e *RawExpr, depth int, nodes *int, intercept bool) error {
+	*nodes++
+	if *nodes > rotateExprMaxNodes {
+		return fmt.Errorf("%s: expression exceeds %d nodes", name, rotateExprMaxNodes)
+	}
+	if depth > rotateExprMaxDepth {
+		return fmt.Errorf("%s: expression depth exceeds %d", name, rotateExprMaxDepth)
+	}
+	if ops := e.operatorCount(); ops != 1 {
+		return fmt.Errorf("%s: node must carry exactly one operator or predicate, got %d", name, ops)
+	}
+	switch {
+	case e.All != nil:
+		return walkRawChildren(name+".all", e.All, depth, nodes, intercept)
+	case e.Any != nil:
+		return walkRawChildren(name+".any", e.Any, depth, nodes, intercept)
+	case e.Not != nil:
+		return walkRawExpr(name+".not", e.Not, depth+1, nodes, intercept)
+	}
+	return validateRawPredicate(name, e, intercept)
+}
+
+// walkRawChildren validates an all/any child list and recurses.
+func walkRawChildren(name string, children []RawExpr, depth int, nodes *int, intercept bool) error {
+	if len(children) < 1 || len(children) > rotateExprMaxChildren {
+		return fmt.Errorf("%s must have 1..%d children, got %d", name, rotateExprMaxChildren, len(children))
+	}
+	for i := range children {
+		if err := walkRawExpr(fmt.Sprintf("%s[%d]", name, i), &children[i], depth+1, nodes, intercept); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRawPredicate validates the single predicate a leaf node carries.
+func validateRawPredicate(name string, e *RawExpr, intercept bool) error {
+	switch {
+	case e.StatusIn != nil:
+		return validateStatusIn(name+".status_in", e.StatusIn, intercept)
+	case e.Header != nil:
+		return validatePredicate(name+".header", e.Header, intercept)
+	case e.Cookie != nil:
+		return validatePredicate(name+".cookie", e.Cookie, intercept)
+	case e.BodyContains != nil:
+		return validateBodyContains(name+".body_contains", *e.BodyContains, intercept)
+	case e.BodyMatches != nil:
+		return validateBodyMatches(name+".body_matches", *e.BodyMatches, intercept)
+	case e.TTFBMSGT != nil:
+		return validatePositiveGT(name+".ttfb_ms_gt", *e.TTFBMSGT, intercept)
+	case e.TotalMSGT != nil:
+		return validatePositiveGT(name+".total_ms_gt", *e.TotalMSGT, intercept)
+	case e.SessionAgeGT != nil:
+		if e.SessionAgeGT.Duration < 0 {
+			return fmt.Errorf("%s.session_age_gt must be >= 0", name)
+		}
+	case e.RequestsGT != nil:
+		if *e.RequestsGT < 0 {
+			return fmt.Errorf("%s.requests_gt must be >= 0", name)
+		}
+	case e.TransportErrorIn != nil:
+		return validateTransportErrors(name+".transport_error_in", e.TransportErrorIn)
+	}
+	return nil
+}
+
+// requireRotateIntercept enforces §8.3: every HTTP-layer predicate needs the
+// explicit MITM opt-in, even for plain-HTTP-only deployments.
+func requireRotateIntercept(name string, intercept bool) error {
+	if !intercept {
+		return fmt.Errorf("%s requires rotate.intercept = true", name)
+	}
+	return nil
+}
+
+// validateStatusIn validates the status_in predicate (§8.2).
+func validateStatusIn(name string, values []int, intercept bool) error {
+	if err := requireRotateIntercept(name, intercept); err != nil {
+		return err
+	}
+	if len(values) == 0 {
+		return fmt.Errorf("%s must not be empty", name)
+	}
+	for _, v := range values {
+		if v < rotateStatusMin || v > rotateStatusMax {
+			return fmt.Errorf("%s entries must be within %d..%d", name, rotateStatusMin, rotateStatusMax)
+		}
+	}
+	return nil
+}
+
+// validatePredicate validates a header/cookie predicate (§8.2).
+func validatePredicate(name string, p *PredicateConfig, intercept bool) error {
+	if err := requireRotateIntercept(name, intercept); err != nil {
+		return err
+	}
+	if p.Name == "" {
+		return fmt.Errorf("%s.name must be non-empty", name)
+	}
+	ops := 0
+	if p.ValueEquals != nil {
+		ops++
+	}
+	if p.ValueMatches != nil {
+		ops++
+	}
+	if p.Present != nil {
+		ops++
+	}
+	if ops != 1 {
+		return fmt.Errorf("%s must carry exactly one of value_equals, value_matches, present", name)
+	}
+	if p.ValueMatches != nil {
+		if len(*p.ValueMatches) > rotateExprMaxRegexBytes {
+			return fmt.Errorf("%s.value_matches must be <= %d bytes", name, rotateExprMaxRegexBytes)
+		}
+		if _, err := regexp.Compile(*p.ValueMatches); err != nil {
+			return fmt.Errorf("%s.value_matches: invalid RE2 pattern: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateBodyContains validates the body_contains literal cap (§8.2).
+func validateBodyContains(name, value string, intercept bool) error {
+	if err := requireRotateIntercept(name, intercept); err != nil {
+		return err
+	}
+	if len(value) > rotateExprMaxBodyLiteral {
+		return fmt.Errorf("%s must be <= %d bytes", name, rotateExprMaxBodyLiteral)
+	}
+	return nil
+}
+
+// validateBodyMatches validates the body_matches pattern cap and RE2 syntax.
+func validateBodyMatches(name, pattern string, intercept bool) error {
+	if err := requireRotateIntercept(name, intercept); err != nil {
+		return err
+	}
+	if len(pattern) > rotateExprMaxRegexBytes {
+		return fmt.Errorf("%s must be <= %d bytes", name, rotateExprMaxRegexBytes)
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("%s: invalid RE2 pattern: %w", name, err)
+	}
+	return nil
+}
+
+// validatePositiveGT validates the integer-greater-than predicates.
+func validatePositiveGT(name string, value int, intercept bool) error {
+	if err := requireRotateIntercept(name, intercept); err != nil {
+		return err
+	}
+	if value <= 0 {
+		return fmt.Errorf("%s must be > 0", name)
+	}
+	return nil
+}
+
+// validateTransportErrors validates the transport_error_in classifier set.
+func validateTransportErrors(name string, values []string) error {
+	if len(values) == 0 {
+		return fmt.Errorf("%s must not be empty", name)
+	}
+	for _, v := range values {
+		if !rotateTransportErrors[v] {
+			return fmt.Errorf("%s entries must be timeout, reset, tls, dns, refused or eof", name)
+		}
+	}
+	return nil
 }

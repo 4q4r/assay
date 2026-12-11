@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -445,6 +446,20 @@ func closeServiceWired(deps watchDeps) {
 	}
 }
 
+// resolveWatchExecutable resolves the running binary path once, failing
+// loud when it cannot be determined — no guessing.
+func resolveWatchExecutable() (string, string, string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", "", "", fmt.Errorf("watch: resolve executable: %w", err)
+	}
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", "", "", fmt.Errorf("watch: eval symlinks for executable: %w", err)
+	}
+	return exe, filepath.Dir(exe), filepath.Base(exe), nil
+}
+
 // runWatch wires the daemon: watchdog → shared registry → core manager
 // (bootstrap spawn per S2) → scheduler with a between-stage shutdown
 // checkpoint → signal-driven graceful stop (exit 0).
@@ -457,6 +472,14 @@ func closeServiceWired(deps watchDeps) {
 // the SIGTERM shutdown (A2: a daemon restart never leaves the core dead —
 // the pidfile lets the next daemon adopt it).
 func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
+	// Rotation is config-complete but the supervisor is not wired yet
+	// (implementation task 12). Fail loud before any dependency is touched
+	// rather than silently running without the proxy the operator enabled.
+	if cfg.Rotate.Enabled {
+		return errors.New("rotate.enabled = true: the rotation supervisor is not wired in this build " +
+			"(implementation task 12)")
+	}
+
 	// The daemon's lifetime channel: the crash supervisor and the scheduler
 	// both watch it; SIGTERM closes it after the current stage finishes.
 	stop := make(chan struct{})
@@ -493,16 +516,10 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 
 	// Resolve the running binary path once (fail loud if it cannot be
 	// determined — no guessing).
-	exe, err := os.Executable()
+	exe, exeDir, exeBase, err := resolveWatchExecutable()
 	if err != nil {
-		return fmt.Errorf("watch: resolve executable: %w", err)
+		return err
 	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return fmt.Errorf("watch: eval symlinks for executable: %w", err)
-	}
-	exeDir := filepath.Dir(exe)
-	exeBase := filepath.Base(exe)
 
 	// The waves share the watchdog-maintained registry: the fetch stage
 	// snapshots it once at wave start, so a mid-wave hot-reload never
