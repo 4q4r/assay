@@ -201,12 +201,14 @@ func TestPlanAObservatoryShape(t *testing.T) {
 }
 
 func TestEmptyPoolRefusesObservatoryAndBalancers(t *testing.T) {
-	// L1/L2 HARD GATES: empty pool → no pool observatory, no pool balancers
+	// L1/L2 HARD GATES for the rotation-disabled baseline (this fixture has
+	// no Rotation): empty pool → no pool observatory, no pool balancers
 	// (the balancers key is absent entirely), no pool outbounds; the
-	// bootstrap outbounds are exactly direct+block.
+	// bootstrap outbounds are exactly direct+block. An enabled rotation is a
+	// different shape and emits the observatory by design (§18.3).
 	m := doRender(t, nil, &model.Selection{})
 	_, has := m["observatory"]
-	assert.False(t, has, "L1: empty pool must not render an observatory (busy-loop on 26.3.27)")
+	assert.False(t, has, "L1: an empty pool with rotation disabled must not render an observatory (busy-loop on 26.3.27)")
 	routing, ok := m["routing"].(map[string]any)
 	require.True(t, ok)
 	_, hasBalancers := routing["balancers"]

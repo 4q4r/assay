@@ -7,13 +7,16 @@ package render_test
 // leastLoad balancer per slot whose selector matches no outbound and whose
 // fallback is block (override-only picking, fail closed), one user-scoped
 // rule per slot inserted after the api rule and before the pool routes, and
-// an observatory block even when the selection is empty (leastLoad and the
-// fallback strategy require the observatory feature at core build).
+// an observatory block even when the selection is empty (the slot leastLoad
+// strategy requires the observatory feature at core build). An incomplete
+// slot input must fail the render loud (review I1), and the enabled shapes
+// must clear the real core's `run -test`.
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -92,7 +95,8 @@ func rotateBalancerObject(t *testing.T, m map[string]any, i int) map[string]any 
 	require.True(t, ok, "balancers array present")
 	want := fmt.Sprintf("rot_%d", i)
 	for _, b := range raw {
-		bm := b.(map[string]any)
+		bm, isMap := b.(map[string]any)
+		require.True(t, isMap, "balancer entry is an object")
 		if bm["tag"] == want {
 			return bm
 		}
@@ -115,13 +119,21 @@ func TestRenderRotateDisabledByteIdentical(t *testing.T) {
 
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(disabledBytes, &m))
-	for _, inb := range m["inbounds"].([]any) {
-		im := inb.(map[string]any)
+	inbounds, ok := m["inbounds"].([]any)
+	require.True(t, ok, "inbounds array present")
+	for _, inb := range inbounds {
+		im, isMap := inb.(map[string]any)
+		require.True(t, isMap, "inbound entry is an object")
 		assert.NotEqual(t, "in-rot", im["tag"], "no rotation inbound when disabled")
 	}
-	routing := m["routing"].(map[string]any)
-	for _, raw := range routing["balancers"].([]any) {
-		tag, _ := raw.(map[string]any)["tag"].(string)
+	routing, ok := m["routing"].(map[string]any)
+	require.True(t, ok, "routing object present")
+	balancers, ok := routing["balancers"].([]any)
+	require.True(t, ok, "balancers array present")
+	for _, raw := range balancers {
+		bm, isMap := raw.(map[string]any)
+		require.True(t, isMap, "balancer entry is an object")
+		tag, _ := bm["tag"].(string)
 		assert.False(t, strings.HasPrefix(tag, "rot_"), "no rotation balancer when disabled")
 	}
 	for _, r := range ownRules(t, m) {
@@ -152,6 +164,15 @@ func TestRenderRotateStructure(t *testing.T) {
 	accounts, ok := settings["accounts"].([]any)
 	require.True(t, ok, "accounts decode as a JSON array, not a map")
 	require.Len(t, accounts, slots, "exactly one account per slot")
+
+	// Task 11 deferral: no rotation UDP surface is rendered yet.
+	rawInbounds, ok := m["inbounds"].([]any)
+	require.True(t, ok, "inbounds array present")
+	for _, raw := range rawInbounds {
+		im, isMap := raw.(map[string]any)
+		require.True(t, isMap, "inbound entry is an object")
+		assert.NotEqual(t, "in-rot-udp", im["tag"], "no rotation UDP inbound (UDP is Task 11)")
+	}
 	for i, raw := range accounts {
 		am, isMap := raw.(map[string]any)
 		require.True(t, isMap)
@@ -162,9 +183,15 @@ func TestRenderRotateStructure(t *testing.T) {
 
 	// Exactly slots rot_<i> balancers, override-only and fail-closed.
 	outbounds := outboundsOf(t, m)
+	routing, ok := m["routing"].(map[string]any)
+	require.True(t, ok, "routing object present")
+	balancers, ok := routing["balancers"].([]any)
+	require.True(t, ok, "balancers array present")
 	rotBalancerCount := 0
-	for _, raw := range m["routing"].(map[string]any)["balancers"].([]any) {
-		tag, _ := raw.(map[string]any)["tag"].(string)
+	for _, raw := range balancers {
+		bm, isMap := raw.(map[string]any)
+		require.True(t, isMap, "balancer entry is an object")
+		tag, _ := bm["tag"].(string)
 		if strings.HasPrefix(tag, "rot_") {
 			rotBalancerCount++
 		}
@@ -175,7 +202,8 @@ func TestRenderRotateStructure(t *testing.T) {
 		strategy, ok := b["strategy"].(map[string]any)
 		require.True(t, ok, "rot_%d carries the leastLoad strategy", i)
 		assert.Equal(t, "leastLoad", strategy["type"])
-		st := strategy["settings"].(map[string]any)
+		st, ok := strategy["settings"].(map[string]any)
+		require.True(t, ok, "rot_%d carries leastLoad settings", i)
 		assert.InDelta(t, 1, st["expected"], 0.001)
 		assert.InDelta(t, 0.2, st["tolerance"], 0.001)
 		assert.Equal(t, "block", b["fallbackTag"], "unset override fails closed to block")
@@ -225,9 +253,9 @@ func TestRenderRotateStructure(t *testing.T) {
 }
 
 // TestRenderEnabledEmptyPoolKeepsObservatory pins design §18.3: an enabled
-// rotation with an empty selection still emits the observatory block —
-// leastLoad (slot balancers) and the block fallback require the observatory
-// feature at core build, and an empty pool is a normal post-wave state.
+// rotation with an empty selection still emits the observatory block — the
+// slot balancers' leastLoad strategy requires the observatory feature at core
+// build, and an empty pool is a normal post-wave state.
 func TestRenderEnabledEmptyPoolKeepsObservatory(t *testing.T) {
 	m := rotateRender(t, nil, &model.Selection{}, rotateEnabledInput(), nil)
 
@@ -239,8 +267,14 @@ func TestRenderEnabledEmptyPoolKeepsObservatory(t *testing.T) {
 
 	// The rotation surface still renders; the shared pool layer does not.
 	require.Len(t, ownRules(t, m), 1+8+1, "api rule + 8 slot rules + catch-all")
-	for _, raw := range m["routing"].(map[string]any)["balancers"].([]any) {
-		tag, _ := raw.(map[string]any)["tag"].(string)
+	routing, ok := m["routing"].(map[string]any)
+	require.True(t, ok, "routing object present")
+	balancers, ok := routing["balancers"].([]any)
+	require.True(t, ok, "balancers array present")
+	for _, raw := range balancers {
+		bm, isMap := raw.(map[string]any)
+		require.True(t, isMap, "balancer entry is an object")
+		tag, _ := bm["tag"].(string)
 		assert.False(t, strings.HasPrefix(tag, "pool_"), "no shared pool balancer on an empty pool")
 	}
 	catch := ownCatchAll(t, m)
@@ -259,8 +293,13 @@ func TestRenderRotateSharedBalancersUnchanged(t *testing.T) {
 
 	shared := func(m map[string]any) map[string]map[string]any {
 		balancers := map[string]map[string]any{}
-		for _, raw := range m["routing"].(map[string]any)["balancers"].([]any) {
-			bm := raw.(map[string]any)
+		routing, ok := m["routing"].(map[string]any)
+		require.True(t, ok, "routing object present")
+		rawBalancers, ok := routing["balancers"].([]any)
+		require.True(t, ok, "balancers array present")
+		for _, raw := range rawBalancers {
+			bm, isMap := raw.(map[string]any)
+			require.True(t, isMap, "balancer entry is an object")
 			tag, _ := bm["tag"].(string)
 			if strings.HasPrefix(tag, "pool_") {
 				balancers[tag] = bm
@@ -308,4 +347,91 @@ func TestRenderRotateAccountsArrayShape(t *testing.T) {
 	}
 	require.Error(t, json.Unmarshal(settingsJSON, &asMap),
 		"a JSON object for accounts must not decode")
+}
+
+// TestRenderRotateRejectsIncompleteSlots pins the enabled preconditions
+// (review I1): an incomplete slot set must fail the render loud instead of
+// emitting an unauthenticated inbound (Slots 0) or empty stored passwords
+// (the pinned core authenticates an empty client password against them).
+// Nothing is rendered and no fallback credential is invented.
+func TestRenderRotateRejectsIncompleteSlots(t *testing.T) {
+	nodes, sel := twoCountrySelection(t)
+	byKey := map[string]*model.Node{}
+	for _, n := range nodes {
+		byKey[n.Key] = n
+	}
+
+	cases := []struct {
+		name     string
+		rotation *render.RotationRender
+		wantErr  []string
+	}{
+		{
+			name: "zero slots",
+			rotation: &render.RotationRender{
+				Enabled: true, InternalPort: 10812, Slots: 0, Accounts: map[string]string{},
+			},
+			wantErr: []string{"Slots = 0"},
+		},
+		{
+			name: "unusable port",
+			rotation: &render.RotationRender{
+				Enabled: true, InternalPort: 0, Slots: 1,
+				Accounts: map[string]string{"rot-0": "pass-0"},
+			},
+			wantErr: []string{"InternalPort = 0"},
+		},
+		{
+			name: "missing credential",
+			rotation: &render.RotationRender{
+				Enabled: true, InternalPort: 10812, Slots: 2,
+				Accounts: map[string]string{"rot-0": "pass-0"},
+			},
+			wantErr: []string{"rot-1", "missing"},
+		},
+		{
+			name: "empty password",
+			rotation: &render.RotationRender{
+				Enabled: true, InternalPort: 10812, Slots: 2,
+				Accounts: map[string]string{"rot-0": "pass-0", "rot-1": ""},
+			},
+			wantErr: []string{"rot-1", "empty password"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, warnings, err := render.RenderOwnConfig(sel, ownCore(), nil, byKey, nil,
+				render.Config{Rotation: tc.rotation})
+			require.Error(t, err)
+			assert.Nil(t, out, "no config bytes on a rejected rotation input")
+			assert.Nil(t, warnings, "no warnings on a rejected rotation input")
+			for _, want := range tc.wantErr {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+}
+
+// TestRenderRotatePassesXrayTest validates the enabled rotation shapes against
+// the real core binary (the existing xrayTestConfig precedent, skip-guarded so
+// the gate stays hermetic where the binary is absent): both the realistic
+// non-empty-pool shape and the zero-node observatory shape must clear
+// `xray run -test`.
+func TestRenderRotatePassesXrayTest(t *testing.T) {
+	bin := "/usr/bin/xray"
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("xray binary not present at %s", bin)
+	}
+
+	nodes, sel := twoCountrySelection(t)
+	shapes := map[string][]byte{
+		"rotation-full-pool": rotateRenderBytes(t, nodes, sel, rotateEnabledInput(),
+			[]render.PoolRoute{{Balancer: "pool_nl", Domains: []string{"domain:example.com"}}}),
+		"rotation-empty-pool": rotateRenderBytes(t, nil, &model.Selection{}, rotateEnabledInput(), nil),
+	}
+	for name, cfg := range shapes {
+		t.Run(name, func(t *testing.T) {
+			xrayTestConfig(t, bin, cfg)
+		})
+	}
 }
