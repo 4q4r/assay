@@ -284,15 +284,19 @@ func (f *fixture) writeFiles(t *testing.T) {
 	require.NoError(t, os.MkdirAll(f.workDir, 0o750))
 }
 
-func (f *fixture) open(t *testing.T, client *fakeClient) *Session {
-	t.Helper()
-	f.writeFiles(t)
-	sess, err := Open(Config{
+func (f *fixture) config(client *fakeClient) Config {
+	return Config{
 		Cfg: &f.cfg, Nodes: f.nodes, Latest: f.latest, KnownAlive: f.knownAlive,
 		LivePath: f.livePath, SelectionPath: f.selectionPath, GeoBasePath: f.geoBasePath,
 		WorkDir: f.workDir, WaveSeq: 9,
 		Client: client, Out: f.out, Now: time.Now().UTC(),
-	})
+	}
+}
+
+func (f *fixture) open(t *testing.T, client *fakeClient) *Session {
+	t.Helper()
+	f.writeFiles(t)
+	sess, err := Open(f.config(client))
 	require.NoError(t, err)
 	require.NotNil(t, sess)
 	t.Cleanup(sess.Close)
@@ -739,6 +743,8 @@ func TestHijackVetoExcludesVariantBeforeCleanSibling(t *testing.T) {
 	require.Len(t, sel.Nodes, 1)
 	assert.Equal(t, clean.Key, sel.Nodes[0].Key, "the clean sibling stays eligible")
 	assert.Len(t, client.poolTags(), 1)
+	assert.Equal(t, 1, sel.HijackExcluded,
+		"the per-key veto is auditable even when rank saw only the clean sibling")
 }
 
 // TestHijackVetoDropsHeldPriorSelection is the F5 hold-rule case: a pending
@@ -834,4 +840,75 @@ func TestApplySuccessClearsUnpersistedMarker(t *testing.T) {
 	settleAlive(t, sess, a, 100)
 
 	assert.False(t, CoreUnpersisted(f.livePath), "a completed transaction clears the marker")
+}
+
+// TestOpenRefusesInheritedUnpersistedMarker is the R1 regression: a marker
+// left by a previous wave's crashed cycle means the core is ahead of
+// live.json. A new session must not start, diff routing against the stale
+// file, and clear the marker with a partial cycle; it refuses until the
+// activation stage reconciles, then streams again.
+func TestOpenRefusesInheritedUnpersistedMarker(t *testing.T) {
+	f := newFixture(t)
+	f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})
+	f.writeFiles(t)
+	require.NoError(t, markCoreUnpersisted(f.livePath))
+
+	sess, err := Open(f.config(newFakeClient()))
+	require.Nil(t, sess)
+	require.ErrorContains(t, err, "core has unpersisted streaming changes")
+
+	// Activation's full reconcile clears the marker; the next Open works.
+	require.NoError(t, ClearUnpersistedMarker(f.livePath))
+	sess, err = Open(f.config(newFakeClient()))
+	require.NoError(t, err)
+	require.NotNil(t, sess)
+	sess.Close()
+}
+
+// TestHeldPriorKeepsLatestAssignmentAfterRetag is the R3 regression: an
+// undecided prior key is retagged by an earlier cycle (its base country
+// changed), then two US peers take the freed running tags, then a better node
+// displaces it. heldPrior must restore the key's latest streamed tag, never
+// the static prior tag another key now owns (RenderOwnConfig rejects the
+// duplicate and stops streaming), and s.prior must follow the assignment.
+func TestHeldPriorKeepsLatestAssignmentAfterRetag(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Select.SoftCap = 3
+	a := f.addNode(t, "a.example.com", "de", "Berlin", nodeOpts{alive: true, rtt: 500})
+	b := f.addNode(t, "b.example.com", "us", "NY", nodeOpts{alive: true, rtt: 300})
+	c := f.addNode(t, "c.example.com", "us", "LA", nodeOpts{alive: true, rtt: 150})
+	d := f.addNode(t, "d.example.com", "us", "SF", nodeOpts{alive: true, rtt: 1})
+	f.latest[a.Key] = aliveResult(a, 500)
+	f.latest[b.Key] = aliveResult(b, 300)
+	f.prior = &model.Selection{Nodes: []model.SelectedNode{{
+		Tag: "pool-us-01", Key: a.Key, Country: "us", City: "Berlin",
+		RTTMs: 500, Speed: 1_000_000,
+	}}}
+	client := newFakeClient()
+	sess := f.open(t, client)
+
+	// c folds in while a and b are pending: a's base country (de) beats its
+	// prior tag country (us), so the cycle moves it to pool-de-01 and the
+	// freed pool-us-01/pool-us-02 go to the US peers.
+	settleAlive(t, sess, c, 150)
+	assert.Equal(t, []string{"pool-de-01", "pool-us-01", "pool-us-02"}, client.poolTags())
+
+	// d displaces a (cap 3). a is still undecided (no verdict), so the hold
+	// rule restores it — with its current tag, not the static prior one.
+	settleAlive(t, sess, d, 1)
+
+	assert.NotContains(t, f.out.String(), "ERROR: streaming:")
+	sel := readSelectionFile(t, f.selectionPath)
+	require.Len(t, sel.Nodes, 4)
+	tags := make(map[string]string, len(sel.Nodes))
+	for _, sn := range sel.Nodes {
+		_, dup := tags[sn.Key]
+		require.False(t, dup, "a key appears twice")
+		tags[sn.Key] = sn.Tag
+	}
+	assert.Len(t, map[string]struct{}{
+		tags[a.Key]: {}, tags[b.Key]: {}, tags[c.Key]: {}, tags[d.Key]: {},
+	}, 4, "held and selected nodes never share a tag")
+	assert.Equal(t, "pool-de-01", tags[a.Key], "the held entry keeps the streamed assignment")
+	assert.Equal(t, "pool-us-03", tags[d.Key])
 }

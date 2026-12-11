@@ -160,7 +160,35 @@ func (s *Session) desiredSelection(running map[string]struct{}) *model.Selection
 		s.cfg.Cfg.Geo.TTL.Duration,
 		s.knownAlive,
 	)
+	// rank never sees the vetoed keys (they are filtered out above), so its
+	// own identity-record count cannot include them. Add the per-key veto
+	// exclusions here; the two inputs are disjoint, so a key is counted once.
+	sel.HijackExcluded += s.vetoedExclusions()
 	return s.stabilize(sel, running)
+}
+
+// vetoedExclusions counts the per-key hijack vetoes that rank could not see:
+// desiredSelection removes vetoed keys from rank's input, so the manifest
+// count must include them or a fresh positive report leaves HijackExcluded
+// at 0 (the selection file is the audit surface, model.Selection). A key
+// counts once (map iteration) and only when the veto actually removed a live
+// candidate this wave: filtered-set member, universe member (the slice rank
+// iterates), and an alive verdict.
+func (s *Session) vetoedExclusions() int {
+	n := 0
+	for key := range s.hijackVeto {
+		if _, inFiltered := s.filtered[key]; !inFiltered {
+			continue
+		}
+		if _, inUniverse := s.universe[key]; !inUniverse {
+			continue
+		}
+		if alive, ok := s.verdicts[key]; !ok || !alive {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // geoRecords returns the base records with the streamed records replacing the
@@ -207,14 +235,9 @@ func (s *Session) stabilize(sel *model.Selection, running map[string]struct{}) *
 	}
 	held := s.heldPrior(selected)
 	sort.Slice(held, func(i, j int) bool { return held[i].Key < held[j].Key })
+	s.normalizeHeldTags(held)
 
-	used := make(map[string]struct{}, len(running)+len(held)+len(sel.Nodes))
-	for tag := range running {
-		used[tag] = struct{}{}
-	}
-	for _, sn := range held {
-		used[sn.Tag] = struct{}{}
-	}
+	used := s.usedTags(running, held)
 
 	out := make([]model.SelectedNode, 0, len(sel.Nodes)+len(held))
 	// Reserve every kept prior tag BEFORE assigning a new one: rank order is
@@ -245,12 +268,84 @@ func (s *Session) stabilize(sel *model.Selection, running map[string]struct{}) *
 		s.claimTag(sn.Key, sn.Tag)
 		out = append(out, sn)
 	}
-	for _, sn := range held {
-		s.claimTag(sn.Key, sn.Tag)
-		out = append(out, sn)
+	for i := range held {
+		s.claimHeldTag(&held[i], used)
+		s.prior[held[i].Key] = held[i]
+		out = append(out, held[i])
 	}
 	sel.Nodes = out
 	return sel
+}
+
+// normalizeHeldTags reconciles held entries with this wave's latest streamed
+// assignment. A tag the key still owns is adopted, and its country token wins
+// over the previous wave's country field; a lost tag is cleared so the
+// assignment pass issues a fresh one. s.prior is a snapshot from the previous
+// wave and must not be trusted for a tag an earlier cycle already reassigned:
+// re-emitting it would duplicate the current owner's tag and RenderOwnConfig
+// rejects the selection.
+func (s *Session) normalizeHeldTags(held []model.SelectedNode) {
+	for i := range held {
+		tag, ok := s.ownedTag(held[i].Key)
+		if !ok {
+			held[i].Tag = ""
+			continue
+		}
+		held[i].Tag = tag
+		held[i].Country = countryOfTag(tag)
+	}
+}
+
+// usedTags seeds the assignment set: every running tag plus every held tag
+// that survived normalization.
+func (s *Session) usedTags(running map[string]struct{}, held []model.SelectedNode) map[string]struct{} {
+	used := make(map[string]struct{}, len(running)+len(held))
+	for tag := range running {
+		used[tag] = struct{}{}
+	}
+	for _, sn := range held {
+		if sn.Tag != "" {
+			used[sn.Tag] = struct{}{}
+		}
+	}
+	return used
+}
+
+// claimHeldTag assigns a held entry's tag: the normalized one when it
+// survived, otherwise the smallest free tag for its country. The tag is
+// recorded as owned so later cycles keep the assignment.
+func (s *Session) claimHeldTag(sn *model.SelectedNode, used map[string]struct{}) {
+	if sn.Tag == "" {
+		sn.Tag = nextTag(tagCountry(sn.Country), used)
+		used[sn.Tag] = struct{}{}
+	}
+	s.claimTag(sn.Key, sn.Tag)
+}
+
+// ownedTag returns the tag cached for key only when the ownership index still
+// maps it back to key. claimTag deletes a losing key's cache entry, but
+// s.prior is a snapshot from the previous wave: restoring its static tag
+// would duplicate the current owner (R3).
+func (s *Session) ownedTag(key string) (string, bool) {
+	tag, ok := s.tagByKey[key]
+	if !ok || !strings.HasPrefix(tag, poolOutboundPrefix) {
+		return "", false
+	}
+	owner, owned := s.tagOwner[tag]
+	if !owned || owner != key {
+		return "", false
+	}
+	return tag, true
+}
+
+// countryOfTag maps a pool tag's country token back to the raw country field:
+// xx is the unknown-geo pseudo-code, stored as "" in a SelectedNode.
+func countryOfTag(tag string) string {
+	cc := tagCountryOf(tag)
+	if cc == model.UnknownCountryCode {
+		return ""
+	}
+	return cc
 }
 
 // heldPrior returns the prior selection entries still pending this wave: in

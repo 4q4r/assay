@@ -187,8 +187,9 @@ type Session struct {
 // Open validates the wave gates and returns a running session. Any error means
 // streaming is disabled for this wave: the caller prints exactly one loud line
 // and continues the wave without streaming (a nil session is not an error
-// path). The gates are the design's §4.7 set: the running live.json exists and
-// is an object, it carries an observatory (empty-pool bootstrap guard), it
+// path). The gates are the design's §4.7 set: no inherited unpersisted marker
+// (the activation stage reconciles first), the running live.json exists and is
+// an object, it carries an observatory (empty-pool bootstrap guard), it
 // registers HandlerService, the core API answers, and the geo base / prior
 // selection are readable.
 func Open(cfg Config) (*Session, error) {
@@ -237,8 +238,14 @@ func prepareConfig(cfg *Config) error {
 
 // liveGates is §4.6/§4.7: the running config must be an object with an
 // observatory and HandlerService, and the core API must answer before any
-// session exists.
+// session exists. An inherited unpersisted marker also refuses startup: the
+// core is ahead of live.json, and a new cycle would diff routing against the
+// stale file, remove the marker after persisting, and leave the core
+// unreconciled (activation must take the full path first).
 func liveGates(livePath string, client OutboundClient) error {
+	if CoreUnpersisted(livePath) {
+		return errors.New("core has unpersisted streaming changes; the next activation reconciles")
+	}
 	live, err := readLiveFile(livePath)
 	if err != nil {
 		return fmt.Errorf("read live config: %w", err)
