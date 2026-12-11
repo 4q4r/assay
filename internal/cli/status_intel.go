@@ -397,12 +397,14 @@ func geoIdentityIndex(recs []*model.GeoRecord) map[string]*model.GeoRecord {
 
 // probeEvidenceDisplayWindow is the age bucket the funnel's Alive note
 // reports (investigator F9: "show the evidence age"). It is a DISPLAY
-// boundary, not an admission gate: admission applies [geo].ttl to the geo
-// record's last_probe (plus the known-alive rescue) inside rank.Select, and
-// `status` deliberately does not replay that gate — the funnel answers "what
-// did the current candidates' own probe say", not "what would rank admit
-// right now". This comment is the documented freshness boundary; the counter
-// never fabricates a freshness verdict.
+// boundary, not an admission gate: admission (RC6) applies [geo].ttl to the
+// key's own latest probe CheckedAt when the key has one, falling back to the
+// geo record's last_probe only for keys with no own result, plus the
+// known-alive rescue inside rank.Select. `status` deliberately does not
+// replay that gate — the funnel answers "what did the current candidates'
+// own probe say", not "what would rank admit right now". This comment is the
+// documented freshness boundary; the counter never fabricates a freshness
+// verdict.
 const probeEvidenceDisplayWindow = 24 * time.Hour
 
 // candidateFunnel carries the middle funnel stages, folded over the CURRENT

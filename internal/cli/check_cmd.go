@@ -112,6 +112,7 @@ func newCheckOptions(cfg *config.Config, p paths, targets []string, f checkFlags
 		XrayBin:          coreXrayBin(cfg),
 		GeoBasePath:      p.geoBase,
 		ProbeResultsPath: p.probeResults,
+		KnownAlivePath:   p.knownAlive,
 		NodesPath:        p.filtered,
 		GeoTTL:           cfg.Geo.TTL.Duration,
 		WorkDir:          p.workDir,

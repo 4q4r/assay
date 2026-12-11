@@ -887,19 +887,22 @@ func TestStatusFunnelCountsCandidatesNotArchive(t *testing.T) {
 // It does not call rank.admitCandidate and is therefore NOT an admission
 // replay; it pins that the emitted counters equal the candidate-scoped
 // probe/geo truth. Admission gates deliberately not replayed here:
-//   - freshEvidence ([geo].ttl): admission reads the geo record's last_probe
-//     (plus the known-alive rescue) against the resolved config; status does
-//     not load that config, and the Alive stage answers a narrower question
-//     (own latest probe result), so freshness cannot move these counters.
+//   - per-key freshness (RC6, [geo].ttl): admission reads the key's own
+//     latest probe CheckedAt (falling back to the geo record's last_probe
+//     only when the key has no own result, plus the known-alive rescue)
+//     against the resolved config; status does not load that config, and the
+//     Alive stage answers a narrower question (own latest probe result), so
+//     freshness cannot move these counters.
 //   - [select].only_clean: config-driven and absent by default; the Geo Clean
 //     stage always applies the evidence gate, which is stricter than the
 //     admission default (no clean filter).
 //   - known-alive rescue: status does not read known-alive.jsonl; a
 //     ka-rescued candidate is not counted as alive by its own probe.
-//   - identity-level aliveEvidence: rank admits on the geo record's Alive flag
-//     (last-key-wins, RC6); F9/RC5 deliberately reports per-key own-probe
-//     truth instead, so the funnel never inherits the identity flag's stale
-//     passes.
+//   - identity fallback (aliveEvidence): rank consults the geo record's Alive
+//     flag ONLY for keys without an own result (RC6 — the identity is
+//     scheme|host|port and last-key-wins); F9/RC5 deliberately reports
+//     per-key own-probe truth instead, so the funnel never inherits the
+//     identity flag's stale passes.
 func TestStatusFunnelDisplayGatesMatchProbeTruth(t *testing.T) {
 	cfgPath := statusCandidateArchiveFixture(t)
 	s := runStatusCaptured(t, cfgPath, func(cmd *cobra.Command) {
