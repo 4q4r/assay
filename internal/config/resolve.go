@@ -416,7 +416,9 @@ func configless(home string) (*Resolved, error) {
 		Probe: ProbeConfig{CalibrationEnabled: true},
 		// AutoUpdate default ON (D4) pre-seeded before decode-equivalent
 		// defaults, matching the Load path (an explicit false survives).
-		Core:       CoreConfig{AutoUpdate: true},
+		Core: CoreConfig{AutoUpdate: true},
+		// rotate.silent_swap default ON (D9), same pre-seed rule.
+		Rotate:     RotateConfig{SilentSwap: true},
 		Configless: true,
 	}
 	applyDefaults(cfg, true)
