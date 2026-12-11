@@ -37,6 +37,26 @@ func TestOverrideBalancerTargetArgv(t *testing.T) {
 	assert.Len(t, rec.calls, 1, "rejected arguments never reach the runner")
 }
 
+// TestOverrideBalancerTargetPreservesCancellationIdentity pins F1: the
+// production exec path kills the child and surfaces *exec.ExitError
+// ("signal: killed"), which is not errors.Is(context.Canceled) on its own.
+// The returned error must carry both identities so Task 6 can branch on the
+// wrapped error instead of re-reading ctx.
+func TestOverrideBalancerTargetPreservesCancellationIdentity(t *testing.T) {
+	rec := &recordedRunner{resp: func([]string) ([]byte, error) {
+		return nil, errors.New("signal: killed")
+	}}
+	client := newTestClient(rec)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := client.OverrideBalancerTarget(ctx, "rot_3", "pool-us-07")
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled, "the caller's cancellation identity survives")
+	assert.Contains(t, err.Error(), "signal: killed", "the exec failure stays traversable")
+	assert.Contains(t, err.Error(), "rot_3 -> pool-us-07", "the failed mapping is still named")
+}
+
 // TestOverrideBalancerTargetSurfacesExecError proves the core's stderr tail
 // reaches the operator: a swallowed override failure would leave the balancer
 // on its block fallback while the proxy believes the slot is pinned.

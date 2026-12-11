@@ -394,6 +394,20 @@ func TestEngineCancelledOverrideCoolsNode(t *testing.T) {
 	engine.Release(recovered)
 }
 
+// TestEngineRejectsRelativeSecretFile pins F2: a relative SecretFile makes
+// filepath.Dir resolve to "." and the mode tightening would chmod the process
+// CWD. The constructor rejects it before touching the filesystem.
+func TestEngineRejectsRelativeSecretFile(t *testing.T) {
+	core := &engineFakeCore{}
+	_, err := New(EngineConfig{
+		Slots:      1,
+		MaxConns:   4,
+		SecretFile: "slot.secret",
+	}, EngineDeps{Core: core})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "absolute")
+}
+
 // TestEngineGeoJoinUnlockService is the M3 end-to-end join: the caller turns
 // SelectedNode.Key into the node record, then into GeoIdentityOf, then into
 // the geo record the selector consumes. If any link uses the wrong key space,

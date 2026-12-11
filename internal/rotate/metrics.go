@@ -15,5 +15,5 @@ type Counters struct {
 	Waits            atomic.Uint64 // acquires that had to wait for a free slot
 	WaitMillis       atomic.Uint64 // rotation_wait_ms_total
 	Overrides        atomic.Uint64 // successfully applied balancer overrides
-	OverrideFailures atomic.Uint64 // override RPC failures (the node is removed from the ring)
+	OverrideFailures atomic.Uint64 // override RPCs that did not complete (cancellation included; cools, not removes)
 }

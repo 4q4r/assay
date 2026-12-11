@@ -226,6 +226,12 @@ func (ExecRunner) Run(ctx context.Context, argv []string, stdin []byte) ([]byte,
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err != nil {
+		// F1: exec.CommandContext reports a context-killed child as
+		// *exec.ExitError ("signal: killed"). Join the caller's context error
+		// so cancellation identity survives without hiding the exec failure.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
+		}
 		return stdout.Bytes(), fmt.Errorf("%w\n%s", err, tailRun(strings.TrimSpace(stderr.String())))
 	}
 	return stdout.Bytes(), nil

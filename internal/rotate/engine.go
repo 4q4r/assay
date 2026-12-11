@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +131,11 @@ func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
 	}
 	if cfg.SecretFile == "" {
 		return nil, errors.New("rotate: EngineConfig.SecretFile is required")
+	}
+	if !filepath.IsAbs(cfg.SecretFile) {
+		return nil, fmt.Errorf(
+			"rotate: EngineConfig.SecretFile %q must be an absolute path (a relative path would tighten the process CWD)",
+			cfg.SecretFile)
 	}
 	if cfg.BalancerPrefix == "" {
 		cfg.BalancerPrefix = rotateDefaultBalancerPrefix

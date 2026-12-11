@@ -24,6 +24,13 @@ func (c *Client) OverrideBalancerTarget(ctx context.Context, balancer, target st
 	}
 	argv := []string{c.bin, "api", "bo", "--server", c.server, "-b", balancer, target}
 	if _, err := c.runner.Run(ctx, argv, nil); err != nil {
+		// F1: a context-killed exec surfaces as *exec.ExitError, which is not
+		// errors.Is(context.Canceled). Join the caller's context error so the
+		// Task 6 adapter can branch on identity; a seam that already joined it
+		// (ExecRunner) must not be joined twice.
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
 		return fmt.Errorf("exec %s api bo (balancer %s -> %s): %w", c.bin, balancer, target, err)
 	}
 	return nil
