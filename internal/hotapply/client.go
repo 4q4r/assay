@@ -229,7 +229,11 @@ func (ExecRunner) Run(ctx context.Context, argv []string, stdin []byte) ([]byte,
 		// F1: exec.CommandContext reports a context-killed child as
 		// *exec.ExitError ("signal: killed"). Join the caller's context error
 		// so cancellation identity survives without hiding the exec failure.
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		// A context already done before the child started makes os/exec return
+		// ctx.Err() itself — joining it again would duplicate the text
+		// ("context canceled\ncontext canceled"); the balancer seam keeps the
+		// same guard.
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = errors.Join(err, ctxErr)
 		}
 		return stdout.Bytes(), fmt.Errorf("%w\n%s", err, tailRun(strings.TrimSpace(stderr.String())))

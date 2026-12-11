@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,19 +232,50 @@ func TestWritePayloadFileFailsLoudWithoutRouting(t *testing.T) {
 // a mutation run (stderr capture severed → this test fails).
 
 func TestExecRunnerCapturesStdoutStderrAndStatus(t *testing.T) {
-	if os.Getenv("HOTAPPLY_EXEC_HELPER") == "1" {
-		// Child side: re-executed by the parent block below with the marker
-		// set and -test.run pinned to this test only.
-		_, _ = fmt.Fprintln(os.Stdout, "hello-stdout")
-		_, _ = fmt.Fprintln(os.Stderr, "hello-stderr-tail")
-		os.Exit(3)
-	}
-	t.Setenv("HOTAPPLY_EXEC_HELPER", "1")
+	t.Setenv("HOTAPPLY_EXEC_HELPER", "exit3")
 	runner := ExecRunner{}
-	argv := []string{os.Args[0], "-test.run=TestExecRunnerCapturesStdoutStderrAndStatus$", "-test.count=1"}
+	argv := []string{os.Args[0], "-test.run=TestExecHelperProcess$", "-test.count=1"}
 	stdout, err := runner.Run(context.Background(), argv, nil)
 	require.Error(t, err, "the helper exits 3 — a non-zero child is an error, never a success")
 	assert.Contains(t, err.Error(), "exit status 3", "the exit status is preserved")
 	assert.Contains(t, err.Error(), "hello-stderr-tail", "the stderr tail reaches the error")
 	assert.Contains(t, string(stdout), "hello-stdout", "stdout is returned for parsing")
+}
+
+// TestExecRunnerJoinsContextCancellation pins F1's production half: a
+// context-killed exec keeps the caller's cancellation identity while the
+// child's failure text stays visible. Deleting the errors.Join in
+// ExecRunner.Run makes this test fail (RED proof in the task report).
+func TestExecRunnerJoinsContextCancellation(t *testing.T) {
+	t.Setenv("HOTAPPLY_EXEC_HELPER", "sleep")
+	runner := ExecRunner{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	argv := []string{os.Args[0], "-test.run=TestExecHelperProcess$", "-test.count=1"}
+	start := time.Now()
+	_, err := runner.Run(ctx, argv, nil)
+	require.Error(t, err, "a deadline-killed child is an error, never a success")
+	require.ErrorIs(t, err, context.DeadlineExceeded,
+		"the caller's cancellation identity survives the exec wrapper")
+	assert.Contains(t, err.Error(), "hotapply-helper-sleeping", "the child's stderr tail stays visible")
+	assert.Less(t, time.Since(start), 10*time.Second, "the child is killed at the deadline, not awaited")
+}
+
+// TestExecHelperProcess is the child side of the ExecRunner helper-process
+// tests: it acts only when HOTAPPLY_EXEC_HELPER names a mode.
+func TestExecHelperProcess(_ *testing.T) {
+	switch os.Getenv("HOTAPPLY_EXEC_HELPER") {
+	case "":
+		return // normal suite run: not a helper invocation
+	case "exit3":
+		_, _ = fmt.Fprintln(os.Stdout, "hello-stdout")
+		_, _ = fmt.Fprintln(os.Stderr, "hello-stderr-tail")
+		os.Exit(3)
+	case "sleep":
+		// Run past the parent's deadline so the exec is killed; the marker
+		// proves the stderr tail still reaches the error.
+		_, _ = fmt.Fprintln(os.Stderr, "hotapply-helper-sleeping")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
 }
