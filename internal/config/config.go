@@ -2100,6 +2100,10 @@ const (
 	rotateStatusMax                = 599
 )
 
+// rotateExprMaxMilliseconds caps ttfb_ms_gt and total_ms_gt at the largest
+// value whose millisecond conversion still fits time.Duration.
+const rotateExprMaxMilliseconds = int64(math.MaxInt64) / int64(time.Millisecond)
+
 // Rotation enum spellings. Constants keep the validation, the defaults and
 // the reference checks on one spelling.
 const (
@@ -3798,6 +3802,9 @@ func validatePositiveGT(name string, value int, intercept bool) error {
 	}
 	if value <= 0 {
 		return fmt.Errorf("%s must be > 0", name)
+	}
+	if int64(value) > rotateExprMaxMilliseconds {
+		return fmt.Errorf("%s must be <= %d", name, rotateExprMaxMilliseconds)
 	}
 	return nil
 }
