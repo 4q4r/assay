@@ -2714,15 +2714,19 @@ func runActivateStageWithStop(
 		defer release()
 	}
 
+	// A streaming cycle can change the running core and fail before writing
+	// live.json/selection.json. Its crash-safe marker forces the activation
+	// stage to reconcile the core even when the candidate bytes equal live.
+	forceReconcile := stream.CoreUnpersisted(ownLivePath(p))
 	candidate, err := os.ReadFile(ownCandidatePath(p))
 	if os.IsNotExist(err) {
-		return activateMissingCandidate(out, mgr, ownLivePath(p))
+		return activateMissingCandidate(out, mgr, ownLivePath(p), forceReconcile)
 	}
 	if err != nil {
 		return fmt.Errorf("activate: read candidate %s: %w", ownCandidatePath(p), err)
 	}
 	live, liveErr := os.ReadFile(ownLivePath(p))
-	if liveErr == nil {
+	if liveErr == nil && !forceReconcile {
 		handled, herr := activateHotOrNoop(cmd, cfg, p, mgr, candidate, live)
 		if herr != nil {
 			return herr
@@ -2764,6 +2768,17 @@ func runActivateStageWithStop(
 	if rerr := mgr.Restart(context.Background()); rerr != nil {
 		return fmt.Errorf("activate: core restart failed (the replaced config %s is on disk): %w",
 			ownLivePath(p), rerr)
+	}
+
+	// The full path is also the streaming reconcile: the core now runs the
+	// authoritative live config, so the crash-safe marker can go.
+	if forceReconcile {
+		if cerr := stream.ClearUnpersistedMarker(ownLivePath(p)); cerr != nil {
+			outf(out, "WARNING: activate: clearing the streaming reconcile marker failed: %v "+
+				"(the next activation retries)\n", cerr)
+		} else {
+			outf(out, "activate: reconciled the core after a streaming cycle changed it without persisting live.json\n")
+		}
 	}
 
 	outf(out, "%s\nbackup: %s\ndiff summary: %d pool nodes in the active set\n",
@@ -3101,8 +3116,24 @@ func recordWaveHotApplyState(dataDir string, out io.Writer, st *hotapply.State) 
 // to run — the clean loud no-op stands (a spawn attempt would fail on the
 // missing artifact). Neither shape feeds a strike (C3: no post-activation
 // health check runs for a no-op activation).
-func activateMissingCandidate(out io.Writer, mgr *core.Manager, livePath string) error {
+func activateMissingCandidate(out io.Writer, mgr *core.Manager, livePath string, forceReconcile bool) error {
 	if _, lerr := os.Stat(livePath); lerr == nil {
+		if forceReconcile {
+			// Full reconcile: the core may serve streamed outbounds the
+			// authoritative selection excludes. A restart on the last-good
+			// live config is the design's remedy (no rollback).
+			if rerr := mgr.Restart(context.Background()); rerr != nil {
+				return fmt.Errorf("activate: core reconcile after unpersisted streaming changes: %w", rerr)
+			}
+			if cerr := stream.ClearUnpersistedMarker(livePath); cerr != nil {
+				outf(out, "WARNING: activate: clearing the streaming reconcile marker failed: %v "+
+					"(the next activation retries)\n", cerr)
+			}
+			outf(out, "activate: no rendered own config candidate — the core was reconciled "+
+				"on the last-good live config after a streaming cycle changed it without "+
+				"persisting live.json\n")
+			return nil
+		}
 		if rerr := mgr.EnsureRunning(context.Background()); rerr != nil {
 			return fmt.Errorf("activate: core revive on the last-good live config: %w", rerr)
 		}

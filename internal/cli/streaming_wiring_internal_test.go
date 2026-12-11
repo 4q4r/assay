@@ -79,7 +79,12 @@ func streamingWiringFixture(t *testing.T) (*config.Config, paths, *model.Node) {
 	t.Setenv("HOME", filepath.Join(base, "home"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "xdg-data"))
-	t.Setenv("TMPDIR", filepath.Join(base, "tmp"))
+	// os.TempDir() reads TMPDIR on Unix but TMP/TEMP on Windows; redirect all
+	// three so runProbeWith's work-dir cleanup can never touch the real one.
+	tmpDir := filepath.Join(base, "tmp")
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
 	band := [2]int{nextCoreTestPort(), nextCoreTestPort()}
 	dataDir := filepath.Join(base, "state")
 	require.NoError(t, os.MkdirAll(dataDir, 0o750))

@@ -683,3 +683,155 @@ func TestUnreachableDisables(t *testing.T) {
 	require.Nil(t, sess)
 	require.ErrorContains(t, err, "core API unreachable")
 }
+
+// testVariantNode builds a node whose key differs from another variant while
+// sharing the GeoIdentity (scheme|host|port): the same server advertised with
+// different credentials, the shape the per-key hijack veto exists for.
+func testVariantNode(t *testing.T, host, uuid string) *model.Node {
+	t.Helper()
+	params := map[string]string{
+		"type": "tcp", "security": "reality", "sni": "donor.example",
+		"pbk": "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M", "sid": "b1",
+	}
+	return model.NewNode("s", "vless", uuid, host, 443, params)
+}
+
+func hijackReport(n *model.Node) geo.NodeReport {
+	return geo.NodeReport{
+		Key: n.Key, Class: geo.ClassUnknown,
+		Unlocks: &model.MediaUnlockStatus{
+			Hijack: true, CheckedAt: time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+}
+
+// TestHijackVetoExcludesVariantBeforeCleanSibling is the F5 regression: a
+// hijacked credential variant and a clean sibling share one identity record.
+// The hijacked variant's positive evidence must veto that key even when the
+// clean sibling's later report replaces the shared record — and the clean
+// sibling must stay admissible.
+func TestHijackVetoExcludesVariantBeforeCleanSibling(t *testing.T) {
+	f := newFixture(t)
+	hijacked := testVariantNode(t, "shared.example.com", "uuid-hijack")
+	clean := testVariantNode(t, "shared.example.com", "uuid-clean")
+	require.NotEqual(t, hijacked.Key, clean.Key)
+	require.Equal(t,
+		model.GeoIdentityOf(hijacked.Scheme, hijacked.Host, hijacked.Port),
+		model.GeoIdentityOf(clean.Scheme, clean.Host, clean.Port))
+	f.nodes = []*model.Node{hijacked, clean}
+	f.geo = []*model.GeoRecord{testGeo(hijacked, "us", "NY", 100, nodeOpts{alive: true})}
+	client := newFakeClient()
+	sess := f.open(t, client)
+
+	// The intercepted variant reports first. Without the per-key veto, its
+	// Hijack=true record is replaced by the clean sibling below and both are
+	// admitted (rank's record gate is identity-wide).
+	sess.OnSettle(hijacked, aliveResult(hijacked, 50))
+	sess.OnReport(hijacked, hijackReport(hijacked))
+	sess.barrier()
+	assert.Empty(t, client.poolTags(), "the hijacked variant is never admitted")
+
+	sess.OnSettle(clean, aliveResult(clean, 40))
+	sess.OnReport(clean, geo.NodeReport{Key: clean.Key, Class: geo.ClassUnknown})
+	sess.barrier()
+
+	sel := readSelectionFile(t, f.selectionPath)
+	require.Len(t, sel.Nodes, 1)
+	assert.Equal(t, clean.Key, sel.Nodes[0].Key, "the clean sibling stays eligible")
+	assert.Len(t, client.poolTags(), 1)
+}
+
+// TestHijackVetoDropsHeldPriorSelection is the F5 hold-rule case: a pending
+// prior selection would normally be held, but positive Hijack evidence for
+// its key must remove it from the streamed selection immediately.
+func TestHijackVetoDropsHeldPriorSelection(t *testing.T) {
+	f := newFixture(t)
+	n := f.addNode(t, "held.example.com", "us", "NY", nodeOpts{alive: true})
+	f.prior = &model.Selection{Nodes: []model.SelectedNode{{
+		Tag: "pool-us-01", Key: n.Key, Country: "us", City: "NY",
+		RTTMs: 100, Speed: 1_000_000,
+	}}}
+	client := newFakeClient()
+	client.running["pool-us-01"] = map[string]any{"tag": "pool-us-01", "protocol": "freedom"}
+	sess := f.open(t, client)
+
+	// No verdict this wave (the node is pending for the hold rule); only the
+	// report carries the positive evidence.
+	sess.OnReport(n, hijackReport(n))
+	sess.barrier()
+
+	assert.False(t, client.hasTag("pool-us-01"), "the veto removes the held prior selection")
+	sel := readSelectionFile(t, f.selectionPath)
+	assert.Empty(t, sel.Nodes)
+}
+
+// TestTagOwnershipSurvivesCapEvictionAndReentry is the F4 regression: a
+// folded node evicted by the cap keeps a stale tag cache. A later key reuses
+// the freed tag, and the evicted node re-enters alongside that key. Both must
+// never resolve to the same pool tag.
+func TestTagOwnershipSurvivesCapEvictionAndReentry(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Select.SoftCap = 2
+	a := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true, rtt: 500})
+	b := f.addNode(t, "b.example.com", "us", "LA", nodeOpts{alive: true, rtt: 400})
+	c := f.addNode(t, "c.example.com", "us", "SF", nodeOpts{alive: true, rtt: 100})
+	d := f.addNode(t, "d.example.com", "us", "SD", nodeOpts{alive: true, rtt: 50})
+	f.prior = &model.Selection{Nodes: []model.SelectedNode{{
+		Tag: "pool-us-01", Key: a.Key, Country: "us", City: "NY",
+		RTTMs: 500, Speed: 1_000_000,
+	}}}
+	client := newFakeClient()
+	sess := f.open(t, client)
+
+	settleAlive(t, sess, a, 500) // a keeps pool-us-01
+	settleAlive(t, sess, b, 400) // a+b selected under the cap
+	settleAlive(t, sess, c, 100) // c displaces a; c takes pool-us-03
+	settleAlive(t, sess, d, 50)  // d displaces b and reuses the freed pool-us-01
+
+	// b and c are gone; d and the re-entering a share the cap. a's cached
+	// pool-us-01 is stale: d already owns it.
+	sess.OnSettle(b, failedResult(b))
+	sess.OnSettle(c, failedResult(c))
+	sess.barrier()
+
+	sel := readSelectionFile(t, f.selectionPath)
+	require.Len(t, sel.Nodes, 2)
+	tags := make(map[string]string, len(sel.Nodes))
+	for _, sn := range sel.Nodes {
+		_, dup := tags[sn.Key]
+		require.False(t, dup, "a key appears twice")
+		tags[sn.Key] = sn.Tag
+	}
+	assert.Equal(t, "pool-us-01", tags[d.Key])
+	assert.NotEqual(t, "pool-us-01", tags[a.Key], "a stale cache must not duplicate d's tag")
+	assert.Len(t, map[string]struct{}{tags[a.Key]: {}, tags[d.Key]: {}}, 2)
+}
+
+// TestApplyFailureLeavesUnpersistedMarker pins the crash-safety half of F6:
+// a cycle that reached the core and failed before persistence leaves the
+// marker behind for the activation stage.
+func TestApplyFailureLeavesUnpersistedMarker(t *testing.T) {
+	f := newFixture(t)
+	a := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})
+	client := newFakeClient()
+	client.addErr = errors.New("simulated ado failure")
+	sess := f.open(t, client)
+
+	settleAlive(t, sess, a, 100)
+
+	assert.True(t, CoreUnpersisted(f.livePath), "a failed mutating cycle must leave the marker")
+	assert.Contains(t, f.out.String(), "streaming disabled for the rest of this wave")
+}
+
+// TestApplySuccessClearsUnpersistedMarker pins the other half: once the core
+// mutation and both file writes succeed, the marker is gone.
+func TestApplySuccessClearsUnpersistedMarker(t *testing.T) {
+	f := newFixture(t)
+	a := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})
+	sess := f.open(t, newFakeClient())
+	require.NoError(t, markCoreUnpersisted(f.livePath))
+
+	settleAlive(t, sess, a, 100)
+
+	assert.False(t, CoreUnpersisted(f.livePath), "a completed transaction clears the marker")
+}

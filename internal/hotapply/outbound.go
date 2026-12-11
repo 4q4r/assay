@@ -83,10 +83,12 @@ func writePayloadAt(dir, pattern string, raw []byte) (string, func(), error) {
 	path := f.Name()
 	cleanup := func() { _ = os.Remove(path) }
 	if err = f.Chmod(0o600); err != nil {
+		_ = f.Close() // release the handle before removing the partial file
 		cleanup()
 		return "", func() {}, fmt.Errorf("chmod payload temp file: %w", err)
 	}
 	if _, err = f.Write(raw); err != nil {
+		_ = f.Close() // release the handle before removing the partial file
 		cleanup()
 		return "", func() {}, fmt.Errorf("write payload temp file: %w", err)
 	}

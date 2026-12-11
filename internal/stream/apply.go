@@ -97,11 +97,25 @@ func (s *Session) applyCycle() error {
 		return cycleErr("live", err)
 	}
 	plan := diffOutbounds(desiredPool, livePool, running)
-	if err := s.applyCore(ctx, rendered, live, plan); err != nil {
+	// routingChanged is computed here (not inside applyCore) so the
+	// unpersisted marker is in place before the first mutating verb.
+	routingChanged := !sameCanonical(rendered["routing"], live["routing"])
+	coreWillChange := len(plan.remove) > 0 || len(plan.add) > 0 || routingChanged
+	if coreWillChange {
+		if err := markCoreUnpersisted(s.cfg.LivePath); err != nil {
+			return cycleErr("marker", err)
+		}
+	}
+	if err := s.applyCore(ctx, rendered, plan, routingChanged); err != nil {
 		return err
 	}
 	if err := s.writeTransaction(live, rendered, sel); err != nil {
 		return err
+	}
+	if coreWillChange {
+		if err := ClearUnpersistedMarker(s.cfg.LivePath); err != nil {
+			s.printf("WARNING: streaming: clearing the core-unpersisted marker failed: %v (the next activation reconciles)", err)
+		}
 	}
 	s.added += len(plan.add)
 	s.removed += len(plan.remove)
@@ -132,6 +146,9 @@ func (s *Session) runningTags(ctx context.Context) (map[string]struct{}, error) 
 func (s *Session) desiredSelection(running map[string]struct{}) *model.Selection {
 	nodes := make([]*model.Node, 0, len(s.universe))
 	for _, n := range s.universe {
+		if s.hijackVeto[n.Key] {
+			continue
+		}
 		nodes = append(nodes, n)
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Key < nodes[j].Key })
@@ -188,20 +205,7 @@ func (s *Session) stabilize(sel *model.Selection, running map[string]struct{}) *
 	for _, sn := range sel.Nodes {
 		selected[sn.Key] = struct{}{}
 	}
-	held := make([]model.SelectedNode, 0, len(s.prior))
-	for key, sn := range s.prior {
-		if _, inFiltered := s.filtered[key]; !inFiltered {
-			continue
-		}
-		if s.decided(key) {
-			continue
-		}
-		if _, already := selected[key]; already {
-			continue
-		}
-		held = append(held, sn)
-		selected[key] = struct{}{}
-	}
+	held := s.heldPrior(selected)
 	sort.Slice(held, func(i, j int) bool { return held[i].Key < held[j].Key })
 
 	used := make(map[string]struct{}, len(running)+len(held)+len(sel.Nodes))
@@ -219,10 +223,18 @@ func (s *Session) stabilize(sel *model.Selection, running map[string]struct{}) *
 	assigned := make([]string, len(sel.Nodes))
 	for i, sn := range sel.Nodes {
 		cc := tagCountry(sn.Country)
-		if prev, ok := s.tagByKey[sn.Key]; ok && tagCountryOf(prev) == cc {
-			assigned[i] = prev
-			used[prev] = struct{}{}
+		prev, ok := s.tagByKey[sn.Key]
+		if !ok || tagCountryOf(prev) != cc {
+			continue
 		}
+		// A tag cached for this key but currently owned by another key is a
+		// stale entry from a reassignment: keeping it would hand the same tag
+		// to two selected nodes.
+		if owner, owned := s.tagOwner[prev]; owned && owner != sn.Key {
+			continue
+		}
+		assigned[i] = prev
+		used[prev] = struct{}{}
 	}
 	for i, sn := range sel.Nodes {
 		if assigned[i] == "" {
@@ -230,15 +242,53 @@ func (s *Session) stabilize(sel *model.Selection, running map[string]struct{}) *
 			used[assigned[i]] = struct{}{}
 		}
 		sn.Tag = assigned[i]
-		s.tagByKey[sn.Key] = sn.Tag
+		s.claimTag(sn.Key, sn.Tag)
 		out = append(out, sn)
 	}
 	for _, sn := range held {
-		s.tagByKey[sn.Key] = sn.Tag
+		s.claimTag(sn.Key, sn.Tag)
 		out = append(out, sn)
 	}
 	sel.Nodes = out
 	return sel
+}
+
+// heldPrior returns the prior selection entries still pending this wave: in
+// the filtered set, undecided, and not already admitted by rank. Held keys are
+// added to selected so the tag pass reserves them once.
+func (s *Session) heldPrior(selected map[string]struct{}) []model.SelectedNode {
+	held := make([]model.SelectedNode, 0, len(s.prior))
+	for key, sn := range s.prior {
+		if _, inFiltered := s.filtered[key]; !inFiltered {
+			continue
+		}
+		if s.decided(key) {
+			continue
+		}
+		if _, already := selected[key]; already {
+			continue
+		}
+		held = append(held, sn)
+		selected[key] = struct{}{}
+	}
+	return held
+}
+
+// claimTag records key as tag's owner and invalidates a stale cache entry in
+// either direction. A tag reassigned to a later key must never stay cached
+// under its previous owner: otherwise a cap-evicted node that re-enters later
+// can be handed a tag another selected key already owns (duplicate pool tags).
+func (s *Session) claimTag(key, tag string) {
+	if prev, ok := s.tagByKey[key]; ok && prev != tag {
+		if owner, owned := s.tagOwner[prev]; owned && owner == key {
+			delete(s.tagOwner, prev)
+		}
+	}
+	if owner, owned := s.tagOwner[tag]; owned && owner != key {
+		delete(s.tagByKey, owner)
+	}
+	s.tagByKey[key] = tag
+	s.tagOwner[tag] = key
 }
 
 // tagCountry is the country token a node's tag must carry (xx for an unknown
@@ -355,7 +405,7 @@ func diffOutbounds(
 // differ, then lso verification. A failure returns a step-tagged error and
 // leaves the transaction unwritten; there is no rollback.
 func (s *Session) applyCore(
-	ctx context.Context, rendered, live map[string]any, plan outboundPlan,
+	ctx context.Context, rendered map[string]any, plan outboundPlan, routingChanged bool,
 ) error {
 	if len(plan.remove) > 0 {
 		if err := s.cfg.Client.RemoveOutbounds(ctx, plan.remove); err != nil {
@@ -377,7 +427,6 @@ func (s *Session) applyCore(
 			return cycleErr("ado", err)
 		}
 	}
-	routingChanged := !sameCanonical(rendered["routing"], live["routing"])
 	if routingChanged {
 		path, cleanup, err := hotapply.WritePayloadFileAt(s.cfg.WorkDir, rendered)
 		if err != nil {

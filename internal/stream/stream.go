@@ -162,6 +162,8 @@ type Session struct {
 	reports      map[string]geo.NodeReport
 	folded       map[string]struct{} // node key whose alive verdict+report joined
 	tagByKey     map[string]string
+	tagOwner     map[string]string // tag -> current owner key (reverse of tagByKey)
+	hijackVeto   map[string]bool   // node key -> positive Hijack evidence (never cleared)
 
 	dirty      bool
 	degraded   bool
@@ -339,6 +341,8 @@ func newSession(cfg Config, geoRecs []*model.GeoRecord, prior *model.Selection) 
 		reports:      make(map[string]geo.NodeReport),
 		folded:       make(map[string]struct{}),
 		tagByKey:     make(map[string]string),
+		tagOwner:     make(map[string]string),
+		hijackVeto:   make(map[string]bool),
 		events:       make(chan event, 1024),
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
@@ -362,6 +366,7 @@ func (s *Session) seedInputs(cfg Config, geoRecs []*model.GeoRecord, prior *mode
 		for _, sn := range prior.Nodes {
 			s.prior[sn.Key] = sn
 			s.tagByKey[sn.Key] = sn.Tag
+			s.tagOwner[sn.Tag] = sn.Key
 		}
 	}
 	for _, n := range cfg.Nodes {
@@ -524,6 +529,20 @@ func (s *Session) onReport(ev *event) {
 	}
 	key := ev.node.Key
 	s.nodesByKey[key] = ev.node
+	// Positive hijack evidence is a per-key veto: two credential variants can
+	// share one scheme|host|port identity, and the shared record must never
+	// let a later clean sibling admit the intercepted variant. The veto is
+	// never cleared in a wave, and it also prevents the vetoed key's report
+	// from replacing the identity record (keeping clean siblings eligible).
+	if ev.rep.Unlocks != nil && ev.rep.Unlocks.Hijack && !s.hijackVeto[key] {
+		s.hijackVeto[key] = true
+		if _, inUniverse := s.universe[key]; inUniverse {
+			s.dirty = true
+		}
+		if _, inPrior := s.prior[key]; inPrior {
+			s.dirty = true
+		}
+	}
 	if alive, ok := s.verdicts[key]; ok && !alive {
 		return
 	}
@@ -538,6 +557,9 @@ func (s *Session) onReport(ev *event) {
 func (s *Session) foldIfReady(key string) {
 	alive, ok := s.verdicts[key]
 	if !ok || !alive {
+		return
+	}
+	if s.hijackVeto[key] {
 		return
 	}
 	if _, done := s.folded[key]; done {
@@ -569,6 +591,9 @@ func (s *Session) foldIfReady(key string) {
 // failed verdict, or an alive verdict joined with its report. A verdict still
 // waiting for its report is pending for the hold rule (§3.2).
 func (s *Session) decided(key string) bool {
+	if s.hijackVeto[key] {
+		return true
+	}
 	alive, ok := s.verdicts[key]
 	if !ok {
 		return false
