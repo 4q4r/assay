@@ -11,6 +11,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"assay/internal/model"
 	"assay/internal/plugins"
 	"assay/internal/stats"
+	"assay/internal/store"
 	"assay/internal/ui"
 
 	"github.com/spf13/cobra"
@@ -54,8 +57,9 @@ min_live_percent = 50.0
 	cacheDir := filepath.Join(dataDir, "cache")
 	require.NoError(t, os.MkdirAll(cacheDir, 0o750))
 
-	// Funnel inputs: fetched 3 → filtered 2 → probed 3 (2 alive) → geo clean 1
-	// (hosting evidence present) → selected 3 (one unknown-geo node).
+	// Funnel inputs: fetched 3 → filtered 2 → probed 2 (both candidates; 2
+	// alive by own latest result) → geo clean 1 (hosting evidence present) →
+	// selected 3 (one unknown-geo node).
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "nodes.jsonl"),
 		[]byte("{\"raw\":\"a\"}\n{\"raw\":\"b\"}\n{\"raw\":\"c\"}\n"), 0o600))
 	// filtered: REAL node records keyed to the probe store and geo base —
@@ -626,12 +630,13 @@ func TestStatusDashboardWarm(t *testing.T) {
 	assert.Contains(t, s, "media & unlock summary")
 	assert.Contains(t, s, "provider intelligence")
 
-	// Funnel annotations (fetched 3 → filtered 2 → probed 3 → alive 2 →
+	// Funnel annotations (fetched 3 → filtered 2 → probed 2 → alive 2 →
 	// geo clean 1 → selected 3; the fixture carries hosting evidence, so the
-	// geo-clean drop keeps the hosting/proxy wording with its count).
+	// geo-clean drop names the dirty candidate).
 	assert.Contains(t, s, "-1 filter policy")
-	assert.Contains(t, s, "+1 accumulated store (latest-per-key)")
-	assert.Contains(t, s, "-1 hosting/proxy exits + geo fold")
+	assert.Contains(t, s, "candidate coverage, not the probe archive")
+	assert.Contains(t, s, "own-probe evidence:")
+	assert.Contains(t, s, "-1 not geo-clean: 1 hosting/proxy")
 	assert.Contains(t, s, "+2 rank admits beyond geo fold")
 	assert.Contains(t, s, "66.7%", "filtered share of fetched")
 	// Funnel honesty annotation: one of the three selected nodes carries no
@@ -684,21 +689,267 @@ func TestStatusDashboardWarm(t *testing.T) {
 		" hosting=30 (30.0%) proxy=20 (20.0%) clean=50 (50.0%) status=OK")
 }
 
-// TestStatusFunnelGeoDropNoteDynamic pins both branches of the dynamic
-// geo-clean drop note: zero hosting/proxy evidence names the inversion; a
-// non-zero evidence count keeps the dirty-IP wording.
+// TestStatusFunnelGeoDropNoteDynamic pins the reason-driven geo-clean note:
+// only reasons the alive candidates actually carry are named, and the reasons
+// sum to the drop by construction (Alive − GeoClean = dirty + no-evidence +
+// hijack-gated).
 func TestStatusFunnelGeoDropNoteDynamic(t *testing.T) {
 	stages := stageCounts{Nodes: 100, Filtered: 90}
-	base := buildFunnel(stages, 90, 80, 40, 35, true)
-	assert.Contains(t, base[4].Note, "hosting/proxy exits + geo fold",
-		"dirty-IP evidence present → the hosting/proxy wording with counts")
-	assert.Contains(t, base[4].Note, "-40")
+	dirty := candidateFunnel{Probed: 90, Alive: 80, GeoClean: 40, Dirty: 40}
+	f := buildFunnel(stages, dirty, 35)
+	assert.Equal(t, "-40 not geo-clean: 40 hosting/proxy", f[4].Note,
+		"dirty candidates → the hosting/proxy wording with the candidate-scoped count")
 
-	inverted := buildFunnel(stages, 90, 80, 40, 35, false)
-	assert.Contains(t, inverted[4].Note, "probe-store inversion + geo fold (no dirty-IP evidence)",
-		"zero evidence → the drop is an inversion, not dirty-IP exits")
-	assert.NotContains(t, inverted[4].Note, "hosting/proxy",
-		"no fabricated dirty-IP attribution")
+	// Zero dirty evidence: the drop names the missing evidence instead —
+	// never fabricated dirty-IP exits.
+	noDirty := candidateFunnel{Probed: 90, Alive: 80, GeoClean: 40, NoEvidence: 40}
+	f = buildFunnel(stages, noDirty, 35)
+	assert.Equal(t, "-40 not geo-clean: 40 unclassified/no geo", f[4].Note,
+		"zero dirty evidence → name the actually missing evidence")
+	assert.NotContains(t, f[4].Note, "hosting/proxy")
+
+	// Mixed reasons stay inside the same drop and are named separately.
+	mixed := candidateFunnel{Probed: 90, Alive: 80, GeoClean: 76, Dirty: 2, NoEvidence: 1, Hijacked: 1}
+	f = buildFunnel(stages, mixed, 35)
+	assert.Equal(t, "-4 not geo-clean: 2 hosting/proxy, 1 unclassified/no geo, 1 hijack-gated", f[4].Note)
+	assert.Equal(t, mixed.Alive-mixed.GeoClean,
+		mixed.Dirty+mixed.NoEvidence+mixed.Hijacked,
+		"the reason breakdown partitions the drop exactly")
+}
+
+// statusCandidateArchiveFixture writes the RC5 shape: the probe journal is
+// dominated by archive keys that no source offers any more, while the
+// CURRENT filtered candidates are a handful. The candidates cover one fresh
+// alive (k1), one stale alive (k2), one dead (k3), one unprobed (k4), and one
+// alive without any geo record (k5); the archive holds eight >7-day-old alive
+// keys with geo records. The OLD funnel counted the archive (13 probed, 11
+// alive, 10 geo-clean); the RC5 funnel must count only the 5 candidates.
+func statusCandidateArchiveFixture(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(home, "run"))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "run", "systemd"), 0o755))
+
+	cfgPath := filepath.Join(home, "config.toml")
+	body := "data_dir = " + quotePath(filepath.Join(home, "data")) + `
+
+[maintain]
+refresh_interval = "6h"
+speedtest_interval = "168h"
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o600))
+
+	dataDir := filepath.Join(home, "data")
+	cacheDir := filepath.Join(dataDir, "cache")
+	require.NoError(t, os.MkdirAll(cacheDir, 0o750))
+
+	now := time.Now().UTC()
+	stamp := func(age time.Duration) string { return now.Add(-age).Format(time.RFC3339) }
+
+	// Raw store: six fetched nodes (the funnel base), two more than filtered.
+	var raw []byte
+	for i := 1; i <= 6; i++ {
+		raw = fmt.Appendf(raw, "{\"raw\":\"c%d\"}\n", i)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "nodes.jsonl"), raw, 0o600))
+
+	// Filtered candidates: the only nodes this wave offers.
+	var filtered []byte
+	for _, c := range []struct{ key, source, host string }{
+		{"k1", "plugin_a", "c1.example"},
+		{"k2", "plugin_b", "c2.example"},
+		{"k3", "plugin_a", "c3.example"},
+		{"k4", "plugin_b", "c4.example"},
+		{"k5", "plugin_a", "c5.example"},
+	} {
+		filtered = fmt.Appendf(filtered,
+			"{\"key\":%q,\"source\":%q,\"scheme\":\"vless\",\"host\":%q,\"port\":443}\n",
+			c.key, c.source, c.host)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "filtered.jsonl"), filtered, 0o600))
+
+	// Probe journal: k1 carries an older dead record PLUS the fresh alive
+	// latest result (latest-per-key must win); k2's only pass is 10 days old;
+	// k3's latest result is dead; k4 has no record at all; k5 is alive but has
+	// no geo record. a1..a8 are the stale archive (>7 days) the old funnel
+	// presented as pool potential.
+	probes := fmt.Sprintf(
+		"{\"key\":\"k1\",\"alive\":false,\"checked_at\":%q}\n"+
+			"{\"key\":\"k1\",\"alive\":true,\"checked_at\":%q}\n"+
+			"{\"key\":\"k2\",\"alive\":true,\"checked_at\":%q}\n"+
+			"{\"key\":\"k3\",\"alive\":false,\"checked_at\":%q}\n"+
+			"{\"key\":\"k5\",\"alive\":true,\"checked_at\":%q}\n",
+		stamp(30*24*time.Hour), stamp(time.Hour), stamp(10*24*time.Hour),
+		stamp(time.Hour), stamp(2*time.Hour))
+	probeBytes := []byte(probes)
+	for i := 1; i <= 8; i++ {
+		probeBytes = fmt.Appendf(probeBytes, "{\"key\":\"a%d\",\"alive\":true,\"checked_at\":%q}\n",
+			i, stamp(10*24*time.Hour))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "probe-results.jsonl"), probeBytes, 0o600))
+
+	// Geo base: k1/k2 clean Phase-1 evidence, k3 hosting (not alive), k4 clean
+	// but unprobed, no record for k5. The archive records are alive with
+	// legacy flag-free rows — exactly what the old cleanAlive counter folded
+	// into "Geo Clean".
+	geo := "{\"scheme\":\"vless\",\"host\":\"c1.example\",\"port\":443,\"source\":\"plugin_a\",\"country\":\"de\",\"alive\":true,\"risk_score\":12,\"is_residential\":true,\"ip_type\":\"Residential\"}\n" +
+		"{\"scheme\":\"vless\",\"host\":\"c2.example\",\"port\":443,\"source\":\"plugin_b\",\"country\":\"nl\",\"alive\":true,\"risk_score\":9,\"ip_type\":\"Residential\"}\n" +
+		"{\"scheme\":\"vless\",\"host\":\"c3.example\",\"port\":443,\"source\":\"plugin_a\",\"country\":\"us\",\"alive\":false,\"is_hosting\":true,\"hosting_flag\":true,\"ip_type\":\"DataCenter\"}\n" +
+		"{\"scheme\":\"vless\",\"host\":\"c4.example\",\"port\":443,\"source\":\"plugin_b\",\"alive\":false,\"is_residential\":true,\"ip_type\":\"Residential\"}\n"
+	geoBytes := []byte(geo)
+	for i := 1; i <= 8; i++ {
+		geoBytes = fmt.Appendf(geoBytes,
+			"{\"scheme\":\"vless\",\"host\":\"a%d.example\",\"port\":443,\"alive\":true,\"country\":\"de\"}\n", i)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "geo-base.jsonl"), geoBytes, 0o600))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "selection.json"),
+		[]byte("{\"cap_applied\":1,\"nodes\":[{\"tag\":\"pool-de-01\",\"key\":\"k1\",\"country\":\"de\"}]}"), 0o600))
+	return cfgPath
+}
+
+// TestStatusFunnelCountsCandidatesNotArchive is the RC5 archive-vs-candidates
+// pin (investigator F9): the probe-store archive is not pool potential. Only
+// the current filtered candidates may enter Probed/Alive, and the notes must
+// name candidate coverage and the evidence age instead of presenting the
+// archive as the pool.
+func TestStatusFunnelCountsCandidatesNotArchive(t *testing.T) {
+	cfgPath := statusCandidateArchiveFixture(t)
+	s := runStatusCaptured(t, cfgPath, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+
+	var doc statusJSONDoc
+	require.NoError(t, json.Unmarshal([]byte(s), &doc))
+
+	// 5 filtered candidates: 4 have a probe record (k1..k3, k5), 3 of those
+	// are alive by their OWN latest result (k1 fresh, k2 stale, k5 fresh; k3
+	// dead), and 2 of the alive ones carry clean geo evidence (k1, k2; k5 has
+	// no geo record). The 8 archive keys and k1's older dead record must not
+	// move any counter.
+	assert.Equal(t, statusJSONPipeline{
+		Fetched: 6, Filtered: 5, Probed: 4, Alive: 3, GeoClean: 2, Selected: 1,
+	}, doc.Pipeline,
+		"the funnel counts the CURRENT candidates, never the probe-store archive")
+
+	dashboard := runStatusCaptured(t, cfgPath, nil)
+	assert.Contains(t, dashboard, "candidate coverage, not the probe archive",
+		"the Probed note names what it counts")
+	assert.Contains(t, dashboard, "no probe record",
+		"the one current candidate without a probe record is disclosed")
+	assert.Contains(t, dashboard, "own-probe evidence: 2 <24h, 1 older",
+		"the Alive note shows the evidence age split")
+	assert.Contains(t, dashboard, "not geo-clean: 1 unclassified/no geo",
+		"the Geo Clean drop names the missing evidence, not the archive")
+	assert.NotContains(t, dashboard, "accumulated store (latest-per-key)",
+		"the archive framing is gone from the funnel")
+}
+
+// TestStatusFunnelReplayAdmissionGates re-derives the funnel's middle stages
+// from the same artifacts with an independent implementation of the gates
+// that are reproducible without the resolved config:
+//
+//	Probed   = current candidate has a latest-per-key probe record
+//	Alive    = that record's own result is alive
+//	GeoClean = alive ∧ geo record exists ∧ Phase-1 clean evidence
+//	           (¬hosting ∧ ¬proxy) ∧ ¬hijack
+//
+// NOT replayed, and deliberately so:
+//   - freshEvidence ([geo].ttl): admission reads the geo record's last_probe
+//     (plus the known-alive rescue) against the resolved config; status does
+//     not load that config, and the Alive stage answers a narrower question
+//     (own latest probe result), so freshness cannot move these counters.
+//   - [select].only_clean: config-driven and absent by default; the Geo Clean
+//     stage always applies the evidence gate, which is stricter than the
+//     admission default (no clean filter).
+//   - known-alive rescue: status does not read known-alive.jsonl; a
+//     ka-rescued candidate is not counted as alive by its own probe.
+//   - identity-level aliveEvidence: rank admits on the geo record's Alive flag
+//     (last-key-wins, RC6); F9/RC5 deliberately reports per-key own-probe
+//     truth instead, so the funnel never inherits the identity flag's stale
+//     passes.
+func TestStatusFunnelReplayAdmissionGates(t *testing.T) {
+	cfgPath := statusCandidateArchiveFixture(t)
+	s := runStatusCaptured(t, cfgPath, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	var doc statusJSONDoc
+	require.NoError(t, json.Unmarshal([]byte(s), &doc))
+
+	cfg := mustLoad(t, cfgPath)
+	p := newPaths(cfg)
+	probes, err := store.ReadProbeResults(p.probeResults)
+	require.NoError(t, err)
+	latest := map[string]store.ProbeResult{}
+	for _, r := range probes {
+		if prev, ok := latest[r.Key]; !ok || !r.CheckedAt.Before(prev.CheckedAt) {
+			latest[r.Key] = r
+		}
+	}
+	nodes, err := store.ReadNodes(p.filtered)
+	require.NoError(t, err)
+	geos, err := store.ReadGeo(p.geoBase)
+	require.NoError(t, err)
+	geoByID := map[string]*model.GeoRecord{}
+	for _, g := range geos {
+		geoByID[model.GeoIdentity(g)] = g
+	}
+
+	var probed, alive, geoClean int
+	for _, n := range nodes {
+		pr, ok := latest[n.Key]
+		if !ok {
+			continue
+		}
+		probed++
+		if !pr.Alive {
+			continue
+		}
+		alive++
+		g, ok := geoByID[model.GeoIdentityOf(n.Scheme, n.Host, n.Port)]
+		if !ok || g.MediaUnlocks.Hijack {
+			continue
+		}
+		// Phase-1 evidence predicate, written out independently of
+		// phase1Evidence: a legacy all-zero record proves nothing.
+		hasPhase1 := g.IsHosting || g.IsProxy || g.IsResidential || g.IsMobile ||
+			g.IPType != "" || g.RiskScore > 0
+		if hasPhase1 && !g.IsHosting && !g.IsProxy {
+			geoClean++
+		}
+	}
+	assert.Equal(t, probed, doc.Pipeline.Probed, "Probed must equal the gate replay")
+	assert.Equal(t, alive, doc.Pipeline.Alive, "Alive must equal the gate replay")
+	assert.Equal(t, geoClean, doc.Pipeline.GeoClean, "Geo Clean must equal the gate replay")
+	assert.Equal(t, len(nodes), doc.Pipeline.Filtered)
+	assert.Equal(t, 4, probed, "fixture sanity: one current candidate is unprobed")
+	assert.Equal(t, 3, alive, "fixture sanity: one latest result is dead")
+	assert.Equal(t, 2, geoClean, "fixture sanity: one alive candidate has no geo record")
+}
+
+// TestStatusFunnelJSONFieldsUnchanged pins the wire contract: the RC5 change
+// moves the COUNTS, never the schema. The six pipeline field names and their
+// order are part of the `status --json` contract.
+func TestStatusFunnelJSONFieldsUnchanged(t *testing.T) {
+	cfgPath := statusCandidateArchiveFixture(t)
+	s := runStatusCaptured(t, cfgPath, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(s), &raw))
+	var pipeline map[string]int
+	require.NoError(t, json.Unmarshal(raw["pipeline"], &pipeline))
+	keys := make([]string, 0, len(pipeline))
+	for k := range pipeline {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	assert.Equal(t, []string{"alive", "fetched", "filtered", "geo_clean", "probed", "selected"}, keys,
+		"the pipeline JSON field names are unchanged by RC5")
+	assert.Equal(t, map[string]int{
+		"fetched": 6, "filtered": 5, "probed": 4, "alive": 3, "geo_clean": 2, "selected": 1,
+	}, pipeline)
 }
 
 // TestComputeVerdictsNewState pins the fix-round-1 ruling: a brand-new
@@ -1039,8 +1290,9 @@ func TestStatusJSONGolden(t *testing.T) {
 	assert.Contains(t, doc.ConfigSource, "config.toml", "the provenance rides along")
 
 	assert.Equal(t, statusJSONPipeline{
-		Fetched: 3, Filtered: 2, Probed: 3, Alive: 2, GeoClean: 1, Selected: 3,
-	}, doc.Pipeline)
+		Fetched: 3, Filtered: 2, Probed: 2, Alive: 2, GeoClean: 1, Selected: 3,
+	}, doc.Pipeline,
+		"RC5: Probed counts the current candidates with a probe record, not the journal")
 
 	// Quality: 2 classified (1 residential), regions de/nl/unknown.
 	assert.InDelta(t, 50.0, doc.GlobalQuality.ResidentialPct, 1e-9)
