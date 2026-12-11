@@ -12,14 +12,19 @@ import (
 	"assay/internal/model"
 )
 
-// TestProgressWritesSerializeUnderConcurrency pins the classifier's Progress
-// writer contract. One wave classifies nodes on concurrent goroutines (the
-// per-node logUnlock and logNode lines are written from the battery
-// goroutine) while the node-budget watchdog writes straight from
-// ClassifyNode's own goroutine, so a caller-supplied io.Writer is written
-// concurrently. With a plain bytes.Buffer this test trips the race detector
-// on main; NewClassifier's serializing wrapper must keep every write whole,
-// so the exact multiset of emitted lines has to survive intact.
+// TestProgressWritesSerializeUnderConcurrency pins the per-Write serialization
+// of one classifier's ClassifyInput.Progress wrapper. Each goroutine drives
+// the production per-node writers — logNode's geo line and both logUnlock
+// lines (the status line and the evidence tail) — plus a direct sink write
+// using the budget path's format, so a plain bytes.Buffer sink would trip the
+// race detector and lose bytes without the wrapper. Assertions cover per-line
+// integrity and exact totals; the test does not claim per-call atomicity
+// (logUnlock emits two separate lines) and does not serialize other
+// subsystems that share the same sink.
+//
+// The budget line here is synthesized: the real ClassifyNode watchdog write is
+// covered end-to-end by TestClassifyNodeReturnsBoundedUnderBlackholedBatteryChannel
+// (classify_budget_internal_test.go), including the wedged-battery harness.
 func TestProgressWritesSerializeUnderConcurrency(t *testing.T) {
 	var buf bytes.Buffer
 	clf := NewClassifier(ClassifyInput{Progress: &buf})
@@ -31,7 +36,12 @@ func TestProgressWritesSerializeUnderConcurrency(t *testing.T) {
 
 	status := &model.MediaUnlockStatus{
 		ChatGPT: "yes", Netflix: "no", YouTubeRegion: "DE", Disney: "blocked", TikTok: "yes",
+		BatteryVersion: UnlockBatteryVersion,
 	}
+	// A non-nil evidence drives logUnlock's second write; with ev == nil that
+	// function returns after the status line and the evidence tail would never
+	// be exercised.
+	ev := &ExitEvidence{TunnelAlive: true, Consensus: 1}
 
 	perWorker := make([][]string, workers)
 	var wg sync.WaitGroup
@@ -41,11 +51,11 @@ func TestProgressWritesSerializeUnderConcurrency(t *testing.T) {
 		go func(w int) {
 			defer wg.Done()
 			<-start
-			mine := make([]string, 0, rounds*3)
+			mine := make([]string, 0, rounds*4)
 			for i := range rounds {
-				// The three production write paths all share c.in.Progress:
-				// the budget watchdog's direct Fprintf, the per-node geo line
-				// and the unlock evidence line.
+				// These production write paths all share c.in.Progress: the
+				// budget watchdog's direct Fprintf, the per-node geo line and
+				// the two unlock lines.
 				direct := fmt.Sprintf("classify: direct-%d-%d (host-%d): battery exceeded the budget — skipping\n", w, i, w)
 				_, _ = fmt.Fprintf(clf.in.Progress, "classify: direct-%d-%d (host-%d): battery exceeded the budget — skipping\n", w, i, w)
 
@@ -55,10 +65,11 @@ func TestProgressWritesSerializeUnderConcurrency(t *testing.T) {
 				geoLine := fmt.Sprintf("geo: %s (%s): UNKNOWN geo — %s (node stays usable; geo fields preserved)\n", key, host, detail)
 
 				exitIP := fmt.Sprintf("198.51.100.%d", w+1)
-				logUnlock(clf.in.Progress, exitIP, status, nil, nil, time.Second)
+				logUnlock(clf.in.Progress, exitIP, status, nil, ev, time.Second)
 				unlockLine := fmt.Sprintf("unlock: %s chatgpt=yes netflix=no youtube=DE disney=blocked tiktok=yes risk=-1 type=unchecked\n", exitIP)
+				evidenceLine := fmt.Sprintf("unlock: %s evidence battery=v%d alive=true consensus=1 tmo=1s\n", exitIP, UnlockBatteryVersion)
 
-				mine = append(mine, direct, geoLine, unlockLine)
+				mine = append(mine, direct, geoLine, unlockLine, evidenceLine)
 			}
 			perWorker[w] = mine
 		}(w)
@@ -66,7 +77,7 @@ func TestProgressWritesSerializeUnderConcurrency(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	expected := make([]string, 0, workers*rounds*3)
+	expected := make([]string, 0, workers*rounds*4)
 	wantBytes := 0
 	for _, lines := range perWorker {
 		for _, line := range lines {

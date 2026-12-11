@@ -1374,6 +1374,11 @@ func freshUnlock(st *model.MediaUnlockStatus, now time.Time) bool {
 	return now.Sub(t) <= unlockTTL(st)
 }
 
+// logUnlock writes the exit's media-status line and, when evidence is present,
+// its evidence tail. The two lines are separate io.Writer calls: each line is
+// atomic behind the classifier's serializing Progress wrapper, but the pair is
+// not one contiguous write, so a concurrent writer may interleave between
+// them.
 func logUnlock(
 	w io.Writer, exitIP string, status *model.MediaUnlockStatus, q *IPQuality, ev *ExitEvidence, timeout time.Duration,
 ) {
