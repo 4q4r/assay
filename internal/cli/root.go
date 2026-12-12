@@ -60,6 +60,7 @@ func New() *cobra.Command {
 		newUninstallCommand(&cfgPath),
 		newCheckCommand(&cfgPath),
 		newXrayUpdateCommand(&cfgPath),
+		newRotateCommand(&cfgPath),
 	)
 	return root
 }
