@@ -310,7 +310,57 @@ func cloneClientHelloSpec(source *utls.ClientHelloSpec) (*utls.ClientHelloSpec, 
 		}
 		cloned.Extensions = append(cloned.Extensions, copied)
 	}
+	normalizeHybridKeyShares(cloned)
 	return cloned, nil
+}
+
+// normalizeHybridKeyShares keeps a captured post-quantum hello replayable.
+// uTLS keeps one classical ECDHE private key and derives the hybrid ECDHE
+// from that slot; a hello such as Go's X25519MLKEM768 + P-384 share list
+// therefore completes the hybrid exchange with the P-384 key and fails with
+// "invalid server key share". When the hello carries a hybrid share and
+// advertises X25519, the classical companion share is mapped to X25519, the
+// curve the hybrid share already uses. supported_groups, cipher suites and
+// the JA3/JA4-visible extension set stay exactly as captured.
+func normalizeHybridKeyShares(spec *utls.ClientHelloSpec) {
+	var (
+		shares  *utls.KeyShareExtension
+		curves  []utls.CurveID
+		hybrid  bool
+		hasX255 bool
+	)
+	for _, extension := range spec.Extensions {
+		switch ext := extension.(type) {
+		case *utls.KeyShareExtension:
+			shares = ext
+		case *utls.SupportedCurvesExtension:
+			curves = ext.Curves
+		}
+	}
+	if shares == nil || len(shares.KeyShares) == 0 {
+		return
+	}
+	for _, curve := range curves {
+		if curve == utls.X25519 {
+			hasX255 = true
+		}
+	}
+	for _, share := range shares.KeyShares {
+		if share.Group == utls.X25519MLKEM768 || share.Group == utls.X25519Kyber768Draft00 {
+			hybrid = true
+		}
+	}
+	if !hybrid || !hasX255 {
+		return
+	}
+	for index := range shares.KeyShares {
+		switch group := shares.KeyShares[index].Group; {
+		case group == utls.X25519, group == utls.X25519MLKEM768,
+			group == utls.X25519Kyber768Draft00, isGREASEID(uint16(group)):
+		default:
+			shares.KeyShares[index].Group = utls.X25519
+		}
+	}
 }
 
 func cloneExtension(extension utls.TLSExtension) (utls.TLSExtension, error) {

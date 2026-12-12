@@ -1613,6 +1613,11 @@ func (s *Server) readMITMH2Body(source io.Reader) (*mitmBody, error) {
 // writeMITMStatus answers an error inside the already-terminated h1.1 client
 // leg. h2 errors are answered on the stream (w.WriteHeader) instead.
 func (s *Server) writeMITMStatus(client net.Conn, status int, body string) {
+	// The session cap can expire exactly when an origin-side failure has to be
+	// reported; give the classified error response its own write budget.
+	if dc := unwrapDeadlineConn(client); dc != nil {
+		dc.freshWriteDeadline(s.cfg.IdleTimeout.Duration)
+	}
 	s.writeStatus(client, status, http.StatusText(status), nil, body)
 }
 
