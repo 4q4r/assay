@@ -454,3 +454,125 @@ func TestEngineGeoJoinUnlockService(t *testing.T) {
 	slot := engineAcquire(t, engine, "engine-session-0")
 	assert.Equal(t, "pool-test-01", slot.OutboundTag)
 }
+
+// TestRotateStaleSlotNoop pins the R33 stale-epoch contract: an argument from a
+// previous acquisition touches nothing.
+func TestRotateStaleSlotNoop(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "key-a", 10),
+		engineNode("pool-test-02", "key-b", 20),
+	), nil, nil)
+
+	slot := engineAcquire(t, engine, "session")
+	callsBefore, _ := core.recorded()
+	freeBefore := len(engine.free.free)
+
+	stale := *slot
+	stale.epoch++
+	rotated, err := engine.Rotate(context.Background(), &stale, "")
+	require.ErrorIs(t, err, ErrStaleSlot)
+	assert.Nil(t, rotated)
+	callsAfter, _ := core.recorded()
+	assert.Equal(t, callsBefore, callsAfter, "a stale rotate touches no override")
+	assert.Len(t, engine.free.free, freeBefore, "a stale rotate frees nothing")
+	assert.Equal(t, slot.epoch, engine.bindings[slot.Index].epoch)
+}
+
+// TestRotateExhaustedKeepsBindingConsistent pins the R33 pick-failure
+// contract: the binding is cleared, the old node cooled, the index returned
+// exactly once and the returned slot is dead.
+func TestRotateExhaustedKeepsBindingConsistent(t *testing.T) {
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, 2, time.Second)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "key-a", 10),
+		engineNode("pool-test-02", "key-b", 20),
+	), nil, nil)
+
+	first := engineAcquire(t, engine, "session-1")
+	_ = engineAcquire(t, engine, "session-2")
+
+	_, err := engine.Rotate(context.Background(), first, "captcha")
+	require.ErrorIs(t, err, ErrExhausted)
+	assert.Equal(t, uint64(0), engine.bindings[first.Index].epoch, "the binding is cleared")
+	assert.Len(t, engine.free.free, 1, "the slot index is back in the free pool")
+
+	engine.Release(first)
+	assert.Len(t, engine.free.free, 1, "a dead slot never double-frees its index")
+
+	oldIndex := -1
+	snapshot := engine.snapshot.Load()
+	require.NotNil(t, snapshot)
+	for i, candidate := range snapshot.Candidates {
+		if candidate.Tag == first.OutboundTag {
+			oldIndex = i
+		}
+	}
+	require.NotEqual(t, -1, oldIndex)
+	assert.Equal(t, nodeCooling, engine.states[oldIndex].status)
+	assert.Equal(t, uint64(1), engine.counters.Exhausted.Load())
+
+	reacquired, err := engine.Acquire(context.Background(), "session-3")
+	require.NoError(t, err)
+	require.NotNil(t, reacquired)
+	assert.Equal(t, first.Index, reacquired.Index, "the freed index is reusable")
+}
+
+// TestRotateOverrideFailureReleasesSlot pins the R33 override-failure
+// contract: genuine failure removes the new candidate, cools the old one,
+// clears the binding and returns the index exactly once.
+func TestRotateOverrideFailureReleasesSlot(t *testing.T) {
+	var calls int
+	var mu sync.Mutex
+	core := &engineFakeCore{before: func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 2 {
+			return errors.New("control api down")
+		}
+		return nil
+	}}
+	engine := engineNew(t, core, 1, time.Second)
+	engine.Update(engineSelection(
+		engineNode("pool-test-01", "key-a", 10),
+		engineNode("pool-test-02", "key-b", 20),
+	), nil, nil)
+
+	slot := engineAcquire(t, engine, "session")
+	oldTag := slot.OutboundTag
+
+	rotated, err := engine.Rotate(context.Background(), slot, "captcha")
+	require.Error(t, err)
+	assert.Nil(t, rotated)
+	assert.Equal(t, uint64(0), engine.bindings[slot.Index].epoch)
+	assert.Len(t, engine.free.free, 1, "the slot index is back in the free pool")
+	assert.Equal(t, uint64(1), engine.counters.OverrideFailures.Load())
+
+	snapshot := engine.snapshot.Load()
+	require.NotNil(t, snapshot)
+	oldIndex, newIndex := -1, -1
+	for i, candidate := range snapshot.Candidates {
+		switch candidate.Tag {
+		case oldTag:
+			oldIndex = i
+		default:
+			newIndex = i
+		}
+	}
+	require.NotEqual(t, -1, oldIndex)
+	require.NotEqual(t, -1, newIndex)
+	assert.Equal(t, nodeCooling, engine.states[oldIndex].status)
+	assert.Equal(t, nodeRemoved, engine.states[newIndex].status,
+		"a genuine override failure evicts the candidate (I1/R30)")
+
+	engine.Release(slot)
+	assert.Len(t, engine.free.free, 1, "a dead slot never double-frees its index")
+
+	reacquired, err := engine.Acquire(context.Background(), "session-2")
+	require.NoError(t, err)
+	require.NotNil(t, reacquired)
+	assert.Equal(t, slot.Index, reacquired.Index)
+}

@@ -1,6 +1,44 @@
 package rotate
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
+
+// NamedCounters is a zero-value-usable set of atomic counters keyed by name.
+// It backs the labelled §16.2 counters (trigger names, skip reasons): the map
+// exists only for labelled families, never on the pool hot path, and each
+// counter is still an atomic.
+type NamedCounters struct {
+	mu       sync.Mutex
+	counters map[string]*atomic.Uint64
+}
+
+// Add increments the named counter, creating it on first use.
+func (n *NamedCounters) Add(name string) {
+	n.mu.Lock()
+	if n.counters == nil {
+		n.counters = make(map[string]*atomic.Uint64)
+	}
+	counter := n.counters[name]
+	if counter == nil {
+		counter = new(atomic.Uint64)
+		n.counters[name] = counter
+	}
+	n.mu.Unlock()
+	counter.Add(1)
+}
+
+// Load reports the named counter; an unknown name is zero.
+func (n *NamedCounters) Load(name string) uint64 {
+	n.mu.Lock()
+	counter := n.counters[name]
+	n.mu.Unlock()
+	if counter == nil {
+		return 0
+	}
+	return counter.Load()
+}
 
 // Counters aggregates the rotation engine's operational counters (§6.5.8).
 // Every field is atomic: the request path increments without a mutex and the
@@ -16,4 +54,11 @@ type Counters struct {
 	WaitMillis       atomic.Uint64 // rotation_wait_ms_total
 	Overrides        atomic.Uint64 // successfully applied balancer overrides
 	OverrideFailures atomic.Uint64 // override RPCs that did not complete (cancellation included; cools, not removes)
+
+	Requests      atomic.Uint64 // rotation_requests_total: client requests handled
+	Triggers      atomic.Uint64 // rotation_triggers_total: any trigger fired
+	TriggerByName NamedCounters // rotation_triggers_total{trigger}
+	Retries       atomic.Uint64 // rotation_retries_total: silent replays and tunnel reopens
+	ReplaySkipped atomic.Uint64 // rotation_replay_skipped_total: committed responses not replayed
+	SkipByReason  NamedCounters // rotation_replay_skipped_total{reason}
 }

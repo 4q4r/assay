@@ -31,6 +31,9 @@ var (
 	// ErrExhausted means candidates exist but none is available, or no slot
 	// became free within AcquireTimeout.
 	ErrExhausted = errors.New("rotate: rotation pool is exhausted")
+	// ErrStaleSlot means the Slot argument no longer owns its index (it was
+	// released or superseded by a later acquisition); nothing is touched.
+	ErrStaleSlot = errors.New("rotate: stale rotation slot")
 )
 
 // Clock is the time seam: jitter and acquire waits are deterministic in tests
@@ -402,6 +405,90 @@ func (e *Engine) Release(slot *Slot) {
 	e.mu.Unlock()
 	e.free.give(slot.Index)
 	e.counters.Releases.Add(1)
+}
+
+// Rotate moves one live slot to the next unused node without releasing the slot
+// itself (R33; design §4.3, §9.3): only the balancer override changes, the slot
+// index and its inbound credentials survive. The old node is parked by the
+// built-in cycle policy (cooling); a trigger-specific return policy is Task 7's
+// seam and the trigger name is carried for it.
+//
+// On any failure the binding is cleared, the slot index is returned to the free
+// pool here, and the supplied Slot becomes dead: a later Release is an
+// epoch-mismatch no-op, never a double free.
+func (e *Engine) Rotate(ctx context.Context, slot *Slot, trigger string) (*Slot, error) {
+	_ = trigger // Task 7 resolves the trigger's return override here.
+	if slot == nil || slot.Index < 0 || slot.Index >= len(e.slots) {
+		return nil, fmt.Errorf("%w: invalid slot", ErrStaleSlot)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	e.establish[slot.Index].Lock()
+	defer e.establish[slot.Index].Unlock()
+
+	e.mu.Lock()
+	binding := e.bindings[slot.Index]
+	if binding.epoch == 0 || binding.epoch != slot.epoch {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("%w: slot %d owns a different acquisition", ErrStaleSlot, slot.Index)
+	}
+	oldKey := binding.key
+
+	// The old node stays bound (in_use + used) while the next candidate is
+	// picked, so the rotation can never re-pick the exit it is leaving.
+	candidate, ok := e.pickLocked()
+	if !ok {
+		snapshot := e.snapshot.Load()
+		var available, inUse, cooling int
+		if snapshot != nil {
+			available, inUse, cooling = e.ringCountsLocked(snapshot)
+		}
+		e.bindings[slot.Index] = slotBinding{}
+		e.markCoolingLocked(oldKey)
+		e.mu.Unlock()
+		e.free.give(slot.Index)
+		e.counters.Exhausted.Add(1)
+		return nil, fmt.Errorf("%w: rotate slot %d: available=%d in_use=%d cooling=%d",
+			ErrExhausted, slot.Index, available, inUse, cooling)
+	}
+
+	e.slotEpoch++
+	epoch := e.slotEpoch
+	e.bindings[slot.Index] = slotBinding{key: candidate.Key, epoch: epoch}
+	e.mu.Unlock()
+
+	definition := e.slots[slot.Index]
+	if err := e.core.OverrideBalancerTarget(ctx, definition.balancer, candidate.Tag); err != nil {
+		e.mu.Lock()
+		if ctx.Err() != nil {
+			e.markCoolingLocked(candidate.Key)
+		} else {
+			e.markRemovedLocked(candidate.Key)
+		}
+		e.bindings[slot.Index] = slotBinding{}
+		e.markCoolingLocked(oldKey)
+		e.mu.Unlock()
+		e.free.give(slot.Index)
+		e.counters.OverrideFailures.Add(1)
+		return nil, fmt.Errorf("rotate: slot %d rotate %s -> %s: %w",
+			slot.Index, definition.balancer, candidate.Tag, err)
+	}
+
+	// Built-in cycle: the exit we just left is parked for the next lap.
+	e.mu.Lock()
+	e.markCoolingLocked(oldKey)
+	e.mu.Unlock()
+	e.counters.Overrides.Add(1)
+	return &Slot{
+		Index:       slot.Index,
+		User:        definition.user,
+		Pass:        definition.pass,
+		OutboundTag: candidate.Tag,
+		AcquiredAt:  e.clock.Now(),
+		epoch:       epoch,
+	}, nil
 }
 
 // realClock is the production Clock.

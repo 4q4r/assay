@@ -1,0 +1,585 @@
+package rotate
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// Ordered HTTP/1.1 head limits (§15.4): 64 KiB total, 16 KiB per field line,
+// at most 128 fields. The parser is shared by plain HTTP and MITM so the
+// client's arrival order and casing survive exactly one code path.
+const (
+	headMaxBytes     = 64 << 10
+	headMaxLineBytes = 16 << 10
+	headMaxFields    = 128
+)
+
+// maxChunkSize is the largest representable chunk size that can still carry its
+// own CRLF terminator: a chunk declares its data length, and the trailing CRLF
+// adds two bytes, so MaxInt64 and MaxInt64-1 cannot be framed (R40). 8 EiB is
+// unreachable in any legitimate stream, so the bound costs nothing.
+const maxChunkSize = 1<<63 - 3
+
+// HeaderField is one header field exactly as it arrived (name casing kept).
+type HeaderField struct {
+	Name  string
+	Value string
+}
+
+// Head is one parsed HTTP/1.x head: the start line and the ordered fields.
+type Head struct {
+	Line   string
+	Fields []HeaderField
+}
+
+// Strict-parser failures. They are typed so the handler can distinguish a
+// client protocol error (400) from an origin failure (502).
+var (
+	errHeadBadLineEnding   = errors.New("rotate: head line is not CRLF-terminated")
+	errHeadLineTooLong     = errors.New("rotate: head line exceeds 16 KiB")
+	errHeadTooLarge        = errors.New("rotate: head exceeds 64 KiB")
+	errHeadTooManyFields   = errors.New("rotate: head has more than 128 fields")
+	errHeadObsFold         = errors.New("rotate: obs-fold is not allowed")
+	errHeadNUL             = errors.New("rotate: NUL byte in head")
+	errHeadFramingConflict = errors.New("rotate: Content-Length with Transfer-Encoding")
+	errHeadMalformedField  = errors.New("rotate: malformed header field")
+	errHeadEmptyLine       = errors.New("rotate: empty start line")
+
+	// errHeadConflictingContentLength is RFC 9112 §6.3: duplicate
+	// Content-Length values must be identical, otherwise the message framing
+	// is ambiguous (request smuggling guard).
+	errHeadConflictingContentLength = errors.New("rotate: conflicting Content-Length values")
+
+	// Chunked framing failures. A bare LF, a non-CRLF chunk terminator or a
+	// size outside unsigned hex/MaxInt64 is a protocol error, never tolerated.
+	errChunkSize       = errors.New("rotate: invalid chunk size")
+	errChunkTerminator = errors.New("rotate: chunk data is not CRLF-terminated")
+)
+
+// readHeadLine reads one CRLF-terminated line within the head budget. A bare
+// LF, an embedded CR or an over-long line is rejected; the trailing CRLF is not
+// part of the returned value.
+func readHeadLine(br *bufio.Reader, budget *int) (string, error) {
+	var line []byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(line) > 0 {
+				return "", io.ErrUnexpectedEOF
+			}
+			return "", err
+		}
+		*budget--
+		if *budget < 0 {
+			return "", errHeadTooLarge
+		}
+		if b == 0 {
+			return "", errHeadNUL
+		}
+		if b == '\n' {
+			if len(line) == 0 || line[len(line)-1] != '\r' {
+				return "", errHeadBadLineEnding
+			}
+			line = line[:len(line)-1]
+			if bytes.ContainsRune(line, '\r') {
+				return "", errHeadBadLineEnding
+			}
+			return string(line), nil
+		}
+		line = append(line, b)
+		if len(line) > headMaxLineBytes {
+			return "", errHeadLineTooLong
+		}
+	}
+}
+
+// parseHeadField parses one "name: value" line, preserving the name casing and
+// trimming the optional whitespace around the value.
+func parseHeadField(line string) (HeaderField, error) {
+	if line[0] == ' ' || line[0] == '\t' {
+		return HeaderField{}, errHeadObsFold
+	}
+	name, value, ok := strings.Cut(line, ":")
+	if !ok || name == "" {
+		return HeaderField{}, errHeadMalformedField
+	}
+	if strings.ContainsAny(name, " \t") || strings.ContainsFunc(name, isControlByte) {
+		return HeaderField{}, errHeadMalformedField
+	}
+	value = strings.Trim(value, " \t")
+	if strings.ContainsFunc(value, func(r rune) bool { return r == 0 }) {
+		return HeaderField{}, errHeadNUL
+	}
+	if strings.EqualFold(name, "Content-Length") {
+		if _, err := strconv.ParseUint(value, 10, 63); err != nil {
+			return HeaderField{}, fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
+		}
+	}
+	return HeaderField{Name: name, Value: value}, nil
+}
+
+func isControlByte(r rune) bool { return r < 0x20 || r == 0x7f }
+
+// readHead parses one request/response head from br.
+func readHead(br *bufio.Reader) (*Head, error) {
+	budget := headMaxBytes
+	line, err := readHeadLine(br, &budget)
+	if err != nil {
+		return nil, err
+	}
+	if line == "" {
+		return nil, errHeadEmptyLine
+	}
+	head := &Head{Line: line}
+	sawCL, sawTE := false, false
+	for {
+		line, err = readHeadLine(br, &budget)
+		if err != nil {
+			return nil, err
+		}
+		if line == "" {
+			break
+		}
+		field, err := parseHeadField(line)
+		if err != nil {
+			return nil, err
+		}
+		head.Fields = append(head.Fields, field)
+		if len(head.Fields) > headMaxFields {
+			return nil, errHeadTooManyFields
+		}
+		switch {
+		case strings.EqualFold(field.Name, "Content-Length"):
+			sawCL = true
+		case strings.EqualFold(field.Name, "Transfer-Encoding"):
+			sawTE = true
+		}
+	}
+	if sawCL && sawTE {
+		return nil, errHeadFramingConflict
+	}
+	return head, nil
+}
+
+// readRawHead parses one head and also returns its exact bytes, so the response
+// path can re-emit the origin's head unchanged (§4.2).
+func readRawHead(br *bufio.Reader) ([]byte, *Head, error) {
+	budget := headMaxBytes
+	var raw []byte
+	line, err := readHeadLine(br, &budget)
+	if err != nil {
+		return nil, nil, err
+	}
+	if line == "" {
+		return nil, nil, errHeadEmptyLine
+	}
+	raw = appendRawLine(raw, line)
+	head := &Head{Line: line}
+	sawCL, sawTE := false, false
+	for {
+		line, err = readHeadLine(br, &budget)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw = appendRawLine(raw, line)
+		if line == "" {
+			break
+		}
+		field, err := parseHeadField(line)
+		if err != nil {
+			return nil, nil, err
+		}
+		head.Fields = append(head.Fields, field)
+		if len(head.Fields) > headMaxFields {
+			return nil, nil, errHeadTooManyFields
+		}
+		switch {
+		case strings.EqualFold(field.Name, "Content-Length"):
+			sawCL = true
+		case strings.EqualFold(field.Name, "Transfer-Encoding"):
+			sawTE = true
+		}
+	}
+	if sawCL && sawTE {
+		return nil, nil, errHeadFramingConflict
+	}
+	return raw, head, nil
+}
+
+func appendRawLine(raw []byte, line string) []byte {
+	raw = append(raw, line...)
+	return append(raw, '\r', '\n')
+}
+
+// writeHead serializes a head in arrival order and casing.
+func writeHead(w io.Writer, head *Head) error {
+	if head == nil {
+		return nil
+	}
+	if _, err := io.WriteString(w, head.Line+"\r\n"); err != nil {
+		return err
+	}
+	for _, field := range head.Fields {
+		if _, err := io.WriteString(w, field.Name+": "+field.Value+"\r\n"); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "\r\n")
+	return err
+}
+
+// hopByHopNames is the fixed hop-by-hop set (§15.4).
+var hopByHopNames = map[string]bool{
+	"connection":          true,
+	"proxy-connection":    true,
+	"keep-alive":          true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+	"proxy-authorization": true,
+}
+
+// stripHopByHop removes the fixed hop-by-hop set plus every field named by the
+// Connection header. Transfer-Encoding is the body framing for a chunked
+// message: dropping it while relaying chunk framing verbatim would leave the
+// origin unable to decode the body, so only a chunked framing value survives
+// (design §15.4 requires both "strip" and "relay chunked framing verbatim").
+func stripHopByHop(fields []HeaderField) []HeaderField {
+	named := make(map[string]bool)
+	for _, field := range fields {
+		if !strings.EqualFold(field.Name, "Connection") {
+			continue
+		}
+		for token := range strings.SplitSeq(field.Value, ",") {
+			token = strings.ToLower(strings.TrimSpace(token))
+			if token != "" {
+				named[token] = true
+			}
+		}
+	}
+	stripped := make([]HeaderField, 0, len(fields))
+	for _, field := range fields {
+		lower := strings.ToLower(field.Name)
+		if lower == "transfer-encoding" {
+			if hasChunkedToken(field.Value) {
+				stripped = append(stripped, field)
+			}
+			continue
+		}
+		if hopByHopNames[lower] || named[lower] {
+			continue
+		}
+		stripped = append(stripped, field)
+	}
+	return stripped
+}
+
+func hasChunkedToken(value string) bool {
+	for token := range strings.SplitSeq(value, ",") {
+		if strings.EqualFold(strings.TrimSpace(token), "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldValues returns every value of the named field in arrival order.
+func fieldValues(fields []HeaderField, name string) []string {
+	values := make([]string, 0, 1)
+	for _, field := range fields {
+		if strings.EqualFold(field.Name, name) {
+			values = append(values, field.Value)
+		}
+	}
+	return values
+}
+
+// firstFieldValue returns the first value of the named field.
+func firstFieldValue(fields []HeaderField, name string) (string, bool) {
+	for _, field := range fields {
+		if strings.EqualFold(field.Name, name) {
+			return field.Value, true
+		}
+	}
+	return "", false
+}
+
+// bodyFramingMode is one of the three body framings the proxy relays.
+type bodyFramingMode uint8
+
+const (
+	framingNone bodyFramingMode = iota
+	framingContentLength
+	framingChunked
+	framingClose
+)
+
+type bodyFraming struct {
+	mode   bodyFramingMode
+	length int64
+}
+
+// commonContentLength parses every Content-Length value and enforces RFC 9112
+// §6.3: duplicates are allowed only when they carry the same value. A present
+// zero value is returned as a zero length so callers can treat it as a bodyless
+// message.
+func commonContentLength(values []string) (int64, error) {
+	c := int64(0)
+	for index, value := range values {
+		length, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || length < 0 {
+			return 0, fmt.Errorf("rotate: invalid Content-Length %q", value)
+		}
+		if index == 0 {
+			c = length
+			continue
+		}
+		if length != c {
+			return 0, errHeadConflictingContentLength
+		}
+	}
+	return c, nil
+}
+
+// requestFraming derives the request body framing (§15.4).
+func requestFraming(head *Head) (bodyFraming, error) {
+	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
+	contentLengths := fieldValues(head.Fields, "Content-Length")
+	if hasTE && len(contentLengths) > 0 {
+		return bodyFraming{}, errHeadFramingConflict
+	}
+	if hasTE {
+		if !hasChunkedToken(transferEncoding) {
+			return bodyFraming{}, fmt.Errorf("rotate: unsupported Transfer-Encoding %q", transferEncoding)
+		}
+		return bodyFraming{mode: framingChunked}, nil
+	}
+	if len(contentLengths) > 0 {
+		length, err := commonContentLength(contentLengths)
+		if err != nil {
+			return bodyFraming{}, err
+		}
+		if length == 0 {
+			return bodyFraming{mode: framingNone}, nil
+		}
+		return bodyFraming{mode: framingContentLength, length: length}, nil
+	}
+	return bodyFraming{mode: framingNone}, nil
+}
+
+// responseFraming derives a response body framing for the given request method.
+func responseFraming(head *Head, status int, requestMethod string) (bodyFraming, error) {
+	if status >= 100 && status < 200 || status == 204 || status == 304 {
+		return bodyFraming{mode: framingNone}, nil
+	}
+	if strings.EqualFold(requestMethod, "HEAD") {
+		return bodyFraming{mode: framingNone}, nil
+	}
+	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
+	if hasTE {
+		if !hasChunkedToken(transferEncoding) {
+			return bodyFraming{mode: framingClose}, nil
+		}
+		return bodyFraming{mode: framingChunked}, nil
+	}
+	if contentLengths := fieldValues(head.Fields, "Content-Length"); len(contentLengths) > 0 {
+		length, err := commonContentLength(contentLengths)
+		if err != nil {
+			return bodyFraming{}, err
+		}
+		if length == 0 {
+			return bodyFraming{mode: framingNone}, nil
+		}
+		return bodyFraming{mode: framingContentLength, length: length}, nil
+	}
+	return bodyFraming{mode: framingClose}, nil
+}
+
+// readChunkLine reads one chunk-framing line (size line or trailer) within the
+// 16 KiB line budget. CRLF is mandatory and the returned line excludes it.
+func readChunkLine(src *bufio.Reader) (string, error) {
+	budget := headMaxLineBytes
+	return readHeadLine(src, &budget)
+}
+
+// requireChunkCRLF consumes the CRLF that terminates chunk data.
+func requireChunkCRLF(src *bufio.Reader) error {
+	return requireChunkCRLFTo(io.Discard, src)
+}
+
+// copyChunked relays chunk framing verbatim: size lines, extensions, data,
+// trailers and terminators are written exactly as read. No re-chunking.
+func copyChunked(dst io.Writer, src *bufio.Reader) error {
+	for {
+		line, err := readChunkLine(src)
+		if err != nil {
+			return err
+		}
+		if _, err = io.WriteString(dst, line+"\r\n"); err != nil {
+			return err
+		}
+		size, err := parseChunkSize(line)
+		if err != nil {
+			return err
+		}
+		if size == 0 {
+			return copyTrailers(dst, src)
+		}
+		if _, err = io.CopyN(dst, src, size); err != nil {
+			return err
+		}
+		if err = requireChunkCRLFTo(dst, src); err != nil {
+			return err
+		}
+	}
+}
+
+// copyTrailers relays the trailer section after the terminal chunk.
+func copyTrailers(dst io.Writer, src *bufio.Reader) error {
+	for {
+		trailer, err := readChunkLine(src)
+		if err != nil {
+			return err
+		}
+		if _, err = io.WriteString(dst, trailer+"\r\n"); err != nil {
+			return err
+		}
+		if trailer == "" {
+			return nil
+		}
+	}
+}
+
+// copyChunkedDecoded relays only the chunk data (framing removed). Tests use it
+// to decode a scripted chunked response.
+func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
+	for {
+		line, err := readChunkLine(src)
+		if err != nil {
+			return err
+		}
+		size, err := parseChunkSize(line)
+		if err != nil {
+			return err
+		}
+		if size == 0 {
+			return copyTrailers(io.Discard, src)
+		}
+		if _, err = io.CopyN(dst, src, size); err != nil {
+			return err
+		}
+		if err = requireChunkCRLF(src); err != nil {
+			return err
+		}
+	}
+}
+
+// parseChunkSize parses an unsigned hex chunk size, ignoring extensions. The
+// charset is validated before parsing so "0x10" is rejected rather than
+// silently accepted, and the value is bounded to maxChunkSize so the trailing
+// CRLF always stays representable.
+func parseChunkSize(line string) (int64, error) {
+	sizeText, _, _ := strings.Cut(line, ";")
+	if sizeText == "" {
+		return 0, fmt.Errorf("%w: empty", errChunkSize)
+	}
+	for _, r := range sizeText {
+		decimal := r >= '0' && r <= '9'
+		lower := r >= 'a' && r <= 'f'
+		upper := r >= 'A' && r <= 'F'
+		if !decimal && !lower && !upper {
+			return 0, fmt.Errorf("%w: %q", errChunkSize, sizeText)
+		}
+	}
+	size, err := strconv.ParseUint(sizeText, 16, 63)
+	if err != nil || size > maxChunkSize {
+		return 0, fmt.Errorf("%w: %q", errChunkSize, sizeText)
+	}
+	return int64(size), nil
+}
+
+// headStatus extracts the status code from a response status line.
+func headStatus(line string) (int, error) {
+	parts := strings.SplitN(line, " ", 3)
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+		return 0, fmt.Errorf("rotate: malformed status line %q", line)
+	}
+	status, err := strconv.Atoi(parts[1])
+	if err != nil || status < 100 || status > 599 {
+		return 0, fmt.Errorf("rotate: malformed status code in %q", line)
+	}
+	return status, nil
+}
+
+// parseRequestLine splits a strict request line: method SP target SP version.
+func parseRequestLine(line string) (string, string, string, error) {
+	parts := strings.Split(line, " ")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", fmt.Errorf("rotate: malformed request line %q", line)
+	}
+	return parts[0], parts[1], parts[2], nil
+}
+
+// requestDestination resolves the upstream CONNECT target (host:port) and the
+// origin-form target the upstream proxy receives. Absolute-form http:// URLs
+// and origin-form requests with a Host header are the only accepted shapes;
+// CONNECT requires an explicit host:port (§15.4).
+func requestDestination(head *Head, method, target string) (string, string, error) {
+	if strings.EqualFold(method, "CONNECT") {
+		if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
+			return "", "", fmt.Errorf("rotate: CONNECT target %q is not host:port: %w", target, splitErr)
+		}
+		return target, target, nil
+	}
+	if strings.HasPrefix(target, "/") {
+		host, ok := firstFieldValue(head.Fields, "Host")
+		if !ok || host == "" {
+			return "", "", errors.New("rotate: origin-form request without a Host header")
+		}
+		hostport, err := hostWithDefaultPort(host, "80")
+		if err != nil {
+			return "", "", err
+		}
+		return target, hostport, nil
+	}
+	parsed, parseErr := url.Parse(target)
+	if parseErr != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return "", "", fmt.Errorf("rotate: unsupported request target %q", target)
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") {
+		return "", "", fmt.Errorf("rotate: unsupported request scheme %q on the plain listener", parsed.Scheme)
+	}
+	path := parsed.RequestURI()
+	if path == "" {
+		path = "/"
+	}
+	hostport, err := hostWithDefaultPort(parsed.Host, "80")
+	if err != nil {
+		return "", "", err
+	}
+	return path, hostport, nil
+}
+
+func hostWithDefaultPort(host, defaultPort string) (string, error) {
+	if host == "" {
+		return "", errors.New("rotate: empty host")
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host, nil
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return net.JoinHostPort(strings.Trim(host, "[]"), defaultPort), nil
+	}
+	if strings.Contains(host, ":") {
+		return net.JoinHostPort(host, defaultPort), nil
+	}
+	return host + ":" + defaultPort, nil
+}
