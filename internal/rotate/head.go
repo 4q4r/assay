@@ -45,6 +45,16 @@ var (
 	errHeadFramingConflict = errors.New("rotate: Content-Length with Transfer-Encoding")
 	errHeadMalformedField  = errors.New("rotate: malformed header field")
 	errHeadEmptyLine       = errors.New("rotate: empty start line")
+
+	// errHeadConflictingContentLength is RFC 9112 §6.3: duplicate
+	// Content-Length values must be identical, otherwise the message framing
+	// is ambiguous (request smuggling guard).
+	errHeadConflictingContentLength = errors.New("rotate: conflicting Content-Length values")
+
+	// Chunked framing failures. A bare LF, a non-CRLF chunk terminator or a
+	// size outside unsigned hex/MaxInt64 is a protocol error, never tolerated.
+	errChunkSize       = errors.New("rotate: invalid chunk size")
+	errChunkTerminator = errors.New("rotate: chunk data is not CRLF-terminated")
 )
 
 // readHeadLine reads one CRLF-terminated line within the head budget. A bare
@@ -311,6 +321,28 @@ type bodyFraming struct {
 	length int64
 }
 
+// commonContentLength parses every Content-Length value and enforces RFC 9112
+// §6.3: duplicates are allowed only when they carry the same value. A present
+// zero value is returned as a zero length so callers can treat it as a bodyless
+// message.
+func commonContentLength(values []string) (int64, error) {
+	c := int64(0)
+	for index, value := range values {
+		length, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || length < 0 {
+			return 0, fmt.Errorf("rotate: invalid Content-Length %q", value)
+		}
+		if index == 0 {
+			c = length
+			continue
+		}
+		if length != c {
+			return 0, errHeadConflictingContentLength
+		}
+	}
+	return c, nil
+}
+
 // requestFraming derives the request body framing (§15.4).
 func requestFraming(head *Head) (bodyFraming, error) {
 	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
@@ -325,9 +357,9 @@ func requestFraming(head *Head) (bodyFraming, error) {
 		return bodyFraming{mode: framingChunked}, nil
 	}
 	if len(contentLengths) > 0 {
-		length, err := strconv.ParseInt(contentLengths[0], 10, 64)
-		if err != nil || length < 0 {
-			return bodyFraming{}, fmt.Errorf("rotate: invalid Content-Length %q", contentLengths[0])
+		length, err := commonContentLength(contentLengths)
+		if err != nil {
+			return bodyFraming{}, err
 		}
 		if length == 0 {
 			return bodyFraming{mode: framingNone}, nil
@@ -352,10 +384,10 @@ func responseFraming(head *Head, status int, requestMethod string) (bodyFraming,
 		}
 		return bodyFraming{mode: framingChunked}, nil
 	}
-	if contentLength, ok := firstFieldValue(head.Fields, "Content-Length"); ok {
-		length, err := strconv.ParseInt(contentLength, 10, 64)
-		if err != nil || length < 0 {
-			return bodyFraming{}, fmt.Errorf("rotate: invalid Content-Length %q", contentLength)
+	if contentLengths := fieldValues(head.Fields, "Content-Length"); len(contentLengths) > 0 {
+		length, err := commonContentLength(contentLengths)
+		if err != nil {
+			return bodyFraming{}, err
 		}
 		if length == 0 {
 			return bodyFraming{mode: framingNone}, nil
@@ -365,15 +397,27 @@ func responseFraming(head *Head, status int, requestMethod string) (bodyFraming,
 	return bodyFraming{mode: framingClose}, nil
 }
 
+// readChunkLine reads one chunk-framing line (size line or trailer) within the
+// 16 KiB line budget. CRLF is mandatory and the returned line excludes it.
+func readChunkLine(src *bufio.Reader) (string, error) {
+	budget := headMaxLineBytes
+	return readHeadLine(src, &budget)
+}
+
+// requireChunkCRLF consumes the CRLF that terminates chunk data.
+func requireChunkCRLF(src *bufio.Reader) error {
+	return requireChunkCRLFTo(io.Discard, src)
+}
+
 // copyChunked relays chunk framing verbatim: size lines, extensions, data,
 // trailers and terminators are written exactly as read. No re-chunking.
 func copyChunked(dst io.Writer, src *bufio.Reader) error {
 	for {
-		line, err := src.ReadString('\n')
+		line, err := readChunkLine(src)
 		if err != nil {
 			return err
 		}
-		if _, err = io.WriteString(dst, line); err != nil {
+		if _, err = io.WriteString(dst, line+"\r\n"); err != nil {
 			return err
 		}
 		size, err := parseChunkSize(line)
@@ -386,11 +430,7 @@ func copyChunked(dst io.Writer, src *bufio.Reader) error {
 		if _, err = io.CopyN(dst, src, size); err != nil {
 			return err
 		}
-		crlf := make([]byte, 2)
-		if _, err = io.ReadFull(src, crlf); err != nil {
-			return err
-		}
-		if _, err = dst.Write(crlf); err != nil {
+		if err = requireChunkCRLFTo(dst, src); err != nil {
 			return err
 		}
 	}
@@ -399,14 +439,14 @@ func copyChunked(dst io.Writer, src *bufio.Reader) error {
 // copyTrailers relays the trailer section after the terminal chunk.
 func copyTrailers(dst io.Writer, src *bufio.Reader) error {
 	for {
-		trailer, err := src.ReadString('\n')
+		trailer, err := readChunkLine(src)
 		if err != nil {
 			return err
 		}
-		if _, err = io.WriteString(dst, trailer); err != nil {
+		if _, err = io.WriteString(dst, trailer+"\r\n"); err != nil {
 			return err
 		}
-		if trailer == "\r\n" || trailer == "\n" {
+		if trailer == "" {
 			return nil
 		}
 	}
@@ -416,7 +456,7 @@ func copyTrailers(dst io.Writer, src *bufio.Reader) error {
 // to decode a scripted chunked response.
 func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
 	for {
-		line, err := src.ReadString('\n')
+		line, err := readChunkLine(src)
 		if err != nil {
 			return err
 		}
@@ -430,23 +470,33 @@ func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
 		if _, err = io.CopyN(dst, src, size); err != nil {
 			return err
 		}
-		if _, err = src.Discard(2); err != nil {
+		if err = requireChunkCRLF(src); err != nil {
 			return err
 		}
 	}
 }
 
+// parseChunkSize parses an unsigned hex chunk size, ignoring extensions. The
+// charset is validated before parsing so "0x10" is rejected rather than
+// silently accepted, and the value is bounded to MaxInt64.
 func parseChunkSize(line string) (int64, error) {
-	sizeText := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	if before, _, ok := strings.Cut(sizeText, ";"); ok {
-		sizeText = before
+	sizeText, _, _ := strings.Cut(line, ";")
+	if sizeText == "" {
+		return 0, fmt.Errorf("%w: empty", errChunkSize)
 	}
-	sizeText = strings.TrimSpace(sizeText)
-	size, err := strconv.ParseInt(sizeText, 16, 64)
-	if err != nil || size < 0 {
-		return 0, fmt.Errorf("rotate: invalid chunk size %q", sizeText)
+	for _, r := range sizeText {
+		decimal := r >= '0' && r <= '9'
+		lower := r >= 'a' && r <= 'f'
+		upper := r >= 'A' && r <= 'F'
+		if !decimal && !lower && !upper {
+			return 0, fmt.Errorf("%w: %q", errChunkSize, sizeText)
+		}
 	}
-	return size, nil
+	size, err := strconv.ParseUint(sizeText, 16, 63)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q", errChunkSize, sizeText)
+	}
+	return int64(size), nil
 }
 
 // headStatus extracts the status code from a response status line.

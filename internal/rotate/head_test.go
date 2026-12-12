@@ -177,3 +177,65 @@ func TestHeadConnectionNamedStripped(t *testing.T) {
 	assert.Equal(t, []string{"Host", "X-Keep"}, headFieldNames(forwarded),
 		"surviving fields keep their original relative order")
 }
+
+// TestHeadDuplicateContentLengthIdentical pins RFC 9112 §6.3: identical
+// duplicates are one framing value and the head itself forwards unchanged.
+func TestHeadDuplicateContentLengthIdentical(t *testing.T) {
+	head := mustReadHead(t, "POST /submit HTTP/1.1\r\nHost: example.com\r\n"+
+		"Content-Length: 5\r\nContent-Length: 5\r\n\r\n")
+	framing, err := requestFraming(head)
+	require.NoError(t, err)
+	assert.Equal(t, framingContentLength, framing.mode)
+	assert.Equal(t, int64(5), framing.length)
+	assert.Equal(t, []string{"Host", "Content-Length", "Content-Length"}, headFieldNames(head.Fields),
+		"the head forwards unchanged")
+
+	response := mustReadHead(t, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n")
+	responseFramingValue, err := responseFraming(response, 200, "GET")
+	require.NoError(t, err)
+	assert.Equal(t, framingContentLength, responseFramingValue.mode)
+	assert.Equal(t, int64(7), responseFramingValue.length)
+}
+
+// TestHeadDuplicateContentLengthConflicting pins the smuggling guard: differing
+// duplicates are a protocol error on both legs (RFC 9112 §6.3).
+func TestHeadDuplicateContentLengthConflicting(t *testing.T) {
+	head := mustReadHead(t, "POST /submit HTTP/1.1\r\nHost: example.com\r\n"+
+		"Content-Length: 5\r\nContent-Length: 6\r\n\r\n")
+	_, err := requestFraming(head)
+	require.ErrorIs(t, err, errHeadConflictingContentLength)
+
+	response := mustReadHead(t, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")
+	_, err = responseFraming(response, 200, "GET")
+	require.ErrorIs(t, err, errHeadConflictingContentLength)
+}
+
+// TestChunkFramingRequiresCRLF pins R38: chunk-size lines, chunk-data
+// terminators and trailers require CRLF; a bare LF is a protocol error.
+func TestChunkFramingRequiresCRLF(t *testing.T) {
+	t.Run("size-line", func(t *testing.T) {
+		var out bytes.Buffer
+		err := copyChunked(&out, bufio.NewReader(strings.NewReader("5\nhello\r\n0\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
+	t.Run("terminator", func(t *testing.T) {
+		var out bytes.Buffer
+		err := copyChunked(&out, bufio.NewReader(strings.NewReader("5\r\nhello\n0\r\n\r\n")))
+		require.ErrorIs(t, err, errChunkTerminator)
+	})
+	t.Run("trailer", func(t *testing.T) {
+		var out bytes.Buffer
+		err := copyChunked(&out, bufio.NewReader(strings.NewReader("0\r\nX-Trailer: v\n\r\n")))
+		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
+	t.Run("size-charset", func(t *testing.T) {
+		var out bytes.Buffer
+		err := copyChunked(&out, bufio.NewReader(strings.NewReader("0x5\r\nhello\r\n0\r\n\r\n")))
+		require.ErrorIs(t, err, errChunkSize)
+	})
+	t.Run("size-above-maxint64", func(t *testing.T) {
+		var out bytes.Buffer
+		err := copyChunked(&out, bufio.NewReader(strings.NewReader("8000000000000000\r\n0\r\n\r\n")))
+		require.ErrorIs(t, err, errChunkSize)
+	})
+}

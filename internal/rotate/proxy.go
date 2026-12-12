@@ -11,10 +11,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"assay/internal/config"
@@ -128,15 +128,28 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		}
 		go func() {
 			defer func() { <-permits }()
-			s.ServeHTTP(ctx, conn)
+			s.safeServe(func() { s.ServeHTTP(ctx, conn) })
 		}()
 	}
+}
+
+// safeServe confines a handler panic to its connection: the stack is logged and
+// the daemon keeps serving (§12.3). The caller's deferred conn.Close still runs
+// during the unwind.
+func (s *Server) safeServe(serve func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.logf("event=rotation_panic panic=%v\n%s\n", recovered, debug.Stack())
+		}
+	}()
+	serve()
 }
 
 // ServeHTTP runs one client session: keep-alive head loop, lazy slot
 // acquisition, CONNECT tunnels and the plain replay pipeline.
 func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
+	conn = newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
 	clientBR := bufio.NewReaderSize(conn, proxyReadBuffer)
 	sessionStart := s.clock.Now()
 	requests := 0
@@ -161,6 +174,7 @@ func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 		if !ok {
 			return
 		}
+		s.engine.counters.Requests.Add(1)
 		if !s.authorize(conn, head) {
 			return
 		}
@@ -188,17 +202,13 @@ func (s *Server) sessionExpired(sessionStart time.Time) bool {
 	return maxAge > 0 && s.clock.Now().Sub(sessionStart) >= maxAge
 }
 
-// acceptHead reads one head with the handshake/idle deadline applied, and
-// answers protocol failures itself.
+// acceptHead reads one head within the session deadline regime: handshake_timeout
+// covers the first client head only, idle_timeout covers every later read. The
+// idle meter re-arms after a successful head so handshake never leaks into a
+// body.
 func (s *Server) acceptHead(conn net.Conn, clientBR *bufio.Reader, first bool) (*Head, bool) {
-	deadline := s.cfg.IdleTimeout.Duration
 	if first {
-		deadline = s.cfg.HandshakeTimeout.Duration
-	}
-	if deadline > 0 {
-		_ = conn.SetReadDeadline(time.Now().Add(deadline))
-	} else {
-		_ = conn.SetReadDeadline(time.Time{})
+		armHeadRead(conn, s.cfg.HandshakeTimeout.Duration)
 	}
 	head, err := readHead(clientBR)
 	if err != nil {
@@ -207,6 +217,9 @@ func (s *Server) acceptHead(conn net.Conn, clientBR *bufio.Reader, first bool) (
 		}
 		s.writeStatus(conn, http.StatusBadRequest, "Bad Request", nil, "malformed HTTP head\n")
 		return nil, false
+	}
+	if first {
+		rearmIdle(conn)
 	}
 	if head.Line == "PRI * HTTP/2.0" {
 		s.writeStatus(conn, http.StatusHTTPVersionNotSupported, "HTTP Version Not Supported",
@@ -303,6 +316,11 @@ func (s *Server) writeAcquireFailure(w io.Writer, err error) {
 }
 
 func (s *Server) writeStatus(w io.Writer, status int, reason string, extra []HeaderField, body string) {
+	if conn, ok := w.(*deadlineConn); ok {
+		// An idle read timeout leaves the shared deadline in the past. The
+		// final error response still deserves a fresh budget before the close.
+		conn.freshWriteDeadline(s.cfg.IdleTimeout.Duration)
+	}
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "%s %d %s\r\n", proxyStartLineHTTP11, status, reason)
 	fmt.Fprintf(&builder, "Content-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n", len(body))
@@ -356,6 +374,20 @@ func (s *Server) handleRequest(
 		slotPtr, sessionStart, requestNumber)
 }
 
+// buildForwardedHead strips hop-by-hop fields and, for an Upgrade request,
+// restores exactly one Upgrade field plus a synthesized Connection: Upgrade
+// (§7.1). Other Connection tokens stay stripped.
+func buildForwardedHead(method, target, version string, fields []HeaderField) *Head {
+	forwarded := stripHopByHop(fields)
+	if upgrade, ok := firstFieldValue(fields, "Upgrade"); ok && upgrade != "" {
+		forwarded = append(forwarded,
+			HeaderField{Name: "Upgrade", Value: upgrade},
+			HeaderField{Name: "Connection", Value: "Upgrade"},
+		)
+	}
+	return &Head{Line: method + " " + target + " " + version, Fields: forwarded}
+}
+
 // attemptOutcome is one received final response and the tunnel it arrived on.
 type attemptOutcome struct {
 	attempt    *plainAttempt
@@ -390,10 +422,7 @@ func (s *Server) forwardPlain(
 	bodyBuffer := newReplayBuffer(clampBytes(s.cfg.MaxReplayBody.Bytes))
 	bodySent := false
 	expectContinue := !bodyless && headHasToken(head.Fields, "Expect", "100-continue")
-	forwardedHead := &Head{
-		Line:   method + " " + originTarget + " " + version,
-		Fields: stripHopByHop(head.Fields),
-	}
+	forwardedHead := buildForwardedHead(method, originTarget, version, head.Fields)
 
 	for {
 		if !s.ensureSlot(ctx, client, slotPtr) {
@@ -422,6 +451,7 @@ func (s *Server) forwardPlain(
 			}) {
 			s.logf("event=rotation_replay transport=h1.1 method=%s host=%s attempt=%d\n",
 				method, logHost(hostport), retries+2)
+			s.engine.counters.Retries.Add(1)
 			_ = outcome.upstream.Close()
 			retries++
 			if !s.rotateSlot(ctx, client, slotPtr, trigger.Name, hostport) {
@@ -439,6 +469,8 @@ func (s *Server) forwardPlain(
 			completion.Total = s.clock.Now().Sub(outcome.start)
 			if fired := s.firstTrigger(completion); fired != nil {
 				trigger = fired
+				s.engine.counters.ReplaySkipped.Add(1)
+				s.engine.counters.SkipByReason.Add("committed")
 				s.logf("event=rotation_replay_skipped reason=committed\n")
 			}
 		}
@@ -499,6 +531,11 @@ func (s *Server) runAttempt(
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream head too large\n")
 			return nil, readErr
 		}
+		if isUpstreamProtocolError(readErr) {
+			s.logUpstreamProtocol(hostport)
+			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
+			return nil, readErr
+		}
 		s.logTransportError(hostport)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
 		return nil, readErr
@@ -511,6 +548,11 @@ func (s *Server) runAttempt(
 	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit())
 	if prefixErr != nil {
 		_ = upstream.Close()
+		if isUpstreamProtocolError(prefixErr) {
+			s.logUpstreamProtocol(hostport)
+			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
+			return nil, prefixErr
+		}
 		s.logTransportError(hostport)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream body failed\n")
 		return nil, prefixErr
@@ -571,6 +613,8 @@ func (s *Server) firstTrigger(facts Facts) *Trigger {
 	for i := range s.triggers {
 		trigger := &s.triggers[i]
 		if trigger.When != nil && trigger.When.Eval(facts) {
+			s.engine.counters.Triggers.Add(1)
+			s.engine.counters.TriggerByName.Add(trigger.Name)
 			return trigger
 		}
 	}
@@ -611,33 +655,32 @@ func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (n
 	if err != nil {
 		return nil, nil, err
 	}
+	tunneled := newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
 	credentials := base64.StdEncoding.EncodeToString([]byte(slot.User + ":" + slot.Pass))
 	connectHead := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n",
 		hostport, hostport, credentials)
-	if _, err = io.WriteString(conn, connectHead); err != nil {
-		_ = conn.Close()
+	if _, err = io.WriteString(tunneled, connectHead); err != nil {
+		_ = tunneled.Close()
 		return nil, nil, err
 	}
-	if s.cfg.HandshakeTimeout.Duration > 0 {
-		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration))
-	}
-	upstreamBR := bufio.NewReaderSize(conn, proxyReadBuffer)
+	tunneled.armHead(s.cfg.HandshakeTimeout.Duration)
+	upstreamBR := bufio.NewReaderSize(tunneled, proxyReadBuffer)
 	_, responseHead, err := readRawHead(upstreamBR)
 	if err != nil {
-		_ = conn.Close()
+		_ = tunneled.Close()
 		return nil, nil, err
 	}
 	status, err := headStatus(responseHead.Line)
 	if err != nil {
-		_ = conn.Close()
+		_ = tunneled.Close()
 		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		_ = conn.Close()
+		_ = tunneled.Close()
 		return nil, nil, fmt.Errorf("rotate: upstream CONNECT answered %d", status)
 	}
-	_ = conn.SetReadDeadline(time.Time{})
-	return conn, upstreamBR, nil
+	tunneled.disarmHead()
+	return tunneled, upstreamBR, nil
 }
 
 // sendRequestBody relays the client body once, teeing it into the replay
@@ -746,11 +789,15 @@ func (s *Server) relayEarlyResponse(client net.Conn, upstreamBR *bufio.Reader, m
 }
 
 // bodyPrefix is the bounded body inspection window (§9.2): raw bytes still to
-// be forwarded, the payload bytes facts see, and whether the body ended there.
+// be forwarded, the payload bytes facts see, whether the body ended there, and
+// for a chunk larger than the inspection budget the number of raw bytes (data
+// remainder plus the trailing CRLF) that must be relayed verbatim before the
+// chunked walk resumes.
 type bodyPrefix struct {
 	raw      []byte
 	facts    []byte
 	complete bool
+	pending  int64
 }
 
 // readResponsePrefix reads up to limit body bytes (or exactly the whole body
@@ -785,16 +832,18 @@ func readResponsePrefix(br *bufio.Reader, framing bodyFraming, limit int) (bodyP
 	return bodyPrefix{}, nil
 }
 
-// readChunkedPrefix reads whole chunks (framing included) until the payload
-// inspection limit is reached or the terminal chunk is seen.
+// readChunkedPrefix reads chunk framing up to the payload inspection limit. A
+// chunk larger than the remaining budget is read only up to the budget: the
+// rest is streamed verbatim by deliverResponse, never allocated. Framing lines
+// are bounded by the 16 KiB head line cap.
 func readChunkedPrefix(br *bufio.Reader, limit int) (bodyPrefix, error) {
 	var raw, facts []byte
 	for len(facts) < limit {
-		line, err := br.ReadString('\n')
+		line, err := readChunkLine(br)
 		if err != nil {
 			return bodyPrefix{}, err
 		}
-		raw = append(raw, line...)
+		raw = append(raw, line+"\r\n"...)
 		size, err := parseChunkSize(line)
 		if err != nil {
 			return bodyPrefix{}, err
@@ -806,29 +855,38 @@ func readChunkedPrefix(br *bufio.Reader, limit int) (bodyPrefix, error) {
 			}
 			return bodyPrefix{raw: raw, facts: facts, complete: true}, nil
 		}
+		remaining := int64(limit - len(facts))
+		if size > remaining {
+			data := make([]byte, remaining)
+			if _, err = io.ReadFull(br, data); err != nil {
+				return bodyPrefix{}, err
+			}
+			raw = append(raw, data...)
+			facts = append(facts, data...)
+			return bodyPrefix{raw: raw, facts: facts, pending: size - remaining + 2}, nil
+		}
 		data := make([]byte, size)
 		if _, err = io.ReadFull(br, data); err != nil {
 			return bodyPrefix{}, err
 		}
 		raw = append(raw, data...)
-		facts = append(facts, data[:min(len(data), limit-len(facts))]...)
-		crlf := make([]byte, 2)
-		if _, err = io.ReadFull(br, crlf); err != nil {
+		facts = append(facts, data...)
+		if err = requireChunkCRLF(br); err != nil {
 			return bodyPrefix{}, err
 		}
-		raw = append(raw, crlf...)
+		raw = append(raw, '\r', '\n')
 	}
 	return bodyPrefix{raw: raw, facts: facts}, nil
 }
 
 func readChunkedTrailers(raw []byte, br *bufio.Reader) ([]byte, error) {
 	for {
-		trailer, err := br.ReadString('\n')
+		trailer, err := readChunkLine(br)
 		if err != nil {
 			return raw, err
 		}
-		raw = append(raw, trailer...)
-		if trailer == "\r\n" || trailer == "\n" {
+		raw = append(raw, trailer+"\r\n"...)
+		if trailer == "" {
 			return raw, nil
 		}
 	}
@@ -847,6 +905,11 @@ func (s *Server) deliverResponse(
 	}
 	if len(prefix.raw) > 0 {
 		if _, err := client.Write(prefix.raw); err != nil {
+			return err
+		}
+	}
+	if prefix.pending > 0 {
+		if err := relayPendingChunk(client, upstreamBR, prefix.pending); err != nil {
 			return err
 		}
 	}
@@ -874,7 +937,34 @@ func (s *Server) deliverResponse(
 	return nil
 }
 
+// relayPendingChunk streams the unread remainder of an oversized chunk and
+// still validates its terminator: chunk data must end in CRLF (§15.5). The
+// data itself is never buffered or inspected.
+func relayPendingChunk(dst io.Writer, src *bufio.Reader, pending int64) error {
+	if pending > 2 {
+		if _, err := io.CopyN(dst, src, pending-2); err != nil {
+			return err
+		}
+	}
+	return requireChunkCRLFTo(dst, src)
+}
+
+// requireChunkCRLFTo reads a chunk terminator, validates it, then forwards it.
+func requireChunkCRLFTo(dst io.Writer, src *bufio.Reader) error {
+	var terminator [2]byte
+	if _, err := io.ReadFull(src, terminator[:]); err != nil {
+		return err
+	}
+	if terminator != [2]byte{'\r', '\n'} {
+		return errChunkTerminator
+	}
+	_, err := dst.Write(terminator[:])
+	return err
+}
+
 // relayUpgrade forwards a 101 response and then relays both directions raw.
+// The upgraded connection is an opaque tunnel under the same idle/hard deadline
+// regime as CONNECT (§7.1, §12.3).
 func (s *Server) relayUpgrade(
 	client net.Conn,
 	clientBR *bufio.Reader,
@@ -882,6 +972,12 @@ func (s *Server) relayUpgrade(
 	upstreamBR *bufio.Reader,
 	attempt *plainAttempt,
 ) {
+	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
+	attachMeter(client, meter)
+	attachMeter(upstream, meter)
+	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
+		meter.setHard(time.Now().Add(maxAge))
+	}
 	if _, err := client.Write(attempt.rawHead); err != nil {
 		_ = upstream.Close()
 		return
@@ -898,9 +994,18 @@ func (s *Server) relayUpgrade(
 	<-done
 	_ = upstream.Close()
 	_ = client.Close()
+	timer := time.NewTimer(proxyUpgradeRelayGrace)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(proxyUpgradeRelayGrace):
+	case <-timer.C:
+	}
+}
+
+// attachMeter moves a wrapped connection onto the relay's shared meter.
+func attachMeter(conn net.Conn, meter *idleMeter) {
+	if dc, ok := conn.(*deadlineConn); ok {
+		dc.rebind(meter)
 	}
 }
 
@@ -932,6 +1037,34 @@ func (s *Server) logTransportError(hostport string) {
 	s.logf("event=rotation_transport_error class=transport host=%s\n", logHost(hostport))
 }
 
+// isUpstreamProtocolError reports a malformed origin head or body framing
+// (including conflicting Content-Length duplicates): a 502, not a transport
+// failure.
+func isUpstreamProtocolError(err error) bool {
+	for _, protocolErr := range []error{
+		errHeadBadLineEnding,
+		errHeadLineTooLong,
+		errHeadTooManyFields,
+		errHeadObsFold,
+		errHeadNUL,
+		errHeadFramingConflict,
+		errHeadMalformedField,
+		errHeadEmptyLine,
+		errHeadConflictingContentLength,
+		errChunkSize,
+		errChunkTerminator,
+	} {
+		if errors.Is(err, protocolErr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) logUpstreamProtocol(hostport string) {
+	s.logf("event=rotation_upstream_protocol host=%s\n", logHost(hostport))
+}
+
 func logHost(hostport string) string {
 	if host, _, err := net.SplitHostPort(hostport); err == nil {
 		return host
@@ -948,6 +1081,169 @@ func isTimeoutError(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// idleMeter owns the absolute deadlines shared by every connection of one
+// session or tunnel. Activity in either direction re-arms all attached
+// connections, so idle_timeout means "no bytes in either direction". The hard
+// cap implements max_session_age for tunnels and upgraded connections.
+type idleMeter struct {
+	mu    sync.Mutex
+	conns []net.Conn
+	idle  time.Duration
+	hard  time.Time
+	last  time.Time
+}
+
+// newIdleMeter uses the wall clock: the Clock seam drives replay/session
+// decisions, never socket deadlines.
+func newIdleMeter(idle time.Duration) *idleMeter {
+	return &idleMeter{idle: idle, last: time.Now()}
+}
+
+func (m *idleMeter) register(conn net.Conn) {
+	m.mu.Lock()
+	m.conns = append(m.conns, conn)
+	m.armLocked()
+	m.mu.Unlock()
+}
+
+func (m *idleMeter) remove(conn net.Conn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for index, candidate := range m.conns {
+		if candidate == conn {
+			m.conns = append(m.conns[:index], m.conns[index+1:]...)
+			return
+		}
+	}
+}
+
+// touch records activity and re-arms every attached connection. Re-arming a
+// blocked read is how traffic in the other direction keeps it alive.
+func (m *idleMeter) touch() {
+	m.mu.Lock()
+	m.last = time.Now()
+	m.armLocked()
+	m.mu.Unlock()
+}
+
+// setHard installs the absolute tunnel cap; the zero time removes it.
+func (m *idleMeter) setHard(deadline time.Time) {
+	m.mu.Lock()
+	m.hard = deadline
+	m.armLocked()
+	m.mu.Unlock()
+}
+
+func (m *idleMeter) armLocked() {
+	deadline := time.Time{}
+	if m.idle > 0 {
+		deadline = m.last.Add(m.idle)
+	}
+	if !m.hard.IsZero() && (deadline.IsZero() || m.hard.Before(deadline)) {
+		deadline = m.hard
+	}
+	for _, conn := range m.conns {
+		_ = conn.SetDeadline(deadline)
+	}
+}
+
+// deadlineConn refreshes its shared idle meter after every byte it moves.
+// headDeadline is a read-only override used while a budgeted head is read: it
+// is re-applied before each read so activity touches cannot extend handshake.
+type deadlineConn struct {
+	net.Conn
+
+	meter *idleMeter
+
+	mu           sync.Mutex
+	headDeadline time.Time
+}
+
+func newDeadlineConn(conn net.Conn, meter *idleMeter) *deadlineConn {
+	meter.register(conn)
+	return &deadlineConn{Conn: conn, meter: meter}
+}
+
+func (c *deadlineConn) Read(p []byte) (int, error) {
+	c.applyHeadDeadline()
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.meter.touch()
+	}
+	return n, err
+}
+
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.meter.touch()
+	}
+	return n, err
+}
+
+// armHead budgets the next head reads; disarmHead returns the connection to the
+// idle/hard deadline regime.
+func (c *deadlineConn) armHead(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.headDeadline = time.Now().Add(timeout)
+	c.mu.Unlock()
+	c.applyHeadDeadline()
+}
+
+func (c *deadlineConn) disarmHead() {
+	c.mu.Lock()
+	c.headDeadline = time.Time{}
+	c.mu.Unlock()
+	c.meter.touch()
+}
+
+// freshWriteDeadline gives a final error response a write budget even when a
+// read timeout already pushed the shared deadline into the past.
+func (c *deadlineConn) freshWriteDeadline(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(timeout))
+}
+
+func (c *deadlineConn) applyHeadDeadline() {
+	c.mu.Lock()
+	deadline := c.headDeadline
+	c.mu.Unlock()
+	if !deadline.IsZero() {
+		_ = c.SetReadDeadline(deadline)
+	}
+}
+
+// rebind moves the wrapped connection to another meter. It is called only
+// before the relay pumps start.
+func (c *deadlineConn) rebind(meter *idleMeter) {
+	c.meter.remove(c.Conn)
+	c.meter = meter
+	meter.register(c.Conn)
+}
+
+// armHeadRead applies a handshake budget to a deadlineConn; other conn types
+// (test doubles) keep the raw SetReadDeadline behaviour.
+func armHeadRead(conn net.Conn, timeout time.Duration) {
+	if dc, ok := conn.(*deadlineConn); ok {
+		dc.armHead(timeout)
+		return
+	}
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
+}
+
+func rearmIdle(conn net.Conn) {
+	if dc, ok := conn.(*deadlineConn); ok {
+		dc.disarmHead()
+	}
 }
 
 // handleConnect is the opaque CONNECT path (§4.2, §9.5): honest upstream 200,
@@ -1039,12 +1335,13 @@ type tunnelResult struct {
 // and forwarded under one lock, so a replay on a fresh tunnel can never
 // interleave with a concurrent forward (§9.5).
 type tunnelRelay struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	upstream net.Conn
-	closed   bool
-	state    *tunnelState
-	writing  atomic.Bool
+	mu             sync.Mutex
+	cond           *sync.Cond
+	upstream       net.Conn
+	closed         bool
+	state          *tunnelState
+	writesInFlight int
+	generation     uint64
 }
 
 func newTunnelRelay(upstream net.Conn, state *tunnelState) *tunnelRelay {
@@ -1056,40 +1353,63 @@ func newTunnelRelay(upstream net.Conn, state *tunnelState) *tunnelRelay {
 // write forwards one client chunk and records it for a possible replay. The
 // retain happens before the forward: a chunk that never reaches the origin is
 // replayed, at worst once more than the origin saw (§9.5 allows the duplicate).
-func (r *tunnelRelay) write(p []byte) (int, error) {
+// A write caught by a tunnel rewrite is reported as success: reattach replays
+// the retained chunk on the fresh tunnel.
+func (r *tunnelRelay) write(p []byte) error {
 	r.mu.Lock()
 	for r.upstream == nil && !r.closed {
 		r.cond.Wait()
 	}
 	dst := r.upstream
 	closed := r.closed
-	r.mu.Unlock()
+	generation := r.generation
 	if closed || dst == nil {
-		return 0, errTunnelClosed
+		r.mu.Unlock()
+		return errTunnelClosed
 	}
-	r.writing.Store(true)
-	defer r.writing.Store(false)
+	r.writesInFlight++
+	r.mu.Unlock()
+
 	r.state.retain(p)
-	return dst.Write(p)
+	_, err := dst.Write(p)
+
+	r.mu.Lock()
+	r.writesInFlight--
+	if r.writesInFlight == 0 {
+		r.cond.Broadcast()
+	}
+	superseded := generation != r.generation
+	r.mu.Unlock()
+	if err != nil && superseded {
+		return nil
+	}
+	return err
 }
 
 // detach removes the current upstream and returns it to the caller for closing.
+// It also marks every in-flight write as superseded, so a failed write to the
+// old tunnel is not treated as a client-side failure.
 func (r *tunnelRelay) detach() net.Conn {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.generation++
 	conn := r.upstream
 	r.upstream = nil
 	return conn
 }
 
 // reattach installs a fresh upstream and replays every retained byte before any
-// new client chunk can be forwarded.
+// new client chunk can be forwarded. It waits for in-flight writes instead of
+// polling, so a chunk cannot be dropped between the retain and the replay.
 func (r *tunnelRelay) reattach(conn net.Conn) error {
-	for r.writing.Load() {
-		time.Sleep(time.Millisecond)
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for r.writesInFlight > 0 && !r.closed {
+		r.cond.Wait()
+	}
+	if r.closed {
+		return errTunnelClosed
+	}
 	replay := r.state.retainedBytes()
 	r.upstream = conn
 	r.cond.Broadcast()
@@ -1128,6 +1448,12 @@ func (s *Server) relayTunnel(
 	defer relay.close()
 
 	relayStart := time.Now()
+	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
+	attachMeter(client, meter)
+	attachMeter(upstream, meter)
+	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
+		meter.setHard(relayStart.Add(maxAge))
+	}
 	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
 	retries := 0
 	clientDone := make(chan tunnelResult, 1)
@@ -1138,7 +1464,6 @@ func (s *Server) relayTunnel(
 	}()
 
 	for {
-		s.setTunnelDeadlines(client, upstream, relayStart)
 		state.reset()
 		upstreamDone := make(chan tunnelResult, 1)
 		go func() {
@@ -1164,6 +1489,7 @@ func (s *Server) relayTunnel(
 
 		s.logf("event=rotation_tunnel_retry host=%s attempt=%d\n", logHost(hostport), retries+2)
 		retries++
+		s.engine.counters.Retries.Add(1)
 		if !s.rotateSlot(ctx, client, slotPtr, "", hostport) {
 			return
 		}
@@ -1172,11 +1498,12 @@ func (s *Server) relayTunnel(
 			s.logTransportError(hostport)
 			return
 		}
+		attachMeter(fresh, meter)
 		if reattachErr := relay.reattach(fresh); reattachErr != nil {
 			_ = fresh.Close()
 			return
 		}
-		upstream, upstreamBR = fresh, freshBR
+		upstreamBR = freshBR
 		if !clientRunning {
 			clientDone = make(chan tunnelResult, 1)
 			go func() {
@@ -1186,29 +1513,6 @@ func (s *Server) relayTunnel(
 			clientRunning = true
 		}
 	}
-}
-
-func (s *Server) setTunnelDeadlines(client, upstream net.Conn, relayStart time.Time) {
-	idle := s.cfg.IdleTimeout.Duration
-	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 && (idle == 0 || maxAge < idle) {
-		idle = maxAge
-	}
-	if idle <= 0 {
-		return
-	}
-	deadline := time.Now().Add(idle)
-	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
-		deadline = minTime(deadline, relayStart.Add(maxAge))
-	}
-	_ = client.SetReadDeadline(deadline)
-	_ = upstream.SetReadDeadline(deadline)
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }
 
 func (s *Server) tunnelRetryAllowed(
@@ -1230,7 +1534,7 @@ func pumpClientToRelay(src *bufio.Reader, relay *tunnelRelay) tunnelResult {
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			if _, writeErr := relay.write(buf[:n]); writeErr != nil {
+			if writeErr := relay.write(buf[:n]); writeErr != nil {
 				return tunnelResult{fromClient: true, err: writeErr, timeout: isTimeoutError(writeErr)}
 			}
 		}
