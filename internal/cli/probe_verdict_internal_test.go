@@ -41,9 +41,16 @@ import (
 )
 
 // rulingARefusedPort returns a loopback port that verifiably refuses
-// connections (bind, close, verify).
-func rulingARefusedPort(t *testing.T) int {
+// connections (bind, close, verify) and is not in exclude. Exclusions keep
+// multi-node fixtures' scheme|host|port identities pairwise distinct:
+// geo-base stores ONE record per identity, so two roles sharing an endpoint
+// would collapse into a single tag.
+func rulingARefusedPort(t *testing.T, exclude ...int) int {
 	t.Helper()
+	skip := make(map[int]bool, len(exclude))
+	for _, port := range exclude {
+		skip[port] = true
+	}
 	var lc net.ListenConfig
 	for range 32 {
 		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -53,6 +60,9 @@ func rulingARefusedPort(t *testing.T) int {
 		require.NoError(t, ln.Close())
 		port, err := strconv.Atoi(portStr)
 		require.NoError(t, err)
+		if skip[port] {
+			continue
+		}
 		refused := true
 		for range 3 {
 			d := net.Dialer{Timeout: 250 * time.Millisecond}
@@ -278,11 +288,27 @@ func requireCompleteLine(
 // stay selectable.
 func TestPrefilterVerdictFollowsProbeFailurePath(t *testing.T) {
 	f := newRulingAFixture(t)
-	deadA, deadB, deadC := rulingARefusedPort(t), rulingARefusedPort(t), rulingARefusedPort(t)
 	_, sitePortStr, err := net.SplitHostPort(f.site.Listener.Addr().String())
 	require.NoError(t, err)
 	sitePort, err := strconv.Atoi(sitePortStr)
 	require.NoError(t, err)
+	// Endpoint identities must be pairwise distinct: geo-base keeps ONE
+	// record per scheme|host|port identity (the store's merge contract), so
+	// two roles sharing a port would collapse into a single tag and flake
+	// the per-role geo assertions. Exclude every endpoint already handed
+	// out (plus the site's): the OS may otherwise reuse a just-closed
+	// ephemeral port for the next refused-port probe (measured: ~0.05% of
+	// three-port draws locally; the CI flake of 2026-12-12 / run
+	// 48995608121 failed exactly this way at the pool-de-pf geo line).
+	deadA := rulingARefusedPort(t, sitePort)
+	deadB := rulingARefusedPort(t, sitePort, deadA)
+	deadC := rulingARefusedPort(t, sitePort, deadA, deadB)
+	seenPorts := map[int]bool{}
+	for _, port := range []int{deadA, deadB, deadC, sitePort} {
+		require.False(t, seenPorts[port],
+			"fixture endpoints share port %d: geo-base keeps ONE record per identity, so two roles would collapse into one tag", port)
+		seenPorts[port] = true
+	}
 	pf := f.node("pf", deadA)
 	rd := f.node("rd", sitePort)
 	ka := f.node("ka", deadB)
