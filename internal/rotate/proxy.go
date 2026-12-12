@@ -312,17 +312,46 @@ func (s *Server) rotateForNextRequest(ctx context.Context, slot *Slot) *Slot {
 	return rotated
 }
 
-// rotateSlot rotates the live slot and, when the rotation itself fails, falls
-// back to a fresh acquisition (the R33 contract has already freed the index).
-func (s *Server) rotateSlot(ctx context.Context, conn net.Conn, slotPtr **Slot, trigger, hostport string) bool {
-	rotated, err := s.engine.Rotate(ctx, *slotPtr, trigger)
+// errEstablishTunnel marks a failed replacement-tunnel handshake inside
+// RotateEstablished's open callback, so a replay call site answers it as a
+// transport failure of the attempt rather than as a rotation of the slot.
+var errEstablishTunnel = errors.New("replacement tunnel failed")
+
+// rotateSlot rotates the live slot and opens the replacement upstream tunnel
+// as one critical section (§9.7): the engine keeps the slot's establishment
+// lock across the override and the CONNECT handshake, so a concurrent rotation
+// cannot move the balancer between them. The opened tunnel is returned for the
+// retry attempt. When the rotation itself fails, the R33 contract has already
+// freed the index, so the caller falls back to a fresh acquisition and the
+// returned tunnel is nil. A tunnel-open failure is returned as err so each
+// caller reports it the way its own path reports transport failures.
+func (s *Server) rotateSlot(
+	ctx context.Context, conn net.Conn, slotPtr **Slot, trigger, hostport string,
+) (*establishedTunnel, bool, error) {
+	var tunnel *establishedTunnel
+	rotated, err := s.engine.RotateEstablished(ctx, *slotPtr, trigger, nil, func(slot *Slot) error {
+		opened, openedBR, openErr := s.openTunnel(ctx, slot, hostport)
+		if openErr != nil {
+			return fmt.Errorf("%w: %w", errEstablishTunnel, openErr)
+		}
+		tunnel = &establishedTunnel{conn: opened, br: openedBR}
+		return nil
+	})
 	if err == nil {
 		*slotPtr = rotated
-		return true
+		return tunnel, true, nil
+	}
+	*slotPtr = nil
+	if errors.Is(err, errEstablishTunnel) {
+		// The engine already freed the slot and cooled the new node; the
+		// attempt then fails exactly like any other transport failure.
+		return nil, true, err
 	}
 	s.logf("event=rotation_failed reason=rotate host=%s\n", logHost(hostport))
-	*slotPtr = nil
-	return s.ensureSlot(ctx, conn, slotPtr)
+	if !s.ensureSlot(ctx, conn, slotPtr) {
+		return nil, false, nil
+	}
+	return nil, true, nil
 }
 
 func (s *Server) writeAcquireFailure(w io.Writer, err error) {
@@ -446,12 +475,13 @@ func (s *Server) forwardPlain(
 	expectContinue := !bodyless && headHasToken(head.Fields, "Expect", "100-continue")
 	forwardedHead := buildForwardedHead(method, originTarget, version, head.Fields)
 
+	var pending *establishedTunnel
 	for {
 		if !s.ensureSlot(ctx, client, slotPtr) {
 			return false, nil
 		}
 		outcome, attemptErr := s.runAttempt(ctx, client, clientBR, forwardedHead, method, hostport,
-			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer)
+			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer, pending)
 		if attemptErr != nil {
 			return false, attemptErr
 		}
@@ -476,33 +506,82 @@ func (s *Server) forwardPlain(
 			s.engine.counters.Retries.Add(1)
 			_ = outcome.upstream.Close()
 			retries++
-			if !s.rotateSlot(ctx, client, slotPtr, trigger.Name, hostport) {
+			opened, ok, openErr := s.rotateSlot(ctx, client, slotPtr, trigger.Name, hostport)
+			if !ok {
 				return false, nil
 			}
+			if openErr != nil {
+				s.logTransportError(hostport)
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+				return false, openErr
+			}
+			pending = opened
 			continue
 		}
 
-		if deliverErr := s.deliverResponse(client, outcome.upstreamBR, outcome.attempt, outcome.prefix); deliverErr != nil {
-			_ = outcome.upstream.Close()
-			return false, deliverErr
-		}
-		if trigger == nil {
-			completion := s.responseFacts(outcome, sessionStart, requestNumber)
-			completion.Total = s.clock.Now().Sub(outcome.start)
-			if fired := s.firstTrigger(completion); fired != nil {
-				trigger = fired
-				s.engine.counters.ReplaySkipped.Add(1)
-				s.engine.counters.SkipByReason.Add("committed")
-				s.logf("event=rotation_replay_skipped reason=committed\n")
-			}
-		}
-		keepAlive := s.clientKeepAlive(head, outcome.attempt.head, version)
-		_ = outcome.upstream.Close()
-		if trigger != nil {
-			*slotPtr = s.rotateForNextRequest(ctx, *slotPtr)
-		}
-		return keepAlive, nil
+		return s.finishPlain(ctx, client, head, version, outcome, sessionStart, requestNumber, trigger, slotPtr)
 	}
+}
+
+// finishPlain delivers the final response, records a trigger that only fired
+// after the response was committed, and rotates the slot for the next request.
+// It is the sole tail of forwardPlain so the replay loop stays readable.
+func (s *Server) finishPlain(
+	ctx context.Context,
+	client net.Conn,
+	head *Head,
+	version string,
+	outcome *attemptOutcome,
+	sessionStart time.Time,
+	requestNumber int,
+	trigger *Trigger,
+	slotPtr **Slot,
+) (bool, error) {
+	if deliverErr := s.deliverResponse(client, outcome.upstreamBR, outcome.attempt, outcome.prefix); deliverErr != nil {
+		_ = outcome.upstream.Close()
+		return false, deliverErr
+	}
+	if trigger == nil {
+		completion := s.responseFacts(outcome, sessionStart, requestNumber)
+		completion.Total = s.clock.Now().Sub(outcome.start)
+		if fired := s.firstTrigger(completion); fired != nil {
+			trigger = fired
+			s.engine.counters.ReplaySkipped.Add(1)
+			s.engine.counters.SkipByReason.Add("committed")
+			s.logf("event=rotation_replay_skipped reason=committed\n")
+		}
+	}
+	keepAlive := s.clientKeepAlive(head, outcome.attempt.head, version)
+	_ = outcome.upstream.Close()
+	if trigger != nil {
+		*slotPtr = s.rotateForNextRequest(ctx, *slotPtr)
+	}
+	return keepAlive, nil
+}
+
+// establishedTunnel is one upstream CONNECT whose 200 handshake is already
+// complete: the exit is pinned and the balancer override cannot move it (§9.7).
+type establishedTunnel struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+// attemptTunnel returns the upstream tunnel for one attempt: the one a
+// rotation opened inside the establishment lock (§9.7), or a freshly opened
+// one. A failed open is answered with the same 502 on both paths.
+func (s *Server) attemptTunnel(
+	ctx context.Context, client net.Conn, slot *Slot, hostport string, pending *establishedTunnel,
+) (net.Conn, *bufio.Reader, error) {
+	if pending != nil {
+		return pending.conn, pending.br, nil
+	}
+	upstream, upstreamBR, err := s.openTunnel(ctx, slot, hostport)
+	if err != nil {
+		s.logTransportError(hostport)
+		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+		return nil, nil, err
+	}
+	return upstream, upstreamBR, nil
 }
 
 // runAttempt performs one upstream attempt: tunnel, head, body, final response
@@ -519,11 +598,10 @@ func (s *Server) runAttempt(
 	expectContinue bool,
 	bodySent *bool,
 	bodyBuffer *replayBuffer,
+	pending *establishedTunnel,
 ) (*attemptOutcome, error) {
-	upstream, upstreamBR, err := s.openTunnel(ctx, slot, hostport)
+	upstream, upstreamBR, err := s.attemptTunnel(ctx, client, slot, hostport, pending)
 	if err != nil {
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
 		return nil, err
 	}
 	attemptStart := s.clock.Now()
@@ -1580,13 +1658,25 @@ func (s *Server) relayTunnel(
 		s.logf("event=rotation_tunnel_retry host=%s attempt=%d\n", logHost(hostport), retries+2)
 		retries++
 		s.engine.counters.Retries.Add(1)
-		if !s.rotateSlot(ctx, client, slotPtr, "", hostport) {
+		opened, ok, openErr := s.rotateSlot(ctx, client, slotPtr, "", hostport)
+		if !ok {
 			return
 		}
-		fresh, freshBR, err := s.openTunnel(ctx, *slotPtr, hostport)
-		if err != nil {
+		if openErr != nil {
 			s.logTransportError(hostport)
 			return
+		}
+		var fresh net.Conn
+		var freshBR *bufio.Reader
+		if opened != nil {
+			fresh, freshBR = opened.conn, opened.br
+		} else {
+			var dialErr error
+			fresh, freshBR, dialErr = s.openTunnel(ctx, *slotPtr, hostport)
+			if dialErr != nil {
+				s.logTransportError(hostport)
+				return
+			}
 		}
 		attachMeter(fresh, meter)
 		if reattachErr := relay.reattach(fresh); reattachErr != nil {

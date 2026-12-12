@@ -697,6 +697,60 @@ func TestMITMH2ReplayRotatesSlot(t *testing.T) {
 	assert.GreaterOrEqual(t, retryOverrides, uint64(1))
 }
 
+// TestMITMH2ReplayUsesRotatedExit pins the §9.7 exit handoff: the retried
+// stream's origin tunnel is the tunnel the rotation opened under the
+// establishment lock, so it carries the post-rotation exit tag.
+func TestMITMH2ReplayUsesRotatedExit(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var attempts atomic.Int64
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", "131072")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(bytes.Repeat([]byte{'x'}, 128<<10))
+			return
+		}
+		_, _ = io.WriteString(w, "a-ok")
+	})
+	baseTunnel := h2Tunnel(originConfig, originHandler)
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
+		if engine := enginePtr.Load(); engine != nil {
+			dialMu.Lock()
+			dialTags[attempt] = engineBoundTag(engine, 0)
+			dialMu.Unlock()
+		}
+		baseTunnel(attempt, conn, br, target)
+	}}
+	harness := newMITMHarness(t, testProxyConfig(),
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	enginePtr.Store(harness.engine)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	status, responseBody := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "a-ok", responseBody)
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.GreaterOrEqual(t, len(mappings), 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first stream dialled the origin")
+	require.True(t, retrySeen, "the retried stream opened a fresh origin tunnel")
+	assert.Equal(t, acquiredTag, firstTag, "the first stream used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retried stream used the post-rotation exit tag")
+	assert.NotEqual(t, acquiredTag, rotatedTag)
+}
+
 // TestMITMPinningBreakageDocumented pins the documented pinning failure and
 // the warnings that must accompany CA export.
 func TestMITMPinningBreakageDocumented(t *testing.T) {

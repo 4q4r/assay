@@ -692,6 +692,32 @@ func (e *Engine) Rotate(ctx context.Context, slot *Slot, trigger string) (*Slot,
 func (e *Engine) RotateWithFacts(
 	ctx context.Context, slot *Slot, trigger string, facts *Facts,
 ) (*Slot, error) {
+	return e.RotateEstablished(ctx, slot, trigger, facts, nil)
+}
+
+// RotateEstablished is RotateWithFacts with the replacement upstream tunnel
+// opened inside the per-slot establishment lock (design §9.7): the override is
+// balancer-global, so publishing it and completing the new CONNECT handshake
+// are one critical section. Two rotations of one slot therefore open their
+// tunnels deterministically, never against each other's exit.
+//
+// open runs while e.establish[slot.Index] is held, after the old binding is
+// gone, the new binding is published and the new override is applied. It
+// receives the new *Slot and must complete the upstream tunnel handshake
+// (CONNECT sent and 200 received) before returning. The lock never covers
+// client-visible work: response writes and the client TLS leg happen outside
+// it. open must not call back into Rotate, RotateWithFacts, RotateEstablished,
+// Acquire or Release for the same slot: e.establish is not reentrant.
+//
+// The failure contract matches RotateWithFacts. A failed pick returns the slot
+// to the free pool, cools the old node, counts an exhaustion and returns the
+// error. A failed open is a rotation failure for the new binding: the new node
+// is cooled, the binding is cleared, the slot returns to the free pool, the
+// override-failure counter moves and the error is returned. On any error the
+// supplied Slot is dead and the returned *Slot is nil.
+func (e *Engine) RotateEstablished(
+	ctx context.Context, slot *Slot, trigger string, facts *Facts, open func(*Slot) error,
+) (*Slot, error) {
 	if slot == nil || slot.Index < 0 || slot.Index >= len(e.slots) {
 		return nil, fmt.Errorf("%w: invalid slot", ErrStaleSlot)
 	}
@@ -757,14 +783,31 @@ func (e *Engine) RotateWithFacts(
 	e.applyPlanLocked(oldKey, e.planForRelease(trigger, facts))
 	e.mu.Unlock()
 	e.counters.Overrides.Add(1)
-	return &Slot{
+
+	established := &Slot{
 		Index:       slot.Index,
 		User:        definition.user,
 		Pass:        definition.pass,
 		OutboundTag: candidate.Tag,
 		AcquiredAt:  e.clock.Now(),
 		epoch:       epoch,
-	}, nil
+	}
+	if open == nil {
+		return established, nil
+	}
+	if err := open(established); err != nil {
+		// The tunnel belongs to the new binding, so a failed establishment is
+		// a rotation failure for that node, not the node just left.
+		e.mu.Lock()
+		e.bindings[slot.Index] = slotBinding{}
+		e.markCoolingLocked(candidate.Key)
+		e.mu.Unlock()
+		e.free.give(slot.Index)
+		e.counters.OverrideFailures.Add(1)
+		return nil, fmt.Errorf("rotate: slot %d establish %s -> %s: %w",
+			slot.Index, definition.balancer, candidate.Tag, err)
+	}
+	return established, nil
 }
 
 // realClock is the production Clock.

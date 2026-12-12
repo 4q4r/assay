@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,14 +233,28 @@ func TestReplayDeadlineExhausted(t *testing.T) {
 }
 
 // TestReplayRetriesExhaustedReturnsLastResponse pins §9.4: the last complete
-// response is returned unchanged.
+// response is returned unchanged. The retry half also pins the §9.7 handoff:
+// the tunnel it uses is the one the rotation opened under the establishment
+// lock, so it carries the exit the rotation installed.
 func TestReplayRetriesExhaustedReturnsLastResponse(t *testing.T) {
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
 	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: http.StatusTooManyRequests, body: "nope"}
 	}}
+	up.dialErr = func(attempt int) error {
+		if engine := enginePtr.Load(); engine != nil {
+			dialMu.Lock()
+			dialTags[attempt] = engineBoundTag(engine, 0)
+			dialMu.Unlock()
+		}
+		return nil
+	}
 	cfg := testProxyConfig()
 	cfg.MaxRetries = 1
 	harness := newProxyHarness(t, cfg, []Trigger{statusTrigger(t, http.StatusTooManyRequests)}, nil, up, ServerOptions{})
+	enginePtr.Store(harness.engine)
 
 	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_, status, body := readResponse(t, harness.clientBR)
@@ -248,6 +263,23 @@ func TestReplayRetriesExhaustedReturnsLastResponse(t *testing.T) {
 	attempts, _, _ := up.counters()
 	assert.Equal(t, 2, attempts)
 	assert.Contains(t, harness.logs.String(), "event=rotation_replay")
+
+	calls, mappings := harness.core.recorded()
+	require.GreaterOrEqual(t, calls, 2, "the retry rotation is the second override")
+	require.GreaterOrEqual(t, len(mappings), 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first attempt dialled the tunnel")
+	require.True(t, retrySeen, "the retry used the tunnel the rotation opened")
+	assert.Equal(t, acquiredTag, firstTag, "the first tunnel used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retry tunnel used the exit installed by the rotation")
+	assert.NotEqual(t, firstTag, retryTag)
 }
 
 // TestReplayTransportFailure502 pins the transport-failure exhaustion path:
@@ -276,10 +308,20 @@ func TestReplayTransportFailure502(t *testing.T) {
 }
 
 // TestOpaqueRetryBeforeFirstServerByte pins §9.5: retained client bytes are
-// replayed on a fresh tunnel while no server byte has been forwarded.
+// replayed on a fresh tunnel while no server byte has been forwarded. The
+// retry tunnel is the one the rotation opened under the establishment lock
+// (§9.7), so its exit tag is the exit the rotation installed.
 func TestOpaqueRetryBeforeFirstServerByte(t *testing.T) {
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
 	up := &fakeUpstream{}
 	up.tunnel = func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		if engine := enginePtr.Load(); engine != nil {
+			dialMu.Lock()
+			dialTags[attempt] = engineBoundTag(engine, 0)
+			dialMu.Unlock()
+		}
 		buf := make([]byte, 5)
 		if _, err := io.ReadFull(br, buf); err != nil {
 			return
@@ -293,6 +335,7 @@ func TestOpaqueRetryBeforeFirstServerByte(t *testing.T) {
 	cfg := testProxyConfig()
 	cfg.MaxRetries = 2
 	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	enginePtr.Store(harness.engine)
 
 	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
@@ -308,8 +351,22 @@ func TestOpaqueRetryBeforeFirstServerByte(t *testing.T) {
 	attempts, connects, _ := up.counters()
 	assert.Equal(t, 2, attempts, "the tunnel was reopened")
 	assert.Equal(t, 2, connects)
-	calls, _ := harness.core.recorded()
+	calls, mappings := harness.core.recorded()
 	assert.Equal(t, 2, calls, "the slot was rotated once")
+	require.Len(t, mappings, 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first attempt dialled the tunnel")
+	require.True(t, retrySeen, "the replay opened a fresh tunnel")
+	assert.Equal(t, acquiredTag, firstTag, "the first tunnel used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retry tunnel used the exit installed by the rotation")
+	assert.NotEqual(t, firstTag, retryTag)
 }
 
 // TestNoReplayAfterServerByte pins that once any server byte reached the
