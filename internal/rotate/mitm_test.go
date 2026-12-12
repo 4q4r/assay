@@ -580,43 +580,14 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 			_, _ = io.WriteString(w, "b-ok")
 		}
 	})
-	baseTunnel := h2Tunnel(originConfig, originHandler)
-	var enginePtr atomic.Pointer[Engine]
-	var dialMu sync.Mutex
-	dialOverrides := map[int]uint64{}
-	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
-		// Snapshot the rotation counter at each origin dial, so the retry's
-		// dial proves the replay re-pointed the slot before redialling.
-		if eng := enginePtr.Load(); eng != nil {
-			dialMu.Lock()
-			dialOverrides[attempt] = eng.counters.Overrides.Load()
-			dialMu.Unlock()
-		}
-		baseTunnel(attempt, conn, br, target)
-	}}
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, originHandler)}
 	triggers := []Trigger{
 		statusTrigger(t, http.StatusServiceUnavailable),
 		{Name: "total", When: mustExpr(t, config.RawExpr{TotalMSGT: new(1)})},
 	}
 	harness := newMITMHarness(t, testProxyConfig(), triggers, up, roots)
-	enginePtr.Store(harness.engine)
 	tlsConn := harness.dialMITM(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
-
-	// /a runs alone first: its only rotation before the retry comes from the
-	// replay path, so the dial-time counter pins the slot re-point (F-4).
-	status, body := h2Request(t, clientConn, "/a")
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, "a-ok", body)
-
-	dialMu.Lock()
-	firstOverrides, firstSeen := dialOverrides[0]
-	retryOverrides, retrySeen := dialOverrides[1]
-	dialMu.Unlock()
-	require.True(t, firstSeen, "the first /a attempt dialled the origin")
-	require.True(t, retrySeen, "the replayed /a attempt opened a fresh origin tunnel")
-	assert.Greater(t, retryOverrides, firstOverrides,
-		"the replay re-pointed the slot before the retry dial")
 
 	type result struct {
 		path   string
@@ -624,8 +595,8 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 		body   string
 		err    error
 	}
-	results := make(chan result, 2)
-	for _, path := range []string{"/b", "/d"} {
+	results := make(chan result, 3)
+	for _, path := range []string{"/a", "/b", "/d"} {
 		go func() {
 			request := &http.Request{
 				Method: http.MethodGet,
@@ -638,14 +609,14 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 				results <- result{path: path, err: err}
 				return
 			}
-			responseBody, readErr := io.ReadAll(response.Body)
+			body, readErr := io.ReadAll(response.Body)
 			_ = response.Body.Close()
-			results <- result{path: path, status: response.StatusCode, body: string(responseBody), err: readErr}
+			results <- result{path: path, status: response.StatusCode, body: string(body), err: readErr}
 		}()
 	}
 
 	byPath := map[string]result{}
-	for range 2 {
+	for range 3 {
 		select {
 		case outcome := <-results:
 			byPath[outcome.path] = outcome
@@ -653,8 +624,11 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 			t.Fatal("timed out waiting for h2 streams")
 		}
 	}
+	require.NoError(t, byPath["/a"].err)
 	require.NoError(t, byPath["/b"].err)
 	require.NoError(t, byPath["/d"].err)
+	assert.Equal(t, http.StatusOK, byPath["/a"].status)
+	assert.Equal(t, "a-ok", byPath["/a"].body)
 	assert.Equal(t, http.StatusOK, byPath["/b"].status)
 	assert.Equal(t, "b-ok", byPath["/b"].body)
 	assert.Equal(t, "d-ok", byPath["/d"].body)
@@ -669,6 +643,58 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 	assert.Contains(t, logs, "event=rotation_replay transport=h2")
 	assert.Contains(t, logs, "reason=committed")
 	assert.GreaterOrEqual(t, harness.engine.counters.Retries.Load(), uint64(1))
+}
+
+// TestMITMH2ReplayRotatesSlot pins the replay slot re-point (F-4/R66): the
+// rotation counter observed when the replayed request opens its retry tunnel
+// must be strictly greater than the counter at the first attempt's dial. The
+// request runs alone so no other stream can rotate between the two dials.
+func TestMITMH2ReplayRotatesSlot(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var attempts atomic.Int64
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", "131072")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(bytes.Repeat([]byte{'x'}, 128<<10))
+			return
+		}
+		_, _ = io.WriteString(w, "a-ok")
+	})
+	baseTunnel := h2Tunnel(originConfig, originHandler)
+	// Snapshot the rotation counter at every origin dial: the replay must
+	// rotate the slot before it opens the retry tunnel, so the second dial
+	// observes a strictly larger counter than the first.
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialOverrides := map[int]uint64{}
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
+		if eng := enginePtr.Load(); eng != nil {
+			dialMu.Lock()
+			dialOverrides[attempt] = eng.counters.Overrides.Load()
+			dialMu.Unlock()
+		}
+		baseTunnel(attempt, conn, br, target)
+	}}
+	harness := newMITMHarness(t, testProxyConfig(),
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	enginePtr.Store(harness.engine)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	status, responseBody := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "a-ok", responseBody)
+
+	dialMu.Lock()
+	firstOverrides, firstSeen := dialOverrides[0]
+	retryOverrides, retrySeen := dialOverrides[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first attempt dialled the origin")
+	require.True(t, retrySeen, "the replayed attempt opened a fresh origin tunnel")
+	assert.Greater(t, retryOverrides, firstOverrides,
+		"the replay re-pointed the slot before the retry dial")
+	assert.GreaterOrEqual(t, retryOverrides, uint64(1))
 }
 
 // TestMITMPinningBreakageDocumented pins the documented pinning failure and
@@ -1029,10 +1055,21 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 		}
 		_, _ = io.Copy(tlsConn, br)
 	}}
+	// The upgrade starts at ~60% of the cap, so a deadline measured from the
+	// upgrade would land near sessionStart+1.6*cap; only the absolute session
+	// deadline fits the assertion window below (M13).
+	const (
+		sessionCap  = 1500 * time.Millisecond
+		upgradeWait = 900 * time.Millisecond
+		capSlack    = 400 * time.Millisecond
+	)
 	cfg := testProxyConfig()
-	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	cfg.MaxSessionAge = config.Duration{Duration: sessionCap}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
 	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	sessionStart := time.Now()
+	time.Sleep(upgradeWait)
 
 	_, err := io.WriteString(tlsConn,
 		"GET /upgrade HTTP/1.1\r\nHost: mitm.test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
@@ -1044,9 +1081,9 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSwitchingProtocols, status)
 
-	start := time.Now()
+	relayStart := time.Now()
 	var cutAt time.Time
-	for time.Since(start) < 3*time.Second {
+	for time.Since(relayStart) < 3*time.Second {
 		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 		if _, err := io.WriteString(tlsConn, "ping"); err != nil {
 			cutAt = time.Now()
@@ -1060,6 +1097,8 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	require.False(t, cutAt.IsZero(), "max_session_age never cut the opaque upgrade relay")
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.GreaterOrEqual(t, cutAt.Sub(start), 150*time.Millisecond, "the cap is not an early abort")
+	cutAge := cutAt.Sub(sessionStart)
+	assert.GreaterOrEqual(t, cutAge, sessionCap/2, "the cap is not an early abort")
+	assert.LessOrEqual(t, cutAge, sessionCap+capSlack,
+		"the cap is absolute from the session start, not the upgrade")
 }
