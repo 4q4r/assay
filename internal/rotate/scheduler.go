@@ -114,6 +114,15 @@ func (s *scheduler) run(ctx context.Context) {
 			continue
 		}
 		timer := s.engine.clock.NewTimer(delay)
+		// Re-read the clock: a jump between the delay read above and the timer
+		// creation arms the timer from a later instant than the delay was
+		// measured at. When that jump has already reached the deadline, the
+		// armed timer can only fire late, so drop it and let the loop process
+		// the entry as due instead of waiting out the stale deadline.
+		if !s.engine.clock.Now().Before(entry.due) {
+			timer.Stop()
+			continue
+		}
 		select {
 		case <-timer.C():
 			timer.Stop()
