@@ -624,6 +624,43 @@ func TestProxyChunkBeyondInspectBudgetRelaysVerbatim(t *testing.T) {
 	assert.Equal(t, originRaw, string(got), "the chunked stream is relayed byte for byte")
 }
 
+// TestProxyChunkSizeNearMaxInt64Rejected pins R40: a chunk size that cannot
+// carry its own CRLF terminator is a framing protocol error, never an int64
+// overflow that desyncs the relay. The first chunk leaves a one-byte budget
+// remainder so the pre-fix pending arithmetic would overflow to MinInt64.
+func TestProxyChunkSizeNearMaxInt64Rejected(t *testing.T) {
+	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
+		return fakeReply{
+			status: http.StatusOK, chunked: true,
+			rawBody: "3\r\nabc\r\n7fffffffffffffff\r\nZ",
+		}
+	}}
+	cfg := testProxyConfig()
+	cfg.InspectBody = config.ByteSize{Bytes: 4}
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "GET http://example.com/overflow HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, head, err := readRawHead(harness.clientBR)
+	require.NoError(t, err)
+	status, err := headStatus(head.Line)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, status,
+		"an overflowing chunk size on the response leg is a 502, not a desynced 200")
+	require.Eventually(t, func() bool {
+		return strings.Contains(harness.logs.String(), "event=rotation_upstream_protocol")
+	}, time.Second, 10*time.Millisecond, "the upstream protocol error is logged")
+
+	requestLeg := &fakeUpstream{}
+	requestHarness := newProxyHarness(t, cfg, nil, nil, requestLeg, ServerOptions{})
+	requestHarness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\n"+
+		"Transfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nZ")
+	_ = requestHarness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, requestStatus, _ := readResponse(t, requestHarness.clientBR)
+	require.Equal(t, http.StatusBadRequest, requestStatus,
+		"an overflowing chunk size on the request leg is a 400")
+}
+
 // TestProxyTrickleBodySurvivesHandshakeTimeout pins F3/R35: handshake_timeout
 // covers client headers only, never the request body.
 func TestProxyTrickleBodySurvivesHandshakeTimeout(t *testing.T) {
@@ -751,6 +788,72 @@ func TestProxyUpgradeForwardedAnd101Relayed(t *testing.T) {
 	assert.Equal(t, "Upgrade", connections[0])
 	_, dropped := headFieldValue(forwarded.Fields, "X-Drop")
 	assert.False(t, dropped, "the client's other Connection tokens stay stripped")
+}
+
+// TestProxyUpgradeSynthesisRequiresConnectionToken pins R41: a bare Upgrade
+// field without the client's Connection: upgrade token is stripped entirely,
+// and no Connection: Upgrade is synthesized.
+func TestProxyUpgradeSynthesisRequiresConnectionToken(t *testing.T) {
+	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
+		return fakeReply{status: http.StatusOK, body: "ok"}
+	}}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "GET http://example.com/h2c HTTP/1.1\r\nHost: example.com\r\n"+
+		"Connection: keep-alive\r\nUpgrade: h2c\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, status, body := readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "ok", string(body))
+
+	forwarded := up.capturedHead(t)
+	_, hasUpgrade := headFieldValue(forwarded.Fields, "Upgrade")
+	assert.False(t, hasUpgrade, "Upgrade without the Connection token is stripped")
+	assert.Empty(t, fieldValues(forwarded.Fields, "Connection"), "no Connection: Upgrade is synthesized")
+}
+
+// TestProxyEarly101BecomesTunnel pins R42: a 101 that arrives before the
+// Expect: 100-continue body is final for HTTP but the connection becomes an
+// opaque tunnel, never a closed upstream.
+func TestProxyEarly101BecomesTunnel(t *testing.T) {
+	up := &fakeUpstream{}
+	up.tunnel = func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, head, err := readRawHead(br)
+		if err != nil {
+			return
+		}
+		up.mu.Lock()
+		up.heads = append(up.heads, head)
+		up.mu.Unlock()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = io.Copy(conn, br)
+	}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "POST http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
+		"Connection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	raw, head, err := readRawHead(harness.clientBR)
+	require.NoError(t, err)
+	assert.Equal(t, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+		string(raw), "the early 101 head is relayed byte-identically")
+	status, err := headStatus(head.Line)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+
+	_, err = io.WriteString(harness.client, "ping")
+	require.NoError(t, err, "a 101 must not close the client connection")
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(harness.clientBR, echo)
+	require.NoError(t, err, "a 101 must not close the upstream connection")
+	assert.Equal(t, "ping", string(echo))
+
+	forwarded := up.capturedHead(t)
+	connections := fieldValues(forwarded.Fields, "Connection")
+	require.Len(t, connections, 1)
+	assert.Equal(t, "Upgrade", connections[0])
 }
 
 // TestTunnelIdleDeadlineRefreshedByActivity pins F2/R35: idle_timeout is

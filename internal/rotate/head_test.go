@@ -239,3 +239,21 @@ func TestChunkFramingRequiresCRLF(t *testing.T) {
 		require.ErrorIs(t, err, errChunkSize)
 	})
 }
+
+// TestParseChunkSizeRejectsOverflowingSizes pins R40: a chunk must be able to
+// carry its own two-byte CRLF terminator, so sizes above MaxInt64-2 are a
+// framing error rather than an int64 overflow waiting to happen.
+func TestParseChunkSizeRejectsOverflowingSizes(t *testing.T) {
+	for _, line := range []string{
+		"7fffffffffffffff",
+		"7ffffffffffffffe",
+		"ffffffffffffffff",
+		"8000000000000000",
+	} {
+		_, err := parseChunkSize(line)
+		require.ErrorIs(t, err, errChunkSize, "size %q cannot carry its own terminator", line)
+	}
+	size, err := parseChunkSize("7ffffffffffffffd")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1<<63-3), size, "MaxInt64-2 is the largest representable chunk")
+}

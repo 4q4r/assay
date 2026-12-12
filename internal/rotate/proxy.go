@@ -374,12 +374,14 @@ func (s *Server) handleRequest(
 		slotPtr, sessionStart, requestNumber)
 }
 
-// buildForwardedHead strips hop-by-hop fields and, for an Upgrade request,
-// restores exactly one Upgrade field plus a synthesized Connection: Upgrade
-// (§7.1). Other Connection tokens stay stripped.
+// buildForwardedHead strips hop-by-hop fields and, only when the client asked
+// for an upgrade with the Connection: upgrade token (RFC 9110 §7.8), restores
+// exactly one Upgrade field plus a synthesized Connection: Upgrade (§7.1,
+// R41). A bare Upgrade field without the token stays stripped entirely.
 func buildForwardedHead(method, target, version string, fields []HeaderField) *Head {
 	forwarded := stripHopByHop(fields)
-	if upgrade, ok := firstFieldValue(fields, "Upgrade"); ok && upgrade != "" {
+	upgrade, hasUpgrade := firstFieldValue(fields, "Upgrade")
+	if hasUpgrade && upgrade != "" && headHasToken(fields, "Connection", "upgrade") {
 		forwarded = append(forwarded,
 			HeaderField{Name: "Upgrade", Value: upgrade},
 			HeaderField{Name: "Connection", Value: "Upgrade"},
@@ -512,13 +514,27 @@ func (s *Server) runAttempt(
 		return nil, writeErr
 	}
 	if expectContinue && !*bodySent {
-		if s.relayEarlyResponse(client, upstreamBR, method) {
+		upgrade, finished := s.relayEarlyResponse(client, upstreamBR, method)
+		if upgrade != nil {
+			// §7.1/R42: after a 101 the connection is an opaque tunnel. It uses
+			// the same relay and R35 deadlines as the post-body 101 path, and no
+			// path may close the upstream instead.
+			s.relayUpgrade(client, clientBR, upstream, upstreamBR, upgrade)
+			return nil, errSessionFinished
+		}
+		if finished {
 			_ = upstream.Close()
 			return nil, errSessionFinished
 		}
 	}
 	if bodyErr := s.sendBody(upstream, clientBR, framing, bodySent, bodyBuffer); bodyErr != nil {
 		_ = upstream.Close()
+		if isFramingProtocolError(bodyErr) {
+			// The same framing sentinels identify a malformed client body: on
+			// the request leg that is a 400, not an origin failure (R40).
+			s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request body framing\n")
+			return nil, bodyErr
+		}
 		s.logTransportError(hostport)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "request body relay failed\n")
 		return nil, bodyErr
@@ -531,7 +547,7 @@ func (s *Server) runAttempt(
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream head too large\n")
 			return nil, readErr
 		}
-		if isUpstreamProtocolError(readErr) {
+		if isFramingProtocolError(readErr) {
 			s.logUpstreamProtocol(hostport)
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
 			return nil, readErr
@@ -548,7 +564,7 @@ func (s *Server) runAttempt(
 	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit())
 	if prefixErr != nil {
 		_ = upstream.Close()
-		if isUpstreamProtocolError(prefixErr) {
+		if isFramingProtocolError(prefixErr) {
 			s.logUpstreamProtocol(hostport)
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
 			return nil, prefixErr
@@ -748,42 +764,56 @@ func (s *Server) readFinalResponse(
 
 // relayEarlyResponse handles an Expect: 100-continue request: the interim 100
 // is relayed before the body is sent. A final response that arrives first is
-// delivered immediately; the caller must then end the session.
-func (s *Server) relayEarlyResponse(client net.Conn, upstreamBR *bufio.Reader, method string) bool {
+// delivered immediately and reported as finished; the caller then ends the
+// session. A 101 is returned to the caller so it can become an opaque tunnel
+// (§7.1, R42) instead of being mistaken for a final response.
+func (s *Server) relayEarlyResponse(
+	client net.Conn,
+	upstreamBR *bufio.Reader,
+	method string,
+) (*plainAttempt, bool) {
 	for {
 		raw, responseHead, err := readRawHead(upstreamBR)
 		if err != nil {
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream read failed\n")
-			return true
+			return nil, true
 		}
 		status, err := headStatus(responseHead.Line)
 		if err != nil {
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream read failed\n")
-			return true
+			return nil, true
 		}
 		if status == http.StatusContinue {
 			if _, writeErr := client.Write(raw); writeErr != nil {
-				return true
+				return nil, true
 			}
-			return false
+			return nil, false
 		}
-		if status >= 200 || status == http.StatusSwitchingProtocols {
+		if status == http.StatusSwitchingProtocols {
 			framing, framingErr := responseFraming(responseHead, status, method)
 			if framingErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
-				return true
+				return nil, true
+			}
+			return &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}, true
+		}
+		if status >= 200 {
+			framing, framingErr := responseFraming(responseHead, status, method)
+			if framingErr != nil {
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
+				return nil, true
 			}
 			attempt := &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}
 			prefix, prefixErr := readResponsePrefix(upstreamBR, framing, s.inspectLimit())
 			if prefixErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream body failed\n")
-				return true
+				return nil, true
 			}
 			_ = s.deliverResponse(client, upstreamBR, attempt, prefix)
-			return true
+			return nil, true
 		}
 		if _, writeErr := client.Write(raw); writeErr != nil {
-			return true
+			return nil, true
 		}
 	}
 }
@@ -1037,10 +1067,10 @@ func (s *Server) logTransportError(hostport string) {
 	s.logf("event=rotation_transport_error class=transport host=%s\n", logHost(hostport))
 }
 
-// isUpstreamProtocolError reports a malformed origin head or body framing
-// (including conflicting Content-Length duplicates): a 502, not a transport
-// failure.
-func isUpstreamProtocolError(err error) bool {
+// isFramingProtocolError reports a malformed peer head or body framing
+// (including conflicting Content-Length duplicates): a 400 on the request leg,
+// a 502 on the response leg, never a transport failure.
+func isFramingProtocolError(err error) bool {
 	for _, protocolErr := range []error{
 		errHeadBadLineEnding,
 		errHeadLineTooLong,

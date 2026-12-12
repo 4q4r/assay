@@ -21,6 +21,12 @@ const (
 	headMaxFields    = 128
 )
 
+// maxChunkSize is the largest representable chunk size that can still carry its
+// own CRLF terminator: a chunk declares its data length, and the trailing CRLF
+// adds two bytes, so MaxInt64 and MaxInt64-1 cannot be framed (R40). 8 EiB is
+// unreachable in any legitimate stream, so the bound costs nothing.
+const maxChunkSize = 1<<63 - 3
+
 // HeaderField is one header field exactly as it arrived (name casing kept).
 type HeaderField struct {
 	Name  string
@@ -478,7 +484,8 @@ func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
 
 // parseChunkSize parses an unsigned hex chunk size, ignoring extensions. The
 // charset is validated before parsing so "0x10" is rejected rather than
-// silently accepted, and the value is bounded to MaxInt64.
+// silently accepted, and the value is bounded to maxChunkSize so the trailing
+// CRLF always stays representable.
 func parseChunkSize(line string) (int64, error) {
 	sizeText, _, _ := strings.Cut(line, ";")
 	if sizeText == "" {
@@ -493,7 +500,7 @@ func parseChunkSize(line string) (int64, error) {
 		}
 	}
 	size, err := strconv.ParseUint(sizeText, 16, 63)
-	if err != nil {
+	if err != nil || size > maxChunkSize {
 		return 0, fmt.Errorf("%w: %q", errChunkSize, sizeText)
 	}
 	return int64(size), nil
