@@ -172,6 +172,13 @@ type Shim interface {
 	// ReplayDial dials target through the provided tunnel with the captured
 	// spec. A nil capture means the explicitly configured profile fallback.
 	ReplayDial(ctx context.Context, capture *Capture, target string, tunnel net.Conn) (net.Conn, error)
+	// InternalReplayDial dials target for the rotator's own probe/extract
+	// request (§15.7). It replays a recent replayable capture for the same host
+	// when one is younger than InternalCaptureTTL, otherwise it uses the
+	// explicitly configured profile; it never uses Go's default ClientHello.
+	// The returned capture is the one replayed (nil on the profile fallback),
+	// so the caller can shape the h2 leg from the same family.
+	InternalReplayDial(ctx context.Context, target string, tunnel net.Conn) (net.Conn, *Capture, error)
 	// ResolveProfile resolves an explicitly configured profile name; there is
 	// no default.
 	ResolveProfile(name string) (Profile, error)
@@ -248,6 +255,9 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Counters receives the mimicry counters; nil discards.
 	Counters Counters
+	// now is the clock seam: the internal-request registry stamp and its TTL
+	// read it. nil means time.Now.
+	now func() time.Time
 }
 
 // Action is the policy decision for one capture.

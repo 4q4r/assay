@@ -38,6 +38,11 @@ func (s *stubShim) ReplayDial(context.Context, *Capture, string, net.Conn) (net.
 	return nil, s.unsupported()
 }
 
+// InternalReplayDial implements Shim.
+func (s *stubShim) InternalReplayDial(context.Context, string, net.Conn) (net.Conn, *Capture, error) {
+	return nil, nil, s.unsupported()
+}
+
 // ResolveProfile implements Shim.
 func (s *stubShim) ResolveProfile(string) (Profile, error) {
 	return Profile{}, s.unsupported()

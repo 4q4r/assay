@@ -10,6 +10,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -18,18 +19,63 @@ import (
 type replayShim struct {
 	opts Options
 
-	mu     sync.Mutex
-	cache  *specCache
-	logged map[string]struct{}
+	mu       sync.Mutex
+	cache    *specCache
+	registry *captureRegistry
+	logged   map[string]struct{}
+}
+
+// captureFeedingShim feeds the internal-request capture registry (§15.7) from
+// every successful capture. The registry cannot live in Capture itself: the
+// capture reader stays independent of the replay policy, so the Shim wrapper
+// observes the successful result instead.
+type captureFeedingShim struct {
+	*replayShim
 }
 
 //nolint:ireturn // New is the package contract: callers get the Shim seam, not the uTLS-backed type.
 func newShim(opts Options) Shim {
-	return &replayShim{
-		opts:   opts,
-		cache:  newSpecCache(CacheSize),
-		logged: make(map[string]struct{}),
+	if opts.now == nil {
+		opts.now = time.Now
 	}
+	return &captureFeedingShim{replayShim: &replayShim{
+		opts:     opts,
+		cache:    newSpecCache(CacheSize),
+		registry: newCaptureRegistry(CacheSize),
+		logged:   make(map[string]struct{}),
+	}}
+}
+
+// Capture implements Shim: a successful capture feeds the internal-request
+// registry so a later probe/extract can replay it for the same host.
+func (s *captureFeedingShim) Capture(conn net.Conn) (*Capture, error) {
+	capture, err := s.replayShim.Capture(conn)
+	if err == nil {
+		s.remember(capture)
+	}
+	return capture, err
+}
+
+// remember registers a replayable capture under its normalized SNI. The stamp
+// uses the clock seam so the TTL is deterministic in tests.
+func (s *replayShim) remember(capture *Capture) {
+	if s == nil || !capture.replayable() {
+		return
+	}
+	host := normalizeSNI(capture.SNI)
+	if host == "" {
+		return
+	}
+	capture.Created = s.now()
+	s.registry.put(host, capture)
+}
+
+// now reads the clock seam.
+func (s *replayShim) now() time.Time {
+	if s == nil || s.opts.now == nil {
+		return time.Now()
+	}
+	return s.opts.now()
 }
 
 func (s *replayShim) logf(format string, args ...any) {
@@ -77,6 +123,66 @@ func (s *replayShim) ReplayDial(
 		_ = tunnel.Close()
 		return nil, err
 	}
+	return s.dialSpec(ctx, "replay", spec, host, tunnel)
+}
+
+// InternalReplayDial dials target for the rotator's own probe/extract request
+// (§15.7): a replayable capture for the same host younger than
+// InternalCaptureTTL is replayed, otherwise the explicitly configured profile
+// is used and the fallback is logged once per host. It never uses Go's default
+// ClientHello. The returned capture is the one replayed, or nil on the profile
+// fallback.
+func (s *replayShim) InternalReplayDial(
+	ctx context.Context,
+	target string,
+	tunnel net.Conn,
+) (net.Conn, *Capture, error) {
+	if !s.opts.Enabled {
+		_ = tunnel.Close()
+		return nil, nil, ErrUnsupported
+	}
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		_ = tunnel.Close()
+		return nil, nil, classified("internal", ClassTLS, err)
+	}
+	key := normalizeSNI(host)
+	capture := s.registry.fresh(key, s.now(), InternalCaptureTTL)
+	var spec *utls.ClientHelloSpec
+	if capture != nil {
+		spec, err = s.capturedSpec(capture, host)
+		if err != nil {
+			// A capture that can no longer build a spec is not usable for this
+			// request; the deterministic profile fallback still names its
+			// source instead of silently using Go's ClientHello.
+			capture = nil
+		}
+	}
+	if capture != nil {
+		s.logf("event=mimicry_internal source=capture host=%s\n", key)
+	} else {
+		spec, err = s.internalSpec(host)
+		if err != nil {
+			_ = tunnel.Close()
+			return nil, nil, err
+		}
+	}
+	conn, err := s.dialSpec(ctx, "internal", spec, host, tunnel)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, capture, nil
+}
+
+// dialSpec performs one verified ClientHello handshake with the given spec.
+// The op names the caller in classified transport errors.
+func (s *replayShim) dialSpec(
+	ctx context.Context,
+	op string,
+	spec *utls.ClientHelloSpec,
+	host string,
+	tunnel net.Conn,
+) (net.Conn, error) {
 	config := &utls.Config{
 		ServerName:         host,
 		RootCAs:            s.opts.SystemRoots,
@@ -84,13 +190,13 @@ func (s *replayShim) ReplayDial(
 		InsecureSkipVerify: false,
 	}
 	conn := utls.UClient(tunnel, config, utls.HelloCustom)
-	if err = conn.ApplyPreset(spec); err != nil {
+	if err := conn.ApplyPreset(spec); err != nil {
 		_ = tunnel.Close()
-		return nil, classified("replay", ClassTLS, err)
+		return nil, classified(op, ClassTLS, err)
 	}
-	if err = conn.HandshakeContext(ctx); err != nil {
+	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = tunnel.Close()
-		return nil, classified("replay", ClassTLS, err)
+		return nil, classified(op, ClassTLS, err)
 	}
 	return &alpnConn{UConn: conn, raw: tunnel}, nil
 }
@@ -568,7 +674,80 @@ func (c *specCache) get(key string) (*utls.ClientHelloSpec, bool) {
 	return element.Value.(*cacheEntry).spec, true
 }
 
+// captureRegistry is the bounded, host-keyed registry of recent replayable
+// captures for internal requests (§15.7). It is in-memory only and entries are
+// evicted lazily: by size on insert and by age on lookup.
+type captureRegistry struct {
+	mu    sync.Mutex
+	cap   int
+	order *list.List
+	items map[string]*list.Element
+}
+
+// captureEntry is one host's latest replayable capture.
+type captureEntry struct {
+	host    string
+	capture *Capture
+}
+
+func newCaptureRegistry(capacity int) *captureRegistry {
+	if capacity <= 0 {
+		capacity = CacheSize
+	}
+	return &captureRegistry{
+		cap:   capacity,
+		order: list.New(),
+		items: make(map[string]*list.Element, capacity),
+	}
+}
+
+// put stores the latest capture for host, keeping the registry bounded.
+func (r *captureRegistry) put(host string, capture *Capture) {
+	if r == nil || host == "" || capture == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if element, ok := r.items[host]; ok {
+		element.Value.(*captureEntry).capture = capture
+		r.order.MoveToFront(element)
+		return
+	}
+	r.items[host] = r.order.PushFront(&captureEntry{host: host, capture: capture})
+	for r.order.Len() > r.cap {
+		oldest := r.order.Back()
+		if oldest == nil {
+			return
+		}
+		r.order.Remove(oldest)
+		delete(r.items, oldest.Value.(*captureEntry).host)
+	}
+}
+
+// fresh returns the capture for host when it is still replayable and younger
+// than ttl; an expired entry is evicted on lookup.
+func (r *captureRegistry) fresh(host string, now time.Time, ttl time.Duration) *Capture {
+	if r == nil || host == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	element, ok := r.items[host]
+	if !ok {
+		return nil
+	}
+	entry := element.Value.(*captureEntry)
+	if !entry.capture.replayable() || ttl <= 0 || now.Sub(entry.capture.Created) >= ttl {
+		r.order.Remove(element)
+		delete(r.items, host)
+		return nil
+	}
+	r.order.MoveToFront(element)
+	return entry.capture
+}
+
 // compile-time surface checks.
 var (
 	_ Shim = (*replayShim)(nil)
+	_ Shim = (*captureFeedingShim)(nil)
 )

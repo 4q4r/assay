@@ -266,11 +266,11 @@ func testOriginCert(t *testing.T, hosts ...string) (tls.Certificate, *x509.CertP
 }
 
 // newReplayShim builds the uTLS shim with a recording sink.
-func newReplayShim(opts Options) *replayShim {
+func newReplayShim(opts Options) *captureFeedingShim {
 	sink := &testSink{}
 	opts.Enabled = true
 	opts.Logf = sink.logf
-	return NewWithOptions(opts).(*replayShim)
+	return NewWithOptions(opts).(*captureFeedingShim)
 }
 
 // greasePlaceholder stands in for every GREASE code point so two hellos can
@@ -596,6 +596,91 @@ func TestReplayProfilePolicyRequiresProfile(t *testing.T) {
 	_, err = shim.ReplayDial(context.Background(), capture, "localhost:443", tunnel)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), KeyProfile)
+}
+
+// internalReplayTo opens a tunnel to the recording origin and performs one
+// internal-request handshake for the localhost SNI.
+func internalReplayTo(t *testing.T, shim Shim, addr string) (*Capture, error) {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	tunnel, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(
+		context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	conn, capture, replayErr := shim.InternalReplayDial(
+		context.Background(), net.JoinHostPort("localhost", port), tunnel)
+	if replayErr != nil {
+		return capture, replayErr
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return capture, nil
+}
+
+// TestInternalReplayProfileFallbackLogs pins §15.7: with no recent capture the
+// internal request uses the configured profile, logs the source once per host,
+// and completes a verified handshake.
+func TestInternalReplayProfileFallbackLogs(t *testing.T) {
+	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"http/1.1"})
+	sink := &testSink{}
+	shim := NewWithOptions(Options{
+		Enabled: true, Profile: "chrome", SystemRoots: origin.roots, Logf: sink.logf,
+	})
+	for range 2 {
+		capture, err := internalReplayTo(t, shim, origin.addr)
+		require.NoError(t, err)
+		assert.Nil(t, capture, "the profile fallback returns no capture")
+	}
+	origin.hello(t, 1)
+	assert.Equal(t, 1, strings.Count(sink.String(),
+		"event=mimicry_internal source=profile host=localhost"),
+		"the fallback is logged once per host")
+}
+
+// TestInternalReplayReusesRecentCapture pins that a fresh replayable capture
+// for the same host is replayed and handed back to the caller, and that the
+// wire hello is the capture's, not the configured profile's.
+func TestInternalReplayReusesRecentCapture(t *testing.T) {
+	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"http/1.1"})
+	sink := &testSink{}
+	shim := NewWithOptions(Options{
+		Enabled: true, Profile: "chrome", SystemRoots: origin.roots, Logf: sink.logf,
+	})
+	raw := loadFixture(t, "safari.bin")
+	captured, err := captureFromBytes(t, shim, raw)
+	require.NoError(t, err)
+	require.Equal(t, VerdictReplayable, captured.Verdict)
+
+	replayed, err := internalReplayTo(t, shim, origin.addr)
+	require.NoError(t, err)
+	require.NotNil(t, replayed, "the recent capture is returned to the caller")
+	assert.Equal(t, FamilySafari, replayed.FamilyName())
+	assert.Contains(t, sink.String(), "event=mimicry_internal source=capture host=localhost")
+
+	recorded := origin.hello(t, 0)
+	assert.Equal(t, normalizeGREASE(rawExtensionIDs(t, raw[5:])),
+		normalizeGREASE(rawExtensionIDs(t, recorded[5:])),
+		"the internal request replays the captured hello, not the profile")
+}
+
+// TestInternalReplayCaptureExpires pins the TTL: a capture that is not younger
+// than InternalCaptureTTL falls back to the configured profile.
+func TestInternalReplayCaptureExpires(t *testing.T) {
+	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"http/1.1"})
+	sink := &testSink{}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	shim := NewWithOptions(Options{
+		Enabled: true, Profile: "chrome", SystemRoots: origin.roots, Logf: sink.logf,
+		now: func() time.Time { return now },
+	})
+	captured, err := captureFromBytes(t, shim, loadFixture(t, "safari.bin"))
+	require.NoError(t, err)
+	require.Equal(t, VerdictReplayable, captured.Verdict)
+
+	now = now.Add(InternalCaptureTTL)
+	replayed, err := internalReplayTo(t, shim, origin.addr)
+	require.NoError(t, err)
+	assert.Nil(t, replayed, "a capture at the TTL boundary is no longer reused")
+	assert.Contains(t, sink.String(), "event=mimicry_internal source=profile host=localhost")
 }
 
 // TestPlainPathDoesNotImportUTLS proves the nomimicry graph of the rotate

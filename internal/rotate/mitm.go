@@ -426,6 +426,11 @@ func (s *Server) captureHandoff(
 	capture, captureErr := s.mimicry.Capture(tlsSource)
 	if captureErr != nil {
 		s.logf("event=mimicry_capture_failed host=%s err=%v\n", host, captureErr)
+		// The CONNECT 200 has already been sent to the client, so no HTTP
+		// status is possible any more: closing the tunnel makes the client
+		// observe an EOF (or a TLS read failure) instead of a silent hang or a
+		// downgraded connection. This is the designed outcome, not a missing
+		// error path.
 		_ = tunnel.Close()
 		return nil, false
 	}
@@ -631,7 +636,7 @@ func (r *mitmRequest) h2Request(hostport string) (*http.Request, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rotate: intercept target %q: %w", r.target, err)
 	}
-	target.Scheme = "https"
+	target.Scheme = schemeHTTPS
 	target.Host = hostport
 	header := r.header.Clone()
 	if header == nil {
@@ -1040,7 +1045,7 @@ func (s *Server) exchangeMITMH2Shaped(
 	}
 	shapedRequest := &mimicry.H2Request{
 		Method:        request.method,
-		Scheme:        "https",
+		Scheme:        schemeHTTPS,
 		Authority:     authority,
 		Path:          request.target,
 		ContentLength: -1,
