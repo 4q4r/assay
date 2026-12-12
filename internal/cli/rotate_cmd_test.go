@@ -342,3 +342,58 @@ func TestRotateExitCodes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, cli.RotateExitCode(err))
 }
+
+// TestRotateUsageFailuresExitTwo pins the cobra-level usage failures: an
+// unknown flag or an unexpected positional argument anywhere in the rotate
+// subtree is a usage error (2), never a runtime one (1).
+func TestRotateUsageFailuresExitTwo(t *testing.T) {
+	dir := rotateShortDir(t)
+	cfgPath := rotateWriteConfig(t, dir, "")
+	for _, row := range []struct {
+		name string
+		args []string
+	}{
+		{name: "unknown flag on now", args: []string{"now", "--bogus"}},
+		{name: "unknown flag on status", args: []string{"status", "--bogus"}},
+		{name: "unknown flag on policies", args: []string{"policies", "--bogus"}},
+		{name: "unknown flag on ca path", args: []string{"ca", "path", "--bogus"}},
+		{name: "unknown flag on ca export", args: []string{"ca", "export", "--bogus"}},
+		{name: "unexpected arg on now", args: []string{"now", "extra"}},
+		{name: "unexpected arg on status", args: []string{"status", "extra"}},
+		{name: "unexpected arg on policies", args: []string{"policies", "extra"}},
+		{name: "unexpected arg on ca path", args: []string{"ca", "path", "extra"}},
+		{name: "unexpected arg on ca export", args: []string{"ca", "export", "extra"}},
+		{name: "unknown rotate subcommand", args: []string{"bogus"}},
+		{name: "unknown ca subcommand", args: []string{"ca", "bogus"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			out, err := runRotate(t, cfgPath, row.args...)
+			require.Error(t, err, "output: %s", out)
+			assert.Equal(t, 2, cli.RotateExitCode(err), "output: %s", out)
+		})
+	}
+}
+
+// TestRotateRootAndNonRotateErrorsStayOne pins the blast radius: only the
+// rotate subtree is classified. A root flag error and a non-rotate config
+// error keep exit 1.
+func TestRotateRootAndNonRotateErrorsStayOne(t *testing.T) {
+	root := cli.New()
+	buf := &bytes.Buffer{}
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs([]string{"--bogus"})
+	err := root.Execute()
+	require.Error(t, err)
+	assert.Equal(t, 1, cli.RotateExitCode(err), "output: %s", buf.String())
+
+	dir := rotateShortDir(t)
+	root = cli.New()
+	buf.Reset()
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs([]string{"--config", filepath.Join(dir, "absent.toml"), "status"})
+	err = root.Execute()
+	require.Error(t, err)
+	assert.Equal(t, 1, cli.RotateExitCode(err), "output: %s", buf.String())
+}

@@ -39,7 +39,15 @@ func newRotateCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rotate",
 		Short: "Rotation control surface: rotate now, live status, compiled policies, interception CA",
+		Args:  rotateNoArgs,
+		// Runnable parent: Cobra only validates Args on a runnable command,
+		// so this RunE is what turns an unknown subcommand into a usage
+		// error; a bare `rotate` still prints help and succeeds.
+		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
+	// Cobra resolves FlagErrorFunc up the parent chain: a flag parse error
+	// anywhere in the rotate subtree is a usage failure (exit 2).
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageWrap(err) })
 	cmd.AddCommand(
 		newRotateNowCommand(cfgPath),
 		newRotateStatusCommand(cfgPath),
@@ -76,13 +84,22 @@ func RotateExitCode(err error) int {
 	return 1
 }
 
+// rotateNoArgs classifies a positional-argument failure in the rotate subtree
+// as a usage error (exit 2) instead of a runtime one (exit 1).
+func rotateNoArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.NoArgs(cmd, args); err != nil {
+		return usageWrap(err)
+	}
+	return nil
+}
+
 // newRotateNowCommand asks the daemon to bump the rotation epoch and prints
 // the immediate accounting. It never waits for a session to move.
 func newRotateNowCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "now",
 		Short: "Mark every session for rotation at its next boundary (returns immediately)",
-		Args:  cobra.NoArgs,
+		Args:  rotateNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := resolveCommand(*cfgPath)
 			if err != nil {
@@ -119,7 +136,7 @@ func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Rotation status: offline state summary, or the live daemon object with --live",
-		Args:  cobra.NoArgs,
+		Args:  rotateNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := resolveCommand(*cfgPath)
 			if err != nil {
@@ -257,7 +274,7 @@ func newRotatePoliciesCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "policies",
 		Short: "List compiled return policies, kinds and the pool/trigger references",
-		Args:  cobra.NoArgs,
+		Args:  rotateNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := resolveCommand(*cfgPath)
 			if err != nil {
@@ -325,6 +342,10 @@ func newRotateCACommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ca",
 		Short: "Interception CA helpers: certificate path and safe export",
+		Args:  rotateNoArgs,
+		// Runnable parent for the same reason as `rotate`: unknown `ca`
+		// subcommands are usage errors; bare `ca` prints help.
+		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.AddCommand(
 		newRotateCAPathCommand(cfgPath),
@@ -344,7 +365,7 @@ func newRotateCAPathCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "path",
 		Short: "Print the interception CA certificate path",
-		Args:  cobra.NoArgs,
+		Args:  rotateNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := resolveCommand(*cfgPath)
 			if err != nil {
@@ -367,7 +388,7 @@ func newRotateCAExportCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "export",
 		Short: "Print the CA path, SHA-256 fingerprint and trust instructions (never the key)",
-		Args:  cobra.NoArgs,
+		Args:  rotateNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := resolveCommand(*cfgPath)
 			if err != nil {
