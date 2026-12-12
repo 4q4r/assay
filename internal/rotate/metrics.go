@@ -61,4 +61,13 @@ type Counters struct {
 	Retries       atomic.Uint64 // rotation_retries_total: silent replays and tunnel reopens
 	ReplaySkipped atomic.Uint64 // rotation_replay_skipped_total: committed responses not replayed
 	SkipByReason  NamedCounters // rotation_replay_skipped_total{reason}
+
+	// Return-policy counters (§6.5.8). Every field stays atomic: the release
+	// path increments without taking the pool mutex.
+	Cooling         atomic.Int64  // rotation_cooling: nodes currently cooling (gauge)
+	ReturnsByPolicy NamedCounters // rotation_returns_total{policy}
+	ProbeAttempts   atomic.Uint64 // rotation_probe_attempts_total
+	ProbeFailures   atomic.Uint64 // rotation_probe_failures_total
+	ExtractFailures atomic.Uint64 // rotation_extract_failures_total
+	GateHits        atomic.Uint64 // rotation_gate_hits_total
 }
