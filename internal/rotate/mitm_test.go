@@ -1,0 +1,762 @@
+package rotate
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"assay/internal/config"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// mitmHarness runs the proxy on a real loopback listener so an h2 client can
+// drive it, with the fake in-rot upstream behind the Dial seam.
+type mitmHarness struct {
+	addr       string
+	server     *Server
+	engine     *Engine
+	upstream   *fakeUpstream
+	logs       *safeLog
+	proxyRoots *x509.CertPool
+	cancel     context.CancelFunc
+}
+
+func newMITMHarness(
+	t *testing.T,
+	cfg config.RotateConfig,
+	triggers []Trigger,
+	up *fakeUpstream,
+	originRoots *x509.CertPool,
+) *mitmHarness {
+	t.Helper()
+	cfg.Intercept = true
+	if len(cfg.InterceptPorts) == 0 {
+		cfg.InterceptPorts = []int{443}
+	}
+	if cfg.Slots == 0 {
+		cfg.Slots = 2
+	}
+	core := &engineFakeCore{}
+	engine := engineNew(t, core, cfg.Slots, time.Second)
+	engine.Update(engineSelection(testNodes(cfg.Slots)...), nil, nil)
+	logs := &safeLog{}
+	server := NewServer(engine, cfg, triggers, ServerOptions{
+		Dial:        up.dial,
+		LogOut:      logs,
+		caDir:       t.TempDir(),
+		originRoots: originRoots,
+	})
+	require.NotNil(t, server.mitm)
+	require.NoError(t, server.mitm.caErr)
+
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = server.Serve(ctx, listener) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = listener.Close()
+	})
+
+	return &mitmHarness{
+		addr:       listener.Addr().String(),
+		server:     server,
+		engine:     engine,
+		upstream:   up,
+		logs:       logs,
+		proxyRoots: server.mitm.ca.CertPool(),
+		cancel:     cancel,
+	}
+}
+
+// dialMITM performs CONNECT and the client-side TLS handshake with the CA the
+// proxy minted. next is the exact ALPN list the client offers.
+func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
+	t.Helper()
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", h.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
+
+	_, err = io.WriteString(raw, "CONNECT mitm.test:443 HTTP/1.1\r\nHost: mitm.test:443\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(raw)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusOK, status)
+
+	tlsConn := tls.Client(raw, &tls.Config{
+		RootCAs:    h.proxyRoots,
+		ServerName: "mitm.test",
+		MinVersion: tls.VersionTLS12,
+		NextProtos: next,
+	})
+	require.NoError(t, tlsConn.HandshakeContext(context.Background()))
+	t.Cleanup(func() { _ = tlsConn.Close() })
+	return tlsConn
+}
+
+func (h *mitmHarness) dialRaw(t *testing.T, target string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", h.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	require.NoError(t, err)
+	br := bufio.NewReader(raw)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusOK, status)
+	return raw, br
+}
+
+// alpnRecorder captures what the origin leg actually offered and negotiated.
+type alpnRecorder struct {
+	mu         sync.Mutex
+	offered    [][]string
+	negotiated []string
+}
+
+func (r *alpnRecorder) recordOffered(protocols []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.offered = append(r.offered, append([]string(nil), protocols...))
+}
+
+func (r *alpnRecorder) recordNegotiated(protocol string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.negotiated = append(r.negotiated, protocol)
+}
+
+func (r *alpnRecorder) lastOffered() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.offered) == 0 {
+		return nil
+	}
+	return append([]string(nil), r.offered[len(r.offered)-1]...)
+}
+
+func (r *alpnRecorder) lastNegotiated() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.negotiated) == 0 {
+		return ""
+	}
+	return r.negotiated[len(r.negotiated)-1]
+}
+
+// mitmOriginCertificate builds an origin CA and one server leaf for hosts.
+func mitmOriginCertificate(t *testing.T, hosts ...string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "origin test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: hosts[0]},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              hosts,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	return tls.Certificate{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}, roots
+}
+
+// newOriginTLS returns an origin server config plus the roots the proxy needs
+// to verify it, recording the offered ALPN list on every handshake.
+func newOriginTLS(
+	t *testing.T,
+	hosts []string,
+	nextProtos []string,
+) (*tls.Config, *x509.CertPool, *alpnRecorder) {
+	t.Helper()
+	certificate, roots := mitmOriginCertificate(t, hosts...)
+	recorder := &alpnRecorder{}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   nextProtos,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			recorder.recordOffered(hello.SupportedProtos)
+			return nil, nil
+		},
+	}
+	return tlsConfig, roots, recorder
+}
+
+// h1Tunnel serves HTTP/1.1 over the origin TLS leg after the CONNECT 200.
+func h1Tunnel(
+	tlsConfig *tls.Config,
+	onConn func(*tls.Conn),
+	handle func(attempt int, head *Head, body []byte) (fakeReply, bool),
+) func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
+	return func(attempt int, conn net.Conn, _ *bufio.Reader, _ string) {
+		tlsConn := tls.Server(conn, tlsConfig)
+		defer func() { _ = tlsConn.Close() }()
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
+			return
+		}
+		if onConn != nil {
+			onConn(tlsConn)
+		}
+		br := bufio.NewReader(tlsConn)
+		for {
+			_, head, err := readRawHead(br)
+			if err != nil {
+				return
+			}
+			framing, err := requestFraming(head)
+			if err != nil {
+				return
+			}
+			body, err := readRawBody(br, framing)
+			if err != nil {
+				return
+			}
+			reply, keep := handle(attempt, head, body)
+			if _, err := tlsConn.Write(reply.raw()); err != nil {
+				return
+			}
+			if !keep {
+				return
+			}
+		}
+	}
+}
+
+func h2Tunnel(tlsConfig *tls.Config, handler http.Handler) func(int, net.Conn, *bufio.Reader, string) {
+	return func(_ int, conn net.Conn, _ *bufio.Reader, _ string) {
+		tlsConn := tls.Server(conn, tlsConfig)
+		defer func() { _ = tlsConn.Close() }()
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
+			return
+		}
+		server := &h2Server{}
+		//nolint:staticcheck // x/net/http2.ServeConn is the only seam over an existing TLS conn.
+		server.ServeConn(tlsConn, &h2ServeConnOpts{Handler: handler})
+	}
+}
+
+func newH2ClientConn(t *testing.T, conn *tls.Conn) *h2ClientConn {
+	t.Helper()
+	transport := &h2Transport{}
+	//nolint:staticcheck // net/http.NewClientConn dials its own conn; the seam needs a wrapped one.
+	clientConn, err := transport.NewClientConn(conn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientConn.Close() })
+	return clientConn
+}
+
+func h2Request(t *testing.T, clientConn *h2ClientConn, path string) (int, string) {
+	t.Helper()
+	request := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "https", Host: "mitm.test", Path: path},
+		Host:   "mitm.test",
+		Header: make(http.Header),
+	}
+	response, err := clientConn.RoundTrip(request)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response.StatusCode, string(body)
+}
+
+// TestMITMOnlyWhenIntercept pins the opt-in: disabled stays an opaque tunnel,
+// enabled terminates TLS with a CA-issued leaf.
+func TestMITMOnlyWhenIntercept(t *testing.T) {
+	t.Run("disabled stays opaque", func(t *testing.T) {
+		up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+			_, _ = io.Copy(conn, br)
+		}}
+		harness := newProxyHarness(t, testProxyConfig(), nil, nil, up, ServerOptions{})
+		harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		_, status := readResponseHeadOnly(t, harness.clientBR)
+		require.Equal(t, http.StatusOK, status)
+		harness.send(t, "ping")
+		echo := make([]byte, 4)
+		_, err := io.ReadFull(harness.clientBR, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(echo))
+	})
+
+	t.Run("enabled terminates TLS", func(t *testing.T) {
+		originConfig, roots, recorder := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+		up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+			func(int, *Head, []byte) (fakeReply, bool) {
+				return fakeReply{status: http.StatusOK, body: "secure-ok"}, true
+			})}
+		harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+		tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+		state := tlsConn.ConnectionState()
+		require.Len(t, state.VerifiedChains, 1)
+		require.NotEmpty(t, state.VerifiedChains[0])
+		assert.Equal(t, "assay rotation CA", state.VerifiedChains[0][0].Issuer.CommonName)
+		assert.Equal(t, "http/1.1", state.NegotiatedProtocol)
+
+		_, err := io.WriteString(tlsConn, "GET /secure HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
+		require.NoError(t, err)
+		_, status, body := readResponse(t, bufio.NewReader(tlsConn))
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "secure-ok", string(body))
+		// The origin handshake is session-scoped (§10.5 step 4); the client can
+		// only observe it once the first exchange has completed.
+		assert.Equal(t, []string{"http/1.1"}, recorder.lastOffered())
+	})
+}
+
+// TestInterceptPortsAndBypass pins the port list and both bypass shapes:
+// exact host and *. suffix, case-insensitive, with the loud bypass event.
+func TestInterceptPortsAndBypass(t *testing.T) {
+	cfg := testProxyConfig()
+	cfg.Intercept = true
+	cfg.InterceptPorts = []int{443, 8443}
+	cfg.InterceptBypass = []string{"example.com", "*.internal.test"}
+	guard := &interceptor{cfg: cfg}
+
+	cases := []struct {
+		target string
+		want   interceptAction
+	}{
+		{"example.com:443", interceptBypass},
+		{"EXAMPLE.COM:443", interceptBypass},
+		{"a.internal.test:443", interceptBypass},
+		{"a.b.internal.test:8443", interceptBypass},
+		{"internal.test:443", interceptTLS},
+		{"other.example:443", interceptTLS},
+		{"other.example:80", interceptOpaque},
+		{"example.com:80", interceptOpaque},
+	}
+	for _, testCase := range cases {
+		assert.Equal(t, testCase.want, guard.action(testCase.target), testCase.target)
+	}
+
+	t.Run("bypass logs and stays opaque", func(t *testing.T) {
+		bypassConfig := testProxyConfig()
+		bypassConfig.Intercept = true
+		bypassConfig.InterceptPorts = []int{443}
+		bypassConfig.InterceptBypass = []string{"mitm.test"}
+		up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+			_, _ = io.Copy(conn, br)
+		}}
+		harness := newMITMHarness(t, bypassConfig, nil, up, nil)
+		raw, br := harness.dialRaw(t, "mitm.test:443")
+		_, err := io.WriteString(raw, "ping")
+		require.NoError(t, err)
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(br, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(echo))
+		require.Eventually(t, func() bool {
+			return strings.Contains(harness.logs.String(), "event=intercept_bypass host=mitm.test")
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("non-listed port stays opaque", func(t *testing.T) {
+		up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+			_, _ = io.Copy(conn, br)
+		}}
+		harness := newMITMHarness(t, testProxyConfig(), nil, up, nil)
+		raw, br := harness.dialRaw(t, "mitm.test:8443")
+		_, err := io.WriteString(raw, "ping")
+		require.NoError(t, err)
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(br, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(echo))
+		assert.NotContains(t, harness.logs.String(), "event=intercept_bypass")
+	})
+}
+
+// TestMITMUpstreamVerificationFatal pins that a bad origin certificate fails
+// the request; there is no silent accept and no request reaches the origin.
+func TestMITMUpstreamVerificationFatal(t *testing.T) {
+	originConfig, _, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	_, untrustedRoots := mitmOriginCertificate(t, "other.test")
+	var originRequests atomic.Int64
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(int, *Head, []byte) (fakeReply, bool) {
+			originRequests.Add(1)
+			return fakeReply{status: http.StatusOK, body: "must-not-happen"}, true
+		})}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, untrustedRoots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	_, err := io.WriteString(tlsConn, "GET /blocked HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	_, status, _ := readResponse(t, bufio.NewReader(tlsConn))
+	assert.Equal(t, http.StatusBadGateway, status)
+	assert.Zero(t, originRequests.Load(), "a failed verification never reaches the origin handler")
+}
+
+// TestMITMALPNReplayedAsCaptured pins D21/§15.5: the origin receives exactly
+// the client's offered list in the client's order, never narrowed.
+func TestMITMALPNReplayedAsCaptured(t *testing.T) {
+	originConfig, roots, recorder := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "alpn-ok")
+		}))}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1", "h2"})
+	require.Equal(t, "h2", tlsConn.ConnectionState().NegotiatedProtocol)
+
+	clientConn := newH2ClientConn(t, tlsConn)
+	status, body := h2Request(t, clientConn, "/alpn")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "alpn-ok", body)
+	assert.Equal(t, []string{"http/1.1", "h2"}, recorder.lastOffered())
+}
+
+// TestMITMClientAndOriginH2NegotiateIndependently pins that the two legs do
+// not share one negotiation: the client can speak h2 while the origin stays
+// h1.1 (and the origin receives the client's full ALPN list).
+func TestMITMClientAndOriginH2NegotiateIndependently(t *testing.T) {
+	originConfig, roots, recorder := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig,
+		func(conn *tls.Conn) { recorder.recordNegotiated(conn.ConnectionState().NegotiatedProtocol) },
+		func(_ int, head *Head, _ []byte) (fakeReply, bool) {
+			assert.Equal(t, "GET /independent HTTP/1.1", head.Line)
+			return fakeReply{status: http.StatusOK, body: "origin-http1"}, true
+		})}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"h2", "http/1.1"})
+	require.Equal(t, "h2", tlsConn.ConnectionState().NegotiatedProtocol)
+
+	clientConn := newH2ClientConn(t, tlsConn)
+	status, body := h2Request(t, clientConn, "/independent")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "origin-http1", body)
+	assert.Equal(t, "http/1.1", recorder.lastNegotiated())
+	assert.Equal(t, []string{"h2", "http/1.1"}, recorder.lastOffered())
+}
+
+// TestMITMH1OrderedInside pins §15.4 inside MITM: arrival order and casing
+// survive on the request leg and the raw origin head survives on the response
+// leg, with no synthesized forwarding fields.
+func TestMITMH1OrderedInside(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	var (
+		mu        sync.Mutex
+		seenHead  *Head
+		seenCount int
+	)
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(_ int, head *Head, _ []byte) (fakeReply, bool) {
+			mu.Lock()
+			seenHead = head
+			seenCount++
+			mu.Unlock()
+			return fakeReply{
+				status: http.StatusOK,
+				fields: []HeaderField{
+					{Name: "X-Second", Value: "2"},
+					{Name: "X-First", Value: "1"},
+				},
+				body: "ok",
+			}, true
+		})}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	_, err := io.WriteString(tlsConn,
+		"GET /ordered HTTP/1.1\r\n"+
+			"Host: mitm.test\r\n"+
+			"X-Zeta: z\r\n"+
+			"x-alpha: a\r\n"+
+			"Proxy-Connection: keep-alive\r\n"+
+			"Connection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(tlsConn)
+	_, responseHead, err := readRawHead(br)
+	require.NoError(t, err)
+	require.Len(t, responseHead.Fields, 3)
+	assert.Equal(t, "X-Second", responseHead.Fields[0].Name)
+	assert.Equal(t, "X-First", responseHead.Fields[1].Name)
+	body, err := io.ReadAll(br)
+	require.NoError(t, err)
+	assert.Equal(t, "ok", string(body))
+
+	mu.Lock()
+	require.Equal(t, 1, seenCount)
+	captured := seenHead
+	mu.Unlock()
+	require.NotNil(t, captured)
+	require.Len(t, captured.Fields, 3)
+	assert.Equal(t, "Host", captured.Fields[0].Name)
+	assert.Equal(t, "X-Zeta", captured.Fields[1].Name)
+	assert.Equal(t, "x-alpha", captured.Fields[2].Name)
+	for _, field := range captured.Fields {
+		assert.NotEqual(t, "Via", field.Name)
+		assert.False(t, strings.HasPrefix(field.Name, "X-Forwarded"))
+	}
+}
+
+// TestMITMH2PerStreamReplay pins per-stream replay (§9.7): a status trigger
+// replays before any DATA frame, a committed response is not replayed, and
+// other streams on the same client connection are untouched.
+func TestMITMH2PerStreamReplay(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var (
+		mu     sync.Mutex
+		counts = map[string]int{}
+	)
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		counts[request.URL.Path]++
+		attempt := counts[request.URL.Path]
+		mu.Unlock()
+		switch request.URL.Path {
+		case "/a":
+			if attempt == 1 {
+				w.Header().Set("Content-Length", "131072")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write(bytes.Repeat([]byte{'x'}, 128<<10))
+				return
+			}
+			_, _ = io.WriteString(w, "a-ok")
+		case "/d":
+			time.Sleep(5 * time.Millisecond)
+			_, _ = io.WriteString(w, "d-ok")
+		default:
+			_, _ = io.WriteString(w, "b-ok")
+		}
+	})
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, originHandler)}
+	triggers := []Trigger{
+		statusTrigger(t, http.StatusServiceUnavailable),
+		{Name: "total", When: mustExpr(t, config.RawExpr{TotalMSGT: new(1)})},
+	}
+	harness := newMITMHarness(t, testProxyConfig(), triggers, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	type result struct {
+		path   string
+		status int
+		body   string
+		err    error
+	}
+	results := make(chan result, 3)
+	for _, path := range []string{"/a", "/b", "/d"} {
+		go func() {
+			request := &http.Request{
+				Method: http.MethodGet,
+				URL:    &url.URL{Scheme: "https", Host: "mitm.test", Path: path},
+				Host:   "mitm.test",
+				Header: make(http.Header),
+			}
+			response, err := clientConn.RoundTrip(request)
+			if err != nil {
+				results <- result{path: path, err: err}
+				return
+			}
+			body, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			results <- result{path: path, status: response.StatusCode, body: string(body), err: readErr}
+		}()
+	}
+
+	byPath := map[string]result{}
+	for range 3 {
+		select {
+		case outcome := <-results:
+			byPath[outcome.path] = outcome
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for h2 streams")
+		}
+	}
+	require.NoError(t, byPath["/a"].err)
+	require.NoError(t, byPath["/b"].err)
+	require.NoError(t, byPath["/d"].err)
+	assert.Equal(t, http.StatusOK, byPath["/a"].status)
+	assert.Equal(t, "a-ok", byPath["/a"].body)
+	assert.Equal(t, http.StatusOK, byPath["/b"].status)
+	assert.Equal(t, "b-ok", byPath["/b"].body)
+	assert.Equal(t, "d-ok", byPath["/d"].body)
+
+	mu.Lock()
+	assert.Equal(t, 2, counts["/a"], "the triggering stream was replayed once")
+	assert.Equal(t, 1, counts["/b"], "the other stream is unaffected")
+	assert.Equal(t, 1, counts["/d"])
+	mu.Unlock()
+
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=rotation_replay transport=h2")
+	assert.Contains(t, logs, "reason=committed")
+	assert.GreaterOrEqual(t, harness.engine.counters.Retries.Load(), uint64(1))
+}
+
+// TestMITMPinningBreakageDocumented pins the documented pinning failure and
+// the warnings that must accompany CA export.
+func TestMITMPinningBreakageDocumented(t *testing.T) {
+	ca, err := LoadOrCreateCA(t.TempDir())
+	require.NoError(t, err)
+	exported := ca.Export()
+	text := exported.String()
+	lower := strings.ToLower(text)
+	assert.Contains(t, lower, "pinned")
+	assert.Contains(t, lower, "break")
+	assert.Contains(t, lower, "remove")
+	assert.Contains(t, lower, "read any tls traffic")
+	assert.Contains(t, text, "Linux (system)")
+	assert.Contains(t, text, "Firefox")
+	assert.Contains(t, text, "Chrome/Chromium")
+	assert.Contains(t, text, "curl")
+
+	leaf, err := ca.Leaf("pinned.test")
+	require.NoError(t, err)
+	other, err := ca.Leaf("other.test")
+	require.NoError(t, err)
+
+	clientSide, serverSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+	})
+	go func() {
+		server := tls.Server(serverSide, &tls.Config{
+			Certificates: []tls.Certificate{*leaf},
+			MinVersion:   tls.VersionTLS12,
+		})
+		_ = server.HandshakeContext(context.Background())
+	}()
+
+	pinned := other.Certificate[0]
+	client := tls.Client(clientSide, &tls.Config{
+		RootCAs:    ca.CertPool(),
+		ServerName: "pinned.test",
+		MinVersion: tls.VersionTLS12,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pinned) {
+				return errors.New("pinned certificate mismatch")
+			}
+			return nil
+		},
+	})
+	handshakeErr := client.HandshakeContext(context.Background())
+	require.Error(t, handshakeErr)
+	assert.Contains(t, handshakeErr.Error(), "pinned certificate mismatch")
+}
+
+// TestMITMUpgradeBecomesOpaque pins §10.5 step 7: the 101 head is passed
+// through, the connection then relays raw bytes, and the log says so.
+func TestMITMUpgradeBecomesOpaque(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	var (
+		mu       sync.Mutex
+		upgraded *Head
+	)
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, _ *bufio.Reader, _ string) {
+		tlsConn := tls.Server(conn, originConfig)
+		defer func() { _ = tlsConn.Close() }()
+		_ = tlsConn.HandshakeContext(context.Background())
+		br := bufio.NewReader(tlsConn)
+		_, head, err := readRawHead(br)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		upgraded = head
+		mu.Unlock()
+		if _, err := io.WriteString(tlsConn,
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(tlsConn, br)
+	}}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	_, err := io.WriteString(tlsConn,
+		"GET /upgrade HTTP/1.1\r\nHost: mitm.test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(tlsConn)
+	_, head, err := readRawHead(br)
+	require.NoError(t, err)
+	status, err := headStatus(head.Line)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+
+	_, err = io.WriteString(tlsConn, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(br, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo))
+
+	mu.Lock()
+	require.NotNil(t, upgraded)
+	assert.Equal(t, "test", upgraded.Fields[1].Value)
+	assert.Equal(t, "Upgrade", upgraded.Fields[2].Value)
+	mu.Unlock()
+	require.Eventually(t, func() bool {
+		return strings.Contains(harness.logs.String(), "event=intercept_upgrade_opaque")
+	}, time.Second, 10*time.Millisecond)
+}
+
+// TestMITMDisabledStaysOpaque is the explicit negative: intercept=false never
+// constructs an interceptor and never terminates TLS.
+func TestMITMDisabledStaysOpaque(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	harness := newProxyHarness(t, testProxyConfig(), nil, nil, up, ServerOptions{})
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	harness.send(t, "ping")
+	echo := make([]byte, 4)
+	_, err := io.ReadFull(harness.clientBR, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo))
+	assert.NotContains(t, harness.logs.String(), "event=intercept")
+	assert.NotContains(t, harness.logs.String(), "event=rotate_intercept")
+}

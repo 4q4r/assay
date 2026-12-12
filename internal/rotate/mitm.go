@@ -1,0 +1,1126 @@
+package rotate
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"assay/internal/config"
+
+	"golang.org/x/net/http2"
+)
+
+const (
+	// alpnH2 and alpnHTTP11 are ALPN protocol identifiers, not HTTP versions.
+	alpnH2     = "h2"
+	alpnHTTP11 = "http/1.1"
+)
+
+// The h2 types below are the deprecated x/net/http2 surface. Go 1.27 points at
+// net/http equivalents, but net/http.NewClientConn dials its own connection and
+// http.Server.Serve cannot take over an already-verified TLS connection, so the
+// x/net seam remains the only way to bridge two independently negotiated legs.
+//
+//nolint:staticcheck // x/net/http2 is the only seam over a pre-verified conn.
+type (
+	h2ClientConn    = http2.ClientConn
+	h2Transport     = http2.Transport
+	h2Server        = http2.Server
+	h2ServeConnOpts = http2.ServeConnOpts
+)
+
+// interceptAction decides how handleConnect treats one CONNECT target (§10.5).
+type interceptAction uint8
+
+const (
+	// interceptOpaque keeps the tunnel encrypted end to end.
+	interceptOpaque interceptAction = iota
+	// interceptTLS terminates TLS with a CA-issued leaf.
+	interceptTLS
+	// interceptBypass matches intercept_bypass: opaque plus a loud event.
+	interceptBypass
+)
+
+// interceptor owns the MITM decision and the local CA. The CA is generated on
+// the first start where interception (or the QUIC listener) is enabled.
+type interceptor struct {
+	cfg         config.RotateConfig
+	ca          *CA
+	caErr       error
+	originRoots *x509.CertPool
+}
+
+// newInterceptor loads or creates the CA and records a failure instead of
+// panicking: a broken CA is answered loudly on every intercepted CONNECT.
+func newInterceptor(cfg config.RotateConfig, caDir string, originRoots *x509.CertPool) *interceptor {
+	guard := &interceptor{cfg: cfg, originRoots: originRoots}
+	guard.ca, guard.caErr = LoadOrCreateCA(caDir)
+	return guard
+}
+
+// action classifies a CONNECT target before any upstream tunnel is opened.
+func (i *interceptor) action(target string) interceptAction {
+	if !i.cfg.Intercept {
+		return interceptOpaque
+	}
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		return interceptOpaque
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || !slices.Contains(i.cfg.InterceptPorts, port) {
+		return interceptOpaque
+	}
+	if i.bypassed(host) {
+		return interceptBypass
+	}
+	return interceptTLS
+}
+
+// bypassed matches intercept_bypass entries: exact hosts and *. suffixes,
+// ASCII-case-insensitively, with a trailing dot ignored.
+func (i *interceptor) bypassed(host string) bool {
+	lowered := normalizeLeafHost(host)
+	for _, entry := range i.cfg.InterceptBypass {
+		pattern := strings.ToLower(strings.TrimSpace(entry))
+		pattern = strings.TrimSuffix(pattern, ".")
+		switch {
+		case pattern == "":
+			continue
+		case strings.HasPrefix(pattern, "*."):
+			suffix := pattern[1:]
+			if len(lowered) > len(suffix) && strings.HasSuffix(lowered, suffix) {
+				return true
+			}
+		case lowered == pattern:
+			return true
+		}
+	}
+	return false
+}
+
+// mitmSession owns the rotation slot of one intercepted client session. The h2
+// server runs one goroutine per stream, so every slot read, rotation and
+// release is serialized here.
+type mitmSession struct {
+	mu        sync.Mutex
+	slot      *Slot
+	pending   *mitmAttempt
+	originErr error
+	requests  atomic.Int64
+	streams   sync.WaitGroup
+}
+
+func (m *mitmSession) acquire(ctx context.Context, s *Server) (*Slot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.slot != nil {
+		return m.slot, nil
+	}
+	slot, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.slot = slot
+	return slot, nil
+}
+
+func (m *mitmSession) rotate(ctx context.Context, s *Server, trigger string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.slot == nil {
+		slot, err := s.acquire(ctx)
+		if err != nil {
+			return err
+		}
+		m.slot = slot
+		return nil
+	}
+	rotated, err := s.engine.Rotate(ctx, m.slot, trigger)
+	if err != nil {
+		m.slot = nil
+		return err
+	}
+	m.slot = rotated
+	return nil
+}
+
+func (m *mitmSession) release(s *Server) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pending != nil {
+		m.pending.close()
+		m.pending = nil
+	}
+	if m.slot != nil {
+		s.engine.Release(m.slot)
+		m.slot = nil
+	}
+}
+
+// establish performs the session-scoped origin handshake (§10.5 step 4) so
+// that a certificate or ALPN failure is known before any request is read.
+func (m *mitmSession) establish(ctx context.Context, s *Server, hostport string, captured []string) {
+	slot, err := m.acquire(ctx, s)
+	if err != nil {
+		m.mu.Lock()
+		m.originErr = err
+		m.mu.Unlock()
+		return
+	}
+	attempt, err := s.openOriginAttempt(ctx, slot, hostport, captured)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil {
+		m.originErr = err
+		return
+	}
+	m.pending = attempt
+}
+
+// nextOrigin hands the session-scoped connection to the first request and
+// dials a fresh one for every later request or retry, so a rotation never
+// disturbs a connection another stream is using (§9.7).
+func (m *mitmSession) nextOrigin(
+	ctx context.Context,
+	s *Server,
+	hostport string,
+	captured []string,
+) (*mitmAttempt, error) {
+	m.mu.Lock()
+	if m.pending != nil {
+		attempt := m.pending
+		m.pending = nil
+		m.mu.Unlock()
+		return attempt, nil
+	}
+	establishErr := m.originErr
+	m.mu.Unlock()
+	if establishErr != nil {
+		return nil, establishErr
+	}
+	slot, err := m.acquire(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	return s.openOriginAttempt(ctx, slot, hostport, captured)
+}
+
+// handleIntercept terminates the client TLS leg, replays the captured ALPN
+// list at the origin and serves the decrypted requests (§10.5).
+func (s *Server) handleIntercept(
+	ctx context.Context,
+	client net.Conn,
+	clientBR *bufio.Reader,
+	hostport string,
+) {
+	host := logHost(hostport)
+	if s.mitm == nil {
+		return
+	}
+	if s.mitm.caErr != nil {
+		s.logf("event=intercept_ca_failed host=%s err=%v\n", host, s.mitm.caErr)
+		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "interception CA failed\n")
+		return
+	}
+	// The CONNECT head is fully consumed before TLS starts; bytes buffered past
+	// it would be ciphertext we can no longer address.
+	if clientBR != nil && clientBR.Buffered() > 0 {
+		s.logf("event=intercept_preface_buffered host=%s bytes=%d\n", host, clientBR.Buffered())
+		return
+	}
+	leaf, err := s.mitm.ca.Leaf(host)
+	if err != nil {
+		s.logf("event=intercept_leaf_failed host=%s err=%v\n", host, err)
+		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "interception leaf failed\n")
+		return
+	}
+	if _, err = io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		return
+	}
+	var offered []string
+	serverConfig := &tls.Config{
+		Certificates: []tls.Certificate{*leaf},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{alpnH2, alpnHTTP11},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offered = append([]string(nil), hello.SupportedProtos...)
+			return nil, nil
+		},
+	}
+	clientTLS := tls.Server(client, serverConfig)
+	if err = clientTLS.HandshakeContext(ctx); err != nil {
+		s.logf("event=intercept_tls_failed host=%s err=%v\n", host, err)
+		return
+	}
+	negotiated := clientTLS.ConnectionState().NegotiatedProtocol
+	if negotiated != alpnH2 {
+		negotiated = alpnHTTP11
+	}
+	sessionStart := s.clock.Now()
+	session := &mitmSession{}
+	defer session.release(s)
+	session.establish(ctx, s, hostport, offered)
+	if session.originErr != nil {
+		s.logf("event=intercept_origin_failed host=%s err=%v\n", host, session.originErr)
+	}
+	tlsBR := bufio.NewReaderSize(clientTLS, proxyReadBuffer)
+	if negotiated == alpnH2 {
+		s.serveMITMH2(ctx, clientTLS, hostport, offered, session, sessionStart)
+		return
+	}
+	s.serveMITMH1(ctx, clientTLS, tlsBR, hostport, offered, session, sessionStart)
+}
+
+// mitmRequest is one intercepted request in a transport-neutral shape: the
+// ordered head is replayed on an h1.1 origin leg, the header map on an h2 leg.
+type mitmRequest struct {
+	method  string
+	target  string
+	version string
+	fields  []HeaderField
+	header  http.Header
+	host    string
+}
+
+func mitmRequestFromHead(head *Head, method, target, version string) *mitmRequest {
+	forwarded := buildForwardedHead(method, target, version, head.Fields)
+	host, _ := firstFieldValue(forwarded.Fields, "Host")
+	return &mitmRequest{
+		method:  method,
+		target:  target,
+		version: proxyStartLineHTTP11,
+		fields:  forwarded.Fields,
+		header:  headerFromFields(forwarded.Fields),
+		host:    host,
+	}
+}
+
+func mitmRequestFromHTTP(request *http.Request) *mitmRequest {
+	header := make(http.Header, len(request.Header))
+	for name, values := range request.Header {
+		if hopByHopNames[strings.ToLower(name)] {
+			continue
+		}
+		for _, value := range values {
+			header.Add(name, value)
+		}
+	}
+	names := make([]string, 0, len(header))
+	for name := range header {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	fields := make([]HeaderField, 0, len(header)+1)
+	fields = append(fields, HeaderField{Name: "Host", Value: request.Host})
+	for _, name := range names {
+		for _, value := range header[name] {
+			fields = append(fields, HeaderField{Name: name, Value: value})
+		}
+	}
+	return &mitmRequest{
+		method:  request.Method,
+		target:  request.URL.RequestURI(),
+		version: proxyStartLineHTTP11,
+		fields:  fields,
+		header:  header,
+		host:    request.Host,
+	}
+}
+
+func (r *mitmRequest) h1Head() *Head {
+	return &Head{Line: r.method + " " + r.target + " " + r.version, Fields: r.fields}
+}
+
+func (r *mitmRequest) h2Request(hostport string) (*http.Request, error) {
+	target, err := url.ParseRequestURI(r.target)
+	if err != nil {
+		return nil, fmt.Errorf("rotate: intercept target %q: %w", r.target, err)
+	}
+	target.Scheme = "https"
+	target.Host = hostport
+	header := r.header.Clone()
+	if header == nil {
+		header = make(http.Header)
+	}
+	return &http.Request{
+		Method: r.method,
+		URL:    target,
+		Host:   r.host,
+		Header: header,
+	}, nil
+}
+
+// mitmBody is the request body of one intercepted request: wire bytes from an
+// h1.1 client or an already-bounded buffer from an h2 client.
+type mitmBody struct {
+	framing  bodyFraming
+	wire     *bufio.Reader
+	buffer   *replayBuffer
+	raw      []byte
+	rest     io.Reader
+	overflow bool
+	sent     bool
+}
+
+func newMITMWireBody(wire *bufio.Reader, framing bodyFraming, limit int) *mitmBody {
+	return &mitmBody{framing: framing, wire: wire, buffer: newReplayBuffer(limit)}
+}
+
+func newMITMBufferedBody(prefix, tail []byte, rest io.Reader) *mitmBody {
+	body := &mitmBody{raw: prefix, overflow: rest != nil}
+	if rest != nil {
+		body.rest = io.MultiReader(bytes.NewReader(tail), rest)
+	}
+	return body
+}
+
+// replayable reports whether the body can be sent again on a fresh attempt.
+func (b *mitmBody) replayable() bool {
+	if b.overflow {
+		return false
+	}
+	if b.buffer != nil {
+		return !b.buffer.Overflowed()
+	}
+	return b.rest == nil
+}
+
+// send relays the body to an h1.1 origin leg, retaining a replayable copy.
+func (b *mitmBody) send(dst io.Writer) error {
+	if b.sent {
+		if b.rest != nil {
+			return errors.New("rotate: intercept body is not replayable")
+		}
+		if len(b.raw) > 0 {
+			_, err := dst.Write(b.raw)
+			return err
+		}
+		if b.buffer != nil {
+			_, err := dst.Write(b.buffer.Body())
+			return err
+		}
+		return nil
+	}
+	b.sent = true
+	if b.buffer == nil {
+		if len(b.raw) > 0 {
+			if _, err := dst.Write(b.raw); err != nil {
+				return err
+			}
+		}
+		if b.rest != nil {
+			_, err := io.Copy(dst, b.rest)
+			return err
+		}
+		return nil
+	}
+	capture := io.MultiWriter(dst, b.buffer)
+	switch b.framing.mode {
+	case framingNone:
+		return nil
+	case framingContentLength:
+		_, err := io.CopyN(capture, b.wire, b.framing.length)
+		return err
+	case framingChunked:
+		return copyChunked(capture, b.wire)
+	case framingClose:
+		_, err := io.Copy(capture, b.wire)
+		return err
+	}
+	return fmt.Errorf("rotate: unsupported request framing %d", b.framing.mode)
+}
+
+// h2Reader returns the reader and declared length for an h2 origin leg. The
+// second attempt of a wire body reads the retained buffer instead of the wire.
+func (b *mitmBody) h2Reader() (io.ReadCloser, int64) {
+	if b.sent {
+		if b.rest != nil {
+			return io.NopCloser(io.MultiReader(bytes.NewReader(b.raw), b.rest)), -1
+		}
+		if b.buffer != nil {
+			retained := b.buffer.Body()
+			return io.NopCloser(bytes.NewReader(retained)), int64(len(retained))
+		}
+		return io.NopCloser(bytes.NewReader(b.raw)), int64(len(b.raw))
+	}
+	b.sent = true
+	if b.buffer == nil {
+		if len(b.raw) == 0 && b.rest == nil {
+			return http.NoBody, 0
+		}
+		return io.NopCloser(io.MultiReader(bytes.NewReader(b.raw), b.rest)), -1
+	}
+	switch b.framing.mode {
+	case framingNone:
+		return http.NoBody, 0
+	case framingContentLength:
+		return io.NopCloser(io.TeeReader(io.LimitReader(b.wire, b.framing.length), b.buffer)), b.framing.length
+	case framingChunked:
+		return io.NopCloser(io.TeeReader(httputil.NewChunkedReader(b.wire), b.buffer)), -1
+	case framingClose:
+		return io.NopCloser(io.TeeReader(b.wire, b.buffer)), -1
+	}
+	return http.NoBody, 0
+}
+
+// mitmAttempt is one origin exchange: an h1.1 message or an h2 stream.
+type mitmAttempt struct {
+	conn    net.Conn
+	br      *bufio.Reader
+	alpn    string
+	rawHead []byte
+	head    *Head
+	status  int
+	header  http.Header
+	framing bodyFraming
+	prefix  bodyPrefix
+	h2conn  *h2ClientConn
+	h2resp  *http.Response
+	start   time.Time
+}
+
+// close releases the attempt's origin connection and any unread h2 stream.
+func (a *mitmAttempt) close() {
+	if a.h2resp != nil {
+		_ = a.h2resp.Body.Close()
+	}
+	if a.h2conn != nil {
+		_ = a.h2conn.Close()
+	}
+	if a.conn != nil {
+		_ = a.conn.Close()
+	}
+}
+
+// deliveryPrefix is the decoded body prefix written to a client.
+func (a *mitmAttempt) deliveryPrefix() []byte {
+	return a.prefix.facts
+}
+
+// originTLSDial opens the in-rot tunnel and performs the origin TLS handshake
+// with exactly the client's ALPN list in the client's order (D21). Verification
+// is always on; there is no insecure mode.
+func (s *Server) originTLSDial(
+	ctx context.Context,
+	slot *Slot,
+	hostport string,
+	alpn []string,
+) (net.Conn, string, error) {
+	raw, _, err := s.openTunnel(ctx, slot, hostport)
+	if err != nil {
+		return nil, "", err
+	}
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		_ = raw.Close()
+		return nil, "", err
+	}
+	var roots *x509.CertPool
+	if s.mitm != nil {
+		roots = s.mitm.originRoots
+	}
+	tlsConfig := &tls.Config{
+		ServerName: host,
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: append([]string(nil), alpn...),
+	}
+	conn := tls.Client(raw, tlsConfig)
+	if err = conn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, "", err
+	}
+	return conn, conn.ConnectionState().NegotiatedProtocol, nil
+}
+
+// openOriginAttempt dials the origin through the slot tunnel and completes the
+// TLS handshake with exactly the client's ALPN list (§10.5 step 4). It happens
+// once per session, before any plaintext request is read, so a failed
+// verification is known before the first request is forwarded.
+func (s *Server) openOriginAttempt(
+	ctx context.Context,
+	slot *Slot,
+	hostport string,
+	captured []string,
+) (*mitmAttempt, error) {
+	conn, alpn, err := s.originTLSDial(ctx, slot, hostport, captured)
+	if err != nil {
+		return nil, err
+	}
+	return &mitmAttempt{conn: conn, alpn: alpn, start: s.clock.Now()}, nil
+}
+
+// exchangeMITM performs one request on an already-verified origin connection.
+func (s *Server) exchangeMITM(
+	attempt *mitmAttempt,
+	hostport string,
+	request *mitmRequest,
+	body *mitmBody,
+	interim io.Writer,
+) error {
+	attempt.start = s.clock.Now()
+	if attempt.alpn == alpnH2 {
+		return s.exchangeMITMH2Origin(attempt, hostport, request, body)
+	}
+	attempt.alpn = alpnHTTP11
+	if err := writeHead(attempt.conn, request.h1Head()); err != nil {
+		return err
+	}
+	if err := body.send(attempt.conn); err != nil {
+		return err
+	}
+	attempt.br = bufio.NewReaderSize(attempt.conn, proxyReadBuffer)
+	return s.readMITMResponse(attempt, request.method, interim)
+}
+
+func (s *Server) exchangeMITMH2Origin(
+	attempt *mitmAttempt,
+	hostport string,
+	request *mitmRequest,
+	body *mitmBody,
+) error {
+	outgoing, err := request.h2Request(hostport)
+	if err != nil {
+		return err
+	}
+	outgoing.Body, outgoing.ContentLength = body.h2Reader()
+	if outgoing.Body == http.NoBody {
+		outgoing.Body = nil
+	}
+	// http2.Transport.NewClientConn is deprecated in favour of
+	// http.Transport.NewClientConn, which cannot wrap an already-verified TLS
+	// connection; the x/net constructor is the only seam for a wrapped conn.
+	transport := &h2Transport{}
+	clientConn, err := transport.NewClientConn(attempt.conn) //nolint:staticcheck // see comment above.
+	if err != nil {
+		return err
+	}
+	attempt.h2conn = clientConn
+	// The attempt owns the body and closes it in attempt.close().
+	response, err := clientConn.RoundTrip(outgoing) //nolint:bodyclose // see comment above.
+	if err != nil {
+		return err
+	}
+	attempt.h2resp = response
+	attempt.status = response.StatusCode
+	attempt.header = response.Header.Clone()
+	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit())
+	if err != nil {
+		return err
+	}
+	attempt.prefix = bodyPrefix{facts: prefix, raw: prefix, complete: complete}
+	return nil
+}
+
+// mitmOriginStatus maps a failed origin establishment to the status the inner
+// request gets: a pool failure is retryable, a TLS failure is fatal (§10.4).
+func mitmOriginStatus(err error) int {
+	if errors.Is(err, ErrExhausted) || errors.Is(err, ErrPoolEmpty) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
+// mitmOriginBody is the plain-text body matching mitmOriginStatus.
+func mitmOriginBody(err error) string {
+	if errors.Is(err, ErrExhausted) || errors.Is(err, ErrPoolEmpty) {
+		return "rotation pool exhausted\n"
+	}
+	return "origin TLS failed\n"
+}
+
+// readMITMPrefix reads up to limit body bytes, reporting whether the body ended.
+func readMITMPrefix(reader io.Reader, limit int) ([]byte, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	buf := make([]byte, limit)
+	read, err := io.ReadFull(reader, buf)
+	switch {
+	case err == nil:
+		return buf[:read], false, nil
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return buf[:read], true, nil
+	default:
+		return nil, false, err
+	}
+}
+
+// readMITMResponse reads the final origin response, relaying interim answers.
+func (s *Server) readMITMResponse(attempt *mitmAttempt, method string, interim io.Writer) error {
+	for {
+		raw, head, err := readRawHead(attempt.br)
+		if err != nil {
+			return err
+		}
+		status, err := headStatus(head.Line)
+		if err != nil {
+			return err
+		}
+		if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+			if interim != nil {
+				if _, err = interim.Write(raw); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		framing, err := responseFraming(head, status, method)
+		if err != nil {
+			return err
+		}
+		attempt.rawHead = raw
+		attempt.head = head
+		attempt.status = status
+		attempt.framing = framing
+		attempt.header = headerFromFields(head.Fields)
+		if status == http.StatusSwitchingProtocols {
+			return nil
+		}
+		prefix, err := readResponsePrefix(attempt.br, framing, s.inspectLimit())
+		if err != nil {
+			return err
+		}
+		attempt.prefix = prefix
+		return nil
+	}
+}
+
+// mitmFacts builds the trigger input of one intercepted attempt.
+func (s *Server) mitmFacts(attempt *mitmAttempt, sessionStart time.Time, requestNumber int) Facts {
+	headers := attempt.header
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	response := http.Response{Header: headers} //nolint:exhaustruct // only Header feeds Cookies().
+	return Facts{
+		Status:     attempt.status,
+		Headers:    headers,
+		Cookies:    response.Cookies(),
+		BodyPrefix: attempt.deliveryPrefix(),
+		TTFB:       s.clock.Now().Sub(attempt.start),
+		SessionAge: s.clock.Now().Sub(sessionStart),
+		Requests:   requestNumber,
+	}
+}
+
+// serveMITMH1 runs the ordered HTTP/1.1 loop inside the intercepted session.
+func (s *Server) serveMITMH1(
+	ctx context.Context,
+	client net.Conn,
+	clientBR *bufio.Reader,
+	hostport string,
+	captured []string,
+	session *mitmSession,
+	sessionStart time.Time,
+) {
+	for {
+		_, head, err := readRawHead(clientBR)
+		if err != nil {
+			return
+		}
+		method, target, version, err := parseRequestLine(head.Line)
+		if err != nil {
+			s.writeMITMStatus(client, http.StatusBadRequest, "malformed request line\n")
+			return
+		}
+		framing, err := requestFraming(head)
+		if err != nil {
+			s.writeMITMStatus(client, http.StatusBadRequest, "invalid request framing\n")
+			return
+		}
+		if !s.serveMITMH1Request(ctx, client, clientBR, hostport, captured, session, sessionStart,
+			head, method, target, version, framing) {
+			return
+		}
+	}
+}
+
+func (s *Server) serveMITMH1Request(
+	ctx context.Context,
+	client net.Conn,
+	clientBR *bufio.Reader,
+	hostport string,
+	captured []string,
+	session *mitmSession,
+	sessionStart time.Time,
+	head *Head,
+	method, target, version string,
+	framing bodyFraming,
+) bool {
+	requestNumber := int(session.requests.Add(1))
+	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
+	retries := 0
+	request := mitmRequestFromHead(head, method, target, version)
+	body := newMITMWireBody(clientBR, framing, clampBytes(s.cfg.MaxReplayBody.Bytes))
+
+	for {
+		attempt, err := session.nextOrigin(ctx, s, hostport, captured)
+		if err != nil {
+			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+			s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
+			return false
+		}
+		if err = s.exchangeMITM(attempt, hostport, request, body, client); err != nil {
+			attempt.close()
+			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+			s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
+			return false
+		}
+		if attempt.status == http.StatusSwitchingProtocols {
+			s.logf("event=intercept_upgrade_opaque host=%s\n", logHost(hostport))
+			s.relayMITMUpgrade(client, clientBR, attempt)
+			return false
+		}
+		trigger := s.firstTrigger(s.mitmFacts(attempt, sessionStart, requestNumber))
+		if s.mitmReplayable(trigger, body, retries, retryDeadline) {
+			s.logf("event=rotation_replay transport=h1.1 method=%s host=%s attempt=%d\n",
+				method, logHost(hostport), retries+2)
+			s.engine.counters.Retries.Add(1)
+			attempt.close()
+			retries++
+			if err = session.rotate(ctx, s, trigger.Name); err != nil {
+				s.logf("event=rotation_failed reason=rotate host=%s\n", logHost(hostport))
+				s.writeMITMStatus(client, http.StatusServiceUnavailable, "rotation failed\n")
+				return false
+			}
+			continue
+		}
+		if err = s.deliverMITMToH1(client, attempt); err != nil {
+			attempt.close()
+			return false
+		}
+		if trigger == nil {
+			trigger = s.committedTrigger(attempt, sessionStart, requestNumber)
+			if trigger != nil {
+				s.engine.counters.ReplaySkipped.Add(1)
+				s.engine.counters.SkipByReason.Add("committed")
+				s.logf("event=rotation_replay_skipped reason=committed\n")
+			}
+		}
+		keepAlive := s.clientKeepAlive(head, responseHeadOf(attempt), version)
+		if attempt.alpn == alpnH2 && attempt.h2resp != nil && attempt.h2resp.ContentLength < 0 {
+			keepAlive = false
+		}
+		attempt.close()
+		if trigger != nil {
+			if err = session.rotate(ctx, s, trigger.Name); err != nil {
+				return false
+			}
+		}
+		return keepAlive
+	}
+}
+
+// mitmReplayable is the replay gate for one intercepted attempt: the same
+// canReplay decision as the plain pipeline, before any byte reached the client.
+func (s *Server) mitmReplayable(
+	trigger *Trigger,
+	body *mitmBody,
+	retries int,
+	retryDeadline time.Time,
+) bool {
+	if trigger == nil {
+		return false
+	}
+	return canReplay(replayDecision{
+		SilentSwap:   s.silentSwapEffective(trigger),
+		BodyBuffered: body.replayable(),
+		BytesWritten: 0,
+		Retries:      retries,
+		MaxRetries:   s.cfg.MaxRetries,
+		Now:          s.clock.Now(),
+		Deadline:     retryDeadline,
+	})
+}
+
+// committedTrigger evaluates the completion facts after the response is
+// delivered: a fire there can no longer replay (§9.3).
+func (s *Server) committedTrigger(attempt *mitmAttempt, sessionStart time.Time, requestNumber int) *Trigger {
+	completion := s.mitmFacts(attempt, sessionStart, requestNumber)
+	completion.Total = s.clock.Now().Sub(attempt.start)
+	return s.firstTrigger(completion)
+}
+
+// responseHeadOf returns a non-nil head for the keep-alive decision.
+func responseHeadOf(attempt *mitmAttempt) *Head {
+	if attempt.head != nil {
+		return attempt.head
+	}
+	return &Head{}
+}
+
+// relayMITMUpgrade passes the 101 through and turns the rest of the session
+// into an opaque relay (§10.5 step 7).
+func (s *Server) relayMITMUpgrade(client net.Conn, clientBR *bufio.Reader, attempt *mitmAttempt) {
+	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
+	attachMeter(client, meter)
+	attachMeter(attempt.conn, meter)
+	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
+		meter.setHard(time.Now().Add(maxAge))
+	}
+	if _, err := client.Write(attempt.rawHead); err != nil {
+		attempt.close()
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(attempt.conn, clientBR)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, attempt.br)
+		done <- struct{}{}
+	}()
+	<-done
+	attempt.close()
+	_ = client.Close()
+	timer := time.NewTimer(proxyUpgradeRelayGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+// deliverMITMToH1 writes one origin response to the intercepted h1.1 client.
+func (s *Server) deliverMITMToH1(client net.Conn, attempt *mitmAttempt) error {
+	if attempt.alpn == alpnH2 {
+		return s.deliverH2ToH1(client, attempt)
+	}
+	plain := &plainAttempt{
+		rawHead: attempt.rawHead,
+		head:    attempt.head,
+		status:  attempt.status,
+		framing: attempt.framing,
+	}
+	return s.deliverResponse(client, attempt.br, plain, attempt.prefix)
+}
+
+func (s *Server) deliverH2ToH1(client net.Conn, attempt *mitmAttempt) error {
+	fields := responseFields(attempt.header)
+	closeDelimited := attempt.h2resp != nil && attempt.h2resp.ContentLength < 0
+	if _, ok := firstFieldValue(fields, "Content-Length"); !ok && closeDelimited {
+		fields = append(fields, HeaderField{Name: "Connection", Value: "close"})
+	}
+	head := &Head{
+		Line:   fmt.Sprintf("%s %d %s", proxyStartLineHTTP11, attempt.status, http.StatusText(attempt.status)),
+		Fields: fields,
+	}
+	if err := writeHead(client, head); err != nil {
+		return err
+	}
+	if _, err := client.Write(attempt.deliveryPrefix()); err != nil {
+		return err
+	}
+	if attempt.h2resp == nil {
+		return nil
+	}
+	_, err := io.Copy(client, attempt.h2resp.Body)
+	return err
+}
+
+// deliverMITMToH2 writes one origin response to an h2 stream. Nothing is
+// written before the replay decision, so the first DATA frame is the commit.
+func (s *Server) deliverMITMToH2(w http.ResponseWriter, attempt *mitmAttempt) error {
+	header := w.Header()
+	for name, values := range attempt.header {
+		if hopByHopNames[strings.ToLower(name)] {
+			continue
+		}
+		for _, value := range values {
+			header.Add(name, value)
+		}
+	}
+	w.WriteHeader(attempt.status)
+	if _, err := w.Write(attempt.deliveryPrefix()); err != nil {
+		return err
+	}
+	if attempt.h2resp != nil {
+		_, err := io.Copy(w, attempt.h2resp.Body)
+		return err
+	}
+	return s.copyH1BodyToH2(w, attempt)
+}
+
+// copyH1BodyToH2 relays the rest of an h1.1 origin body as h2 DATA frames.
+func (s *Server) copyH1BodyToH2(w io.Writer, attempt *mitmAttempt) error {
+	switch attempt.framing.mode {
+	case framingNone:
+		return nil
+	case framingContentLength:
+		remaining := attempt.framing.length - int64(len(attempt.prefix.facts))
+		if remaining <= 0 {
+			return nil
+		}
+		_, err := io.CopyN(w, attempt.br, remaining)
+		return err
+	case framingChunked:
+		decoded := httputil.NewChunkedReader(io.MultiReader(bytes.NewReader(attempt.prefix.raw), attempt.br))
+		if _, err := io.CopyN(io.Discard, decoded, int64(len(attempt.prefix.facts))); err != nil {
+			return err
+		}
+		_, err := io.Copy(w, decoded)
+		return err
+	case framingClose:
+		_, err := io.Copy(w, attempt.br)
+		return err
+	}
+	return fmt.Errorf("rotate: unsupported response framing %d", attempt.framing.mode)
+}
+
+// serveMITMH2 serves the intercepted client's h2 streams concurrently.
+func (s *Server) serveMITMH2(
+	ctx context.Context,
+	client net.Conn,
+	hostport string,
+	captured []string,
+	session *mitmSession,
+	sessionStart time.Time,
+) {
+	// http2.Server.ServeConn is deprecated in favour of http.Server.Serve,
+	// which cannot take over an existing TLS connection; this is the only seam.
+	server := &h2Server{}
+	//nolint:staticcheck // x/net/http2 is the only seam over an existing TLS conn.
+	server.ServeConn(client, &h2ServeConnOpts{
+		Context: ctx,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			session.streams.Add(1)
+			defer session.streams.Done()
+			s.handleMITMH2Stream(ctx, w, request, hostport, captured, session, sessionStart)
+		}),
+	})
+	session.streams.Wait()
+}
+
+func (s *Server) handleMITMH2Stream(
+	ctx context.Context,
+	w http.ResponseWriter,
+	request *http.Request,
+	hostport string,
+	captured []string,
+	session *mitmSession,
+	sessionStart time.Time,
+) {
+	requestNumber := int(session.requests.Add(1))
+	body, err := s.readMITMH2Body(request.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	_ = request.Body.Close()
+	intercepted := mitmRequestFromHTTP(request)
+	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
+	retries := 0
+	for {
+		attempt, err := session.nextOrigin(ctx, s, hostport, captured)
+		if err != nil {
+			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+			w.WriteHeader(mitmOriginStatus(err))
+			return
+		}
+		if err = s.exchangeMITM(attempt, hostport, intercepted, body, nil); err != nil {
+			attempt.close()
+			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+			w.WriteHeader(mitmOriginStatus(err))
+			return
+		}
+		trigger := s.firstTrigger(s.mitmFacts(attempt, sessionStart, requestNumber))
+		if s.mitmReplayable(trigger, body, retries, retryDeadline) {
+			s.logf("event=rotation_replay transport=h2 method=%s host=%s attempt=%d\n",
+				request.Method, logHost(hostport), retries+2)
+			s.engine.counters.Retries.Add(1)
+			attempt.close()
+			retries++
+			if err = session.rotate(ctx, s, trigger.Name); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			continue
+		}
+		if err = s.deliverMITMToH2(w, attempt); err != nil {
+			attempt.close()
+			return
+		}
+		if trigger == nil {
+			completion := s.mitmFacts(attempt, sessionStart, requestNumber)
+			completion.Total = s.clock.Now().Sub(attempt.start)
+			if fired := s.firstTrigger(completion); fired != nil {
+				trigger = fired
+				s.engine.counters.ReplaySkipped.Add(1)
+				s.engine.counters.SkipByReason.Add("committed")
+				s.logf("event=rotation_replay_skipped reason=committed\n")
+			}
+		}
+		attempt.close()
+		if trigger != nil {
+			if err = session.rotate(ctx, s, trigger.Name); err != nil {
+				return
+			}
+		}
+		return
+	}
+}
+
+// readMITMH2Body buffers up to max_replay_body and streams the remainder.
+func (s *Server) readMITMH2Body(source io.Reader) (*mitmBody, error) {
+	limit := clampBytes(s.cfg.MaxReplayBody.Bytes)
+	buffered := make([]byte, limit+1)
+	read, err := io.ReadFull(source, buffered)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if read <= limit {
+		return newMITMBufferedBody(buffered[:read], nil, nil), nil
+	}
+	return newMITMBufferedBody(buffered[:limit], buffered[limit:], source), nil
+}
+
+// writeMITMStatus answers an error inside the already-terminated h1.1 client
+// leg. h2 errors are answered on the stream (w.WriteHeader) instead.
+func (s *Server) writeMITMStatus(client net.Conn, status int, body string) {
+	s.writeStatus(client, status, http.StatusText(status), nil, body)
+}
+
+// headerFromFields builds the header view of an ordered h1.1 head.
+func headerFromFields(fields []HeaderField) http.Header {
+	header := make(http.Header, len(fields))
+	for _, field := range fields {
+		header.Add(field.Name, field.Value)
+	}
+	return header
+}
+
+// responseFields converts an h2 response header map to an ordered h1.1 field
+// list, dropping connection-specific fields.
+func responseFields(header http.Header) []HeaderField {
+	fields := make([]HeaderField, 0, len(header))
+	for name, values := range header {
+		if hopByHopNames[strings.ToLower(name)] {
+			continue
+		}
+		for _, value := range values {
+			fields = append(fields, HeaderField{Name: name, Value: value})
+		}
+	}
+	slices.SortFunc(fields, func(left, right HeaderField) int {
+		return strings.Compare(left.Name, right.Name)
+	})
+	return fields
+}

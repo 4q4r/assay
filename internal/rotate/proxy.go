@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -43,11 +44,14 @@ type Trigger struct {
 
 // ServerOptions are the handler seams: Clock drives replay/session decisions,
 // LogOut is the event sink (nil = discard) and Dial opens the upstream tunnel
-// (nil = net.Dialer, tests inject net.Pipe fakes).
+// (nil = net.Dialer, tests inject net.Pipe fakes). caDir and originRoots are
+// test seams for the interception CA and the origin trust anchors.
 type ServerOptions struct {
-	Clock  Clock
-	LogOut io.Writer
-	Dial   func(ctx context.Context, network, address string) (net.Conn, error)
+	Clock       Clock
+	LogOut      io.Writer
+	Dial        func(ctx context.Context, network, address string) (net.Conn, error)
+	caDir       string
+	originRoots *x509.CertPool
 }
 
 // Server is the client-facing rotation proxy (§4.2). One ServeHTTP call is one
@@ -60,10 +64,12 @@ type Server struct {
 	clock    Clock
 	logOut   io.Writer
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
+	mitm     *interceptor
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
-// [rotate] block and the compiled triggers.
+// [rotate] block and the compiled triggers. The interception CA is loaded on
+// the first start where MITM or the QUIC listener needs it (§10.2).
 func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts ServerOptions) *Server {
 	if opts.Clock == nil {
 		opts.Clock = realClock{}
@@ -71,7 +77,7 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	return &Server{
+	server := &Server{
 		engine:   engine,
 		cfg:      cfg,
 		triggers: triggers,
@@ -79,6 +85,14 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 		logOut:   opts.LogOut,
 		dial:     opts.Dial,
 	}
+	if cfg.Intercept || cfg.QUIC.Enabled {
+		caDir := opts.caDir
+		if caDir == "" && engine != nil {
+			caDir = engine.cfg.StateFileDir
+		}
+		server.mitm = newInterceptor(cfg, caDir, opts.originRoots)
+	}
+	return server
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -1294,6 +1308,16 @@ func (s *Server) handleConnect(
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "CONNECT requires host:port\n")
 		return
+	}
+	if s.mitm != nil {
+		switch s.mitm.action(hostport) {
+		case interceptTLS:
+			s.handleIntercept(ctx, client, clientBR, hostport)
+			return
+		case interceptBypass:
+			s.logf("event=intercept_bypass host=%s\n", logHost(hostport))
+		case interceptOpaque:
+		}
 	}
 	if !s.ensureSlot(ctx, client, slotPtr) {
 		return
