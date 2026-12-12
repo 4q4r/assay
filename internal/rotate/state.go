@@ -1,6 +1,10 @@
 package rotate
 
-import "assay/internal/pool"
+import (
+	"time"
+
+	"assay/internal/pool"
+)
 
 // nodeStatus is the per-node lifecycle from §6.5.1. Task 5 implements the
 // built-in cycle policy: every release cools the node, and the next cursor
@@ -16,7 +20,10 @@ const (
 
 // nodeState is the engine-owned state of one snapshot position.
 type nodeState struct {
-	status nodeStatus
+	status  nodeStatus
+	plan    ReturnPlan
+	attempt int
+	planGen uint64
 }
 
 // Snapshot is one immutable generation of the ordered rotation pool. The
@@ -72,10 +79,19 @@ func (e *Engine) pickLocked() (pool.Candidate, bool) {
 	if snapshot == nil || len(snapshot.Candidates) == 0 {
 		return pool.Candidate{}, false
 	}
+	now := e.clock.Now()
+	if e.gateActiveLocked(now) {
+		e.counters.GateHits.Add(1)
+		return pool.Candidate{}, false
+	}
 	if candidate, ok := e.scanLocked(snapshot, e.cursor); ok {
 		return candidate, true
 	}
-	if e.cursor == 0 && !e.hasCoolingLocked() {
+	e.refreshCoolingLocked(now)
+	if candidate, ok := e.scanLocked(snapshot, e.cursor); ok {
+		return candidate, true
+	}
+	if e.cursor == 0 && !e.hasCycleCoolingLocked() {
 		return pool.Candidate{}, false
 	}
 	e.beginLapLocked()
@@ -106,30 +122,115 @@ func (e *Engine) scanLocked(snapshot *Snapshot, from int) (pool.Candidate, bool)
 }
 
 // beginLapLocked starts the next lap: the cursor wraps, the used set clears,
-// and every cooling node becomes available again. Nodes still in_use and
-// removed nodes never re-enter through a wrap.
+// and cooling nodes whose policy is the built-in cycle become available
+// again. Policy-managed cooling (fixed/probe/extract/chain) is not resurrected
+// by a wrap; only the scheduler or a due deadline returns it.
 func (e *Engine) beginLapLocked() {
 	e.cycle++
 	e.counters.Cycles.Add(1)
 	e.cursor = 0
 	clear(e.used)
 	for i := range e.states {
-		if e.states[i].status == nodeCooling {
-			e.states[i].status = nodeAvailable
+		state := &e.states[i]
+		if state.status == nodeCooling && state.cycleReturnable() {
+			state.status = nodeAvailable
 		}
 	}
+	e.updateCoolingGaugeLocked()
 }
 
-// hasCoolingLocked reports whether a wrap can re-enable at least one node.
-// It distinguishes "every node is genuinely in use" (no wrap) from "a failed
-// lap left a released node cooling" (wrap immediately, C1).
-func (e *Engine) hasCoolingLocked() bool {
+// cycleReturnable reports whether a lap wrap may re-enable this cooling node:
+// a legacy/cycle plan has no deadline and returns on the next lap.
+func (s *nodeState) cycleReturnable() bool {
+	return s.plan.Policy == nil || s.plan.Policy.Kind == PolicyCycle
+}
+
+// hasCycleCoolingLocked reports whether a wrap can re-enable at least one
+// cycle-cooled node. Policy-managed cooling does not justify a wrap.
+func (e *Engine) hasCycleCoolingLocked() bool {
 	for i := range e.states {
-		if e.states[i].status == nodeCooling {
+		state := &e.states[i]
+		if state.status == nodeCooling && state.cycleReturnable() {
 			return true
 		}
 	}
 	return false
+}
+
+// refreshCoolingLocked applies elapsed deadlines without a scheduler hop: it
+// runs only on the exhaustion path (nothing available), so its O(N) scan is
+// bounded by the pool size. Expired gates are dropped here too.
+func (e *Engine) refreshCoolingLocked(now time.Time) {
+	for i := range e.states {
+		state := &e.states[i]
+		if state.status != nodeCooling || state.plan.Policy == nil {
+			continue
+		}
+		switch state.plan.Policy.Kind {
+		case PolicyFixed, PolicyExtract:
+			if state.plan.Job == jobNone && !state.plan.Due.IsZero() && !state.plan.Due.After(now) {
+				state.status = nodeAvailable
+			}
+		case PolicyCycle, PolicyProbe, PolicyChain:
+			// Cycle returns on a lap; probe/chain are advanced by the
+			// scheduler, never by a pick-time refresh.
+		}
+	}
+	for key, due := range e.gates {
+		if !due.After(now) {
+			delete(e.gates, key)
+		}
+	}
+	e.updateCoolingGaugeLocked()
+}
+
+// gateActiveLocked reports an active provider-level gate. Gates are checked at
+// pick time, so no slot can bypass them.
+func (e *Engine) gateActiveLocked(now time.Time) bool {
+	for _, due := range e.gates {
+		if due.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// updateCoolingGaugeLocked refreshes rotation_cooling.
+func (e *Engine) updateCoolingGaugeLocked() {
+	var cooling int64
+	for i := range e.states {
+		if e.states[i].status == nodeCooling {
+			cooling++
+		}
+	}
+	e.counters.Cooling.Store(cooling)
+}
+
+// nextReturnLocked reports the earliest cooling deadline inside budget, or
+// the end of the budget while a probe is in flight (§6.5.7). A zero result
+// means no bounded wait can help.
+func (e *Engine) nextReturnLocked(now time.Time, budget time.Duration) time.Time {
+	if budget <= 0 {
+		return time.Time{}
+	}
+	window := now.Add(budget)
+	var earliest time.Time
+	for i := range e.states {
+		state := &e.states[i]
+		if state.status != nodeCooling || state.plan.Due.IsZero() || state.plan.Due.After(window) {
+			continue
+		}
+		if earliest.IsZero() || state.plan.Due.Before(earliest) {
+			earliest = state.plan.Due
+		}
+	}
+	if !earliest.IsZero() {
+		return earliest
+	}
+	if e.probeInFlight.Load() > 0 {
+		return window
+	}
+	return time.Time{}
 }
 
 // markRemovedLocked drops a node whose override failed out of the ring until
@@ -141,13 +242,15 @@ func (e *Engine) markRemovedLocked(key string) {
 	}
 	for i, candidate := range snapshot.Candidates {
 		if candidate.Key == key && i < len(e.states) && e.states[i].status == nodeInUse {
-			e.states[i].status = nodeRemoved
+			e.states[i] = nodeState{status: nodeRemoved}
+			e.updateCoolingGaugeLocked()
 			return
 		}
 	}
 }
 
-// markCoolingLocked parks a released node until the next lap.
+// markCoolingLocked parks a released node until the next lap (the legacy
+// cycle/pre-policy path).
 func (e *Engine) markCoolingLocked(key string) {
 	snapshot := e.snapshot.Load()
 	if snapshot == nil {
@@ -156,6 +259,10 @@ func (e *Engine) markCoolingLocked(key string) {
 	for i, candidate := range snapshot.Candidates {
 		if candidate.Key == key && i < len(e.states) && e.states[i].status == nodeInUse {
 			e.states[i].status = nodeCooling
+			e.states[i].plan = ReturnPlan{}
+			e.states[i].attempt = 0
+			e.states[i].planGen = 0
+			e.updateCoolingGaugeLocked()
 			return
 		}
 	}
