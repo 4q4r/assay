@@ -751,6 +751,92 @@ func TestMITMH2ReplayUsesRotatedExit(t *testing.T) {
 	assert.NotEqual(t, acquiredTag, rotatedTag)
 }
 
+// TestMITMH1ReplayUsesRotatedExit pins the §13.2 item 6 exit handoff for the
+// h1.1 replay: the retried request travels over the tunnel the rotation opened
+// while the slot's establishment lock was held, so the retry dial carries the
+// post-rotation exit tag and happens inside that critical section.
+func TestMITMH1ReplayUsesRotatedExit(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(attempt int, _ *Head, _ []byte) (fakeReply, bool) {
+			if attempt == 0 {
+				return fakeReply{status: http.StatusServiceUnavailable, body: "first"}, true
+			}
+			return fakeReply{status: http.StatusOK, body: "a-ok"}, true
+		})}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// One candidate beyond the single slot: the occupied node cannot be the
+	// rotation's own target.
+	harness.engine.Update(engineSelection(testNodes(2)...), nil, nil)
+
+	// Probe the establishment lock at every upstream dial: the session-scoped
+	// dial runs outside it, the replay's replacement tunnel inside it. TryLock
+	// reports false when the requesting goroutine itself holds the mutex.
+	var enginePtr atomic.Pointer[Engine]
+	slotIndex := len(harness.engine.slots) - 1
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
+	dialLocked := map[int]bool{}
+	dials := 0
+	probe := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if engine := enginePtr.Load(); engine != nil {
+			locked := !engine.establish[slotIndex].TryLock()
+			if !locked {
+				engine.establish[slotIndex].Unlock()
+			}
+			tag := engineBoundTag(engine, slotIndex)
+			dialMu.Lock()
+			dialTags[dials] = tag
+			dialLocked[dials] = locked
+			dials++
+			dialMu.Unlock()
+		}
+		return up.dial(ctx, network, address)
+	}
+	harness.server.dial = probe
+	enginePtr.Store(harness.engine)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	_, err := io.WriteString(tlsConn,
+		"GET /replay HTTP/1.1\r\n"+
+			"Host: mitm.test\r\n"+
+			"Connection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(tlsConn)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusOK, status)
+	responseBody, err := io.ReadAll(br)
+	require.NoError(t, err)
+	assert.Equal(t, "a-ok", string(responseBody))
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.GreaterOrEqual(t, len(mappings), 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	firstLocked := dialLocked[0]
+	retryLocked := dialLocked[1]
+	total := dials
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the session dialled the origin")
+	require.True(t, retrySeen, "the replay opened the rotation's tunnel")
+	assert.Equal(t, 2, total,
+		"the replay reused the rotation's tunnel instead of opening a second one")
+	assert.False(t, firstLocked, "the session-scoped dial runs outside the establishment lock")
+	assert.True(t, retryLocked, "the replay tunnel opens while the establishment lock is held")
+	assert.Equal(t, acquiredTag, firstTag, "the first request used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retried request used the post-rotation exit tag")
+	assert.NotEqual(t, acquiredTag, rotatedTag)
+}
+
 // TestMITMPinningBreakageDocumented pins the documented pinning failure and
 // the warnings that must accompany CA export.
 func TestMITMPinningBreakageDocumented(t *testing.T) {
