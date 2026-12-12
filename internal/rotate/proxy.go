@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -43,11 +44,14 @@ type Trigger struct {
 
 // ServerOptions are the handler seams: Clock drives replay/session decisions,
 // LogOut is the event sink (nil = discard) and Dial opens the upstream tunnel
-// (nil = net.Dialer, tests inject net.Pipe fakes).
+// (nil = net.Dialer, tests inject net.Pipe fakes). caDir and originRoots are
+// test seams for the interception CA and the origin trust anchors.
 type ServerOptions struct {
-	Clock  Clock
-	LogOut io.Writer
-	Dial   func(ctx context.Context, network, address string) (net.Conn, error)
+	Clock       Clock
+	LogOut      io.Writer
+	Dial        func(ctx context.Context, network, address string) (net.Conn, error)
+	caDir       string
+	originRoots *x509.CertPool
 }
 
 // Server is the client-facing rotation proxy (§4.2). One ServeHTTP call is one
@@ -60,10 +64,12 @@ type Server struct {
 	clock    Clock
 	logOut   io.Writer
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
+	mitm     *interceptor
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
-// [rotate] block and the compiled triggers.
+// [rotate] block and the compiled triggers. The interception CA is loaded on
+// the first start where MITM or the QUIC listener needs it (§10.2).
 func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts ServerOptions) *Server {
 	if opts.Clock == nil {
 		opts.Clock = realClock{}
@@ -71,7 +77,7 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	return &Server{
+	server := &Server{
 		engine:   engine,
 		cfg:      cfg,
 		triggers: triggers,
@@ -79,6 +85,20 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 		logOut:   opts.LogOut,
 		dial:     opts.Dial,
 	}
+	if cfg.Intercept || cfg.QUIC.Enabled {
+		caDir := opts.caDir
+		if caDir == "" && engine != nil {
+			caDir = engine.cfg.StateFileDir
+		}
+		server.mitm = newInterceptor(cfg, caDir, opts.originRoots)
+		// Task 8 is the Go TLS baseline; the path stays deliberately labelled
+		// stealth-hostile until Task 9 adds capture-shaped mimicry (§10.1).
+		server.logf("event=intercept_enabled path=stealth-hostile\n")
+		if server.mitm.caErr != nil {
+			server.logf("event=intercept_ca_failed err=%v\n", server.mitm.caErr)
+		}
+	}
+	return server
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -1032,10 +1052,36 @@ func (s *Server) relayUpgrade(
 	}
 }
 
-// attachMeter moves a wrapped connection onto the relay's shared meter.
+// attachMeter moves a wrapped connection onto the relay's shared meter. TLS
+// legs carry the tracked connection inside, so the unwrap is mandatory: a
+// meter that registers nothing would make idle_timeout and max_session_age
+// inert.
 func attachMeter(conn net.Conn, meter *idleMeter) {
-	if dc, ok := conn.(*deadlineConn); ok {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.rebind(meter)
+	}
+}
+
+// unwrapDeadlineConn walks TLS and other wrappers down to the tracked
+// deadlineConn. It gives up after a small bound so a wrapper cycle cannot spin.
+func unwrapDeadlineConn(conn net.Conn) *deadlineConn {
+	for range 8 {
+		if dc, ok := conn.(*deadlineConn); ok {
+			return dc
+		}
+		unwrapper, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return nil
+		}
+		conn = unwrapper.NetConn()
+	}
+	return nil
+}
+
+// setSessionHard applies the absolute session cap through a wrapped leg.
+func setSessionHard(conn net.Conn, deadline time.Time) {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
+		dc.meter.setHard(deadline)
 	}
 }
 
@@ -1294,6 +1340,16 @@ func (s *Server) handleConnect(
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "CONNECT requires host:port\n")
 		return
+	}
+	if s.mitm != nil {
+		switch s.mitm.action(hostport) {
+		case interceptTLS:
+			s.handleIntercept(ctx, client, clientBR, hostport)
+			return
+		case interceptBypass:
+			s.logf("event=intercept_bypass host=%s\n", logHost(hostport))
+		case interceptOpaque:
+		}
 	}
 	if !s.ensureSlot(ctx, client, slotPtr) {
 		return
