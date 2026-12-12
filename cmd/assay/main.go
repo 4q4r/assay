@@ -18,6 +18,8 @@ func main() {
 		os.Exit(code)
 	}
 	if err := cli.New().Execute(); err != nil {
-		os.Exit(1)
+		// Rotate usage/config errors are classified as exit 2; every other
+		// error is not a *usageError and keeps exit 1.
+		os.Exit(cli.RotateExitCode(err))
 	}
 }
