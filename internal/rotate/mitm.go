@@ -142,6 +142,11 @@ type mitmSession struct {
 	requests  atomic.Int64
 	streams   sync.WaitGroup
 
+	// handle is the connection's control-surface registration (§12.2): the
+	// session applies one re-point per rotation epoch bump and marks itself
+	// opaque before a 101 relay.
+	handle *sessionHandle
+
 	// replay is the immutable capture-bound replay state (§15.5); deadline is
 	// the absolute session cap (R71) and uaOnce keeps the UA consistency check
 	// to one event per session (§15.6.2).
@@ -223,6 +228,42 @@ func (m *mitmSession) rotateEstablished(
 	return tunnel, nil
 }
 
+// repoint applies a control-plane rotation at the session's next request or
+// stream boundary (§12.2): exactly once per epoch bump, serialized on the
+// session mutex. The stale pending origin is closed and never reused across
+// the re-point; a pre-rotation establishment error is cleared. In-flight
+// streams that already hold an attempt keep their connection untouched.
+func (m *mitmSession) repoint(ctx context.Context, s *Server) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle == nil || !m.handle.epochStale() {
+		return
+	}
+	if m.pending != nil {
+		m.pending.close()
+		m.pending = nil
+	}
+	m.originErr = nil
+	if m.slot == nil {
+		return
+	}
+	rotated, err := s.engine.Rotate(ctx, m.slot, "")
+	if err != nil {
+		s.logf("event=rotation_failed reason=rotate\n")
+		m.slot = nil
+		return
+	}
+	m.slot = rotated
+}
+
+// markOpaque marks the underlying connection registration opaque for the rest
+// of the session (MITM 101 relay).
+func (m *mitmSession) markOpaque() {
+	if m.handle != nil {
+		m.handle.markOpaque()
+	}
+}
+
 func (m *mitmSession) release(s *Server) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -291,6 +332,7 @@ func (s *Server) handleIntercept(
 	client net.Conn,
 	clientBR *bufio.Reader,
 	hostport string,
+	handle *sessionHandle,
 ) {
 	host := logHost(hostport)
 	if s.mitm == nil {
@@ -302,7 +344,7 @@ func (s *Server) handleIntercept(
 		return
 	}
 	sessionStart := s.clock.Now()
-	session := &mitmSession{}
+	session := &mitmSession{handle: handle}
 	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
 		session.deadline = sessionStart.Add(maxAge)
 	}
@@ -1253,6 +1295,9 @@ func (s *Server) serveMITMH1Request(
 	framing bodyFraming,
 ) bool {
 	requestNumber := int(session.requests.Add(1))
+	// Control-plane rotation boundary (§12.2): one re-point per epoch bump per
+	// session, before this request dials its origin.
+	session.repoint(ctx, s)
 	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
 	retries := 0
 	request := mitmRequestFromHead(head, method, target, version)
@@ -1274,6 +1319,7 @@ func (s *Server) serveMITMH1Request(
 		}
 		if attempt.status == http.StatusSwitchingProtocols {
 			s.logf("event=intercept_upgrade_opaque host=%s\n", logHost(hostport))
+			session.markOpaque()
 			s.relayMITMUpgrade(client, clientBR, attempt, sessionStart)
 			return false
 		}
@@ -1542,6 +1588,10 @@ func (s *Server) handleMITMH2Stream(
 	sessionStart time.Time,
 ) {
 	requestNumber := int(session.requests.Add(1))
+	// Control-plane rotation boundary (§12.2): the mutex inside repoint makes
+	// concurrent streams rotate exactly once per epoch bump; streams already
+	// holding an attempt keep their connection.
+	session.repoint(ctx, s)
 	body, err := s.readMITMH2Body(request.Body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)

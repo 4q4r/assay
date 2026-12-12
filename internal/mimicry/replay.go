@@ -10,6 +10,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -23,6 +24,12 @@ type replayShim struct {
 	cache    *specCache
 	registry *captureRegistry
 	logged   map[string]struct{}
+
+	// internalCaptures/internalProfiles count the internal-request
+	// ClientHello sources for status --live (§12.2, §15.7): one increment
+	// exactly where InternalReplayDial reports source=capture/source=profile.
+	internalCaptures atomic.Uint64
+	internalProfiles atomic.Uint64
 }
 
 // captureFeedingShim feeds the internal-request capture registry (§15.7) from
@@ -160,18 +167,28 @@ func (s *replayShim) InternalReplayDial(
 	}
 	if capture != nil {
 		s.logf("event=mimicry_internal source=capture host=%s\n", key)
+		s.internalCaptures.Add(1)
 	} else {
 		spec, err = s.internalSpec(host)
 		if err != nil {
 			_ = tunnel.Close()
 			return nil, nil, err
 		}
+		s.internalProfiles.Add(1)
 	}
 	conn, err := s.dialSpec(ctx, "internal", spec, host, tunnel)
 	if err != nil {
 		return nil, nil, err
 	}
 	return conn, capture, nil
+}
+
+// InternalReplayCounts implements Shim: the two internal-request source
+// counters behind status --live.
+//
+//nolint:nonamedreturns // the Shim contract pins the (captures, profiles) names.
+func (s *replayShim) InternalReplayCounts() (captures, profiles uint64) {
+	return s.internalCaptures.Load(), s.internalProfiles.Load()
 }
 
 // dialSpec performs one verified ClientHello handshake with the given spec.

@@ -184,6 +184,10 @@ type Shim interface {
 	ResolveProfile(name string) (Profile, error)
 	// H2Client returns the capture-shaped origin-leg h2 client.
 	H2Client(capture *Capture) (H2Client, error)
+	// InternalReplayCounts reports the internal-request ClientHello sources
+	// since process start: captures replayed and profile fallbacks. The
+	// nomimicry stub returns zeros.
+	InternalReplayCounts() (captures, profiles uint64)
 }
 
 // Profile is one explicitly configured browser profile. It is used only for
