@@ -1052,10 +1052,36 @@ func (s *Server) relayUpgrade(
 	}
 }
 
-// attachMeter moves a wrapped connection onto the relay's shared meter.
+// attachMeter moves a wrapped connection onto the relay's shared meter. TLS
+// legs carry the tracked connection inside, so the unwrap is mandatory: a
+// meter that registers nothing would make idle_timeout and max_session_age
+// inert.
 func attachMeter(conn net.Conn, meter *idleMeter) {
-	if dc, ok := conn.(*deadlineConn); ok {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.rebind(meter)
+	}
+}
+
+// unwrapDeadlineConn walks TLS and other wrappers down to the tracked
+// deadlineConn. It gives up after a small bound so a wrapper cycle cannot spin.
+func unwrapDeadlineConn(conn net.Conn) *deadlineConn {
+	for range 8 {
+		if dc, ok := conn.(*deadlineConn); ok {
+			return dc
+		}
+		unwrapper, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return nil
+		}
+		conn = unwrapper.NetConn()
+	}
+	return nil
+}
+
+// setSessionHard applies the absolute session cap through a wrapped leg.
+func setSessionHard(conn net.Conn, deadline time.Time) {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
+		dc.meter.setHard(deadline)
 	}
 }
 

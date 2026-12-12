@@ -195,7 +195,13 @@ func mitmOriginCertificate(t *testing.T, hosts ...string) (tls.Certificate, *x50
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              hosts,
+	}
+	for _, host := range hosts {
+		if address := net.ParseIP(host); address != nil {
+			leafTemplate.IPAddresses = append(leafTemplate.IPAddresses, address)
+			continue
+		}
+		leafTemplate.DNSNames = append(leafTemplate.DNSNames, host)
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
 	require.NoError(t, err)
@@ -574,14 +580,43 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 			_, _ = io.WriteString(w, "b-ok")
 		}
 	})
-	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, originHandler)}
+	baseTunnel := h2Tunnel(originConfig, originHandler)
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialOverrides := map[int]uint64{}
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
+		// Snapshot the rotation counter at each origin dial, so the retry's
+		// dial proves the replay re-pointed the slot before redialling.
+		if eng := enginePtr.Load(); eng != nil {
+			dialMu.Lock()
+			dialOverrides[attempt] = eng.counters.Overrides.Load()
+			dialMu.Unlock()
+		}
+		baseTunnel(attempt, conn, br, target)
+	}}
 	triggers := []Trigger{
 		statusTrigger(t, http.StatusServiceUnavailable),
 		{Name: "total", When: mustExpr(t, config.RawExpr{TotalMSGT: new(1)})},
 	}
 	harness := newMITMHarness(t, testProxyConfig(), triggers, up, roots)
+	enginePtr.Store(harness.engine)
 	tlsConn := harness.dialMITM(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
+
+	// /a runs alone first: its only rotation before the retry comes from the
+	// replay path, so the dial-time counter pins the slot re-point (F-4).
+	status, body := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "a-ok", body)
+
+	dialMu.Lock()
+	firstOverrides, firstSeen := dialOverrides[0]
+	retryOverrides, retrySeen := dialOverrides[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first /a attempt dialled the origin")
+	require.True(t, retrySeen, "the replayed /a attempt opened a fresh origin tunnel")
+	assert.Greater(t, retryOverrides, firstOverrides,
+		"the replay re-pointed the slot before the retry dial")
 
 	type result struct {
 		path   string
@@ -589,8 +624,8 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 		body   string
 		err    error
 	}
-	results := make(chan result, 3)
-	for _, path := range []string{"/a", "/b", "/d"} {
+	results := make(chan result, 2)
+	for _, path := range []string{"/b", "/d"} {
 		go func() {
 			request := &http.Request{
 				Method: http.MethodGet,
@@ -603,14 +638,14 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 				results <- result{path: path, err: err}
 				return
 			}
-			body, readErr := io.ReadAll(response.Body)
+			responseBody, readErr := io.ReadAll(response.Body)
 			_ = response.Body.Close()
-			results <- result{path: path, status: response.StatusCode, body: string(body), err: readErr}
+			results <- result{path: path, status: response.StatusCode, body: string(responseBody), err: readErr}
 		}()
 	}
 
 	byPath := map[string]result{}
-	for range 3 {
+	for range 2 {
 		select {
 		case outcome := <-results:
 			byPath[outcome.path] = outcome
@@ -618,11 +653,8 @@ func TestMITMH2PerStreamReplay(t *testing.T) {
 			t.Fatal("timed out waiting for h2 streams")
 		}
 	}
-	require.NoError(t, byPath["/a"].err)
 	require.NoError(t, byPath["/b"].err)
 	require.NoError(t, byPath["/d"].err)
-	assert.Equal(t, http.StatusOK, byPath["/a"].status)
-	assert.Equal(t, "a-ok", byPath["/a"].body)
 	assert.Equal(t, http.StatusOK, byPath["/b"].status)
 	assert.Equal(t, "b-ok", byPath["/b"].body)
 	assert.Equal(t, "d-ok", byPath["/d"].body)
@@ -765,4 +797,269 @@ func TestMITMDisabledStaysOpaque(t *testing.T) {
 	assert.Equal(t, "ping", string(echo))
 	assert.NotContains(t, harness.logs.String(), "event=intercept")
 	assert.NotContains(t, harness.logs.String(), "event=rotate_intercept")
+}
+
+// consumeMITMResponse drains one keep-alive h1.1 response without assertions,
+// so a session-cap test can detect the cut as an ordinary read error.
+func consumeMITMResponse(br *bufio.Reader) error {
+	_, head, err := readRawHead(br)
+	if err != nil {
+		return err
+	}
+	status, err := headStatus(head.Line)
+	if err != nil {
+		return err
+	}
+	framing, err := responseFraming(head, status, http.MethodGet)
+	if err != nil {
+		return err
+	}
+	switch framing.mode {
+	case framingNone:
+		return nil
+	case framingContentLength:
+		_, err = io.CopyN(io.Discard, br, framing.length)
+		return err
+	case framingChunked:
+		return copyChunkedDecoded(io.Discard, br)
+	case framingClose:
+		_, err = io.Copy(io.Discard, br)
+		return err
+	}
+	return fmt.Errorf("unexpected response framing %d", framing.mode)
+}
+
+// TestMITMLeafFollowsSNI pins R63/§10.2: the served certificate is minted for
+// the client's SNI, never for the CONNECT host. The CONNECT target here is an
+// IP literal whose divergent SNI cannot verify against it.
+func TestMITMLeafFollowsSNI(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"127.0.0.1"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(int, *Head, []byte) (fakeReply, bool) {
+			return fakeReply{status: http.StatusOK, body: "sni-ok"}, true
+		})}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", harness.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = io.WriteString(raw, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, bufio.NewReader(raw))
+	require.Equal(t, http.StatusOK, status)
+
+	client := tls.Client(raw, &tls.Config{
+		RootCAs:    harness.proxyRoots,
+		ServerName: "divergent.example",
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.HandshakeContext(context.Background()))
+
+	state := client.ConnectionState()
+	require.NotEmpty(t, state.PeerCertificates)
+	served := state.PeerCertificates[0]
+	assert.Equal(t, []string{"divergent.example"}, served.DNSNames,
+		"the leaf carries the client's SNI")
+	assert.Empty(t, served.IPAddresses, "the CONNECT IP never becomes the leaf identity")
+
+	_, err = io.WriteString(client, "GET /sni HTTP/1.1\r\nHost: divergent.example\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	_, status, body := readResponse(t, bufio.NewReader(client))
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "sni-ok", string(body))
+}
+
+// TestMITMClientHandshakeStallCuts pins R64/§7.5: a client that reads the
+// CONNECT 200 and then sends nothing is cut by handshake_timeout, not held for
+// idle_timeout, and its slot is returned.
+func TestMITMClientHandshakeStallCuts(t *testing.T) {
+	cfg := testProxyConfig()
+	cfg.HandshakeTimeout = config.Duration{Duration: 200 * time.Millisecond}
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	harness := newMITMHarness(t, cfg, nil, up, nil)
+
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", harness.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	require.NoError(t, raw.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(raw, "CONNECT mitm.test:443 HTTP/1.1\r\nHost: mitm.test:443\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(raw)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusOK, status)
+
+	start := time.Now()
+	_, err = br.ReadByte()
+	require.Error(t, err, "the stalled TLS handshake must be cut")
+	elapsed := time.Since(start)
+	assert.Less(t, elapsed, time.Second, "cut by handshake_timeout, not idle_timeout")
+	assert.GreaterOrEqual(t, elapsed, 50*time.Millisecond, "the budget is actually spent")
+	require.Eventually(t, func() bool {
+		return harness.engine.counters.Releases.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond, "the stalled session released its slot")
+}
+
+// TestMITMOriginHandshakeStallFatal pins R64/§10.4: an origin that accepts the
+// tunnel but never finishes the TLS handshake is cut by handshake_timeout and
+// answered as a TLS transport failure; no HTTP request reaches it.
+func TestMITMOriginHandshakeStallFatal(t *testing.T) {
+	cfg := testProxyConfig()
+	cfg.HandshakeTimeout = config.Duration{Duration: 200 * time.Millisecond}
+	var originHello atomic.Int64
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, _ *bufio.Reader, _ string) {
+		hello := make([]byte, 1)
+		if _, readErr := io.ReadFull(conn, hello); readErr == nil {
+			originHello.Add(1)
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}}
+	harness := newMITMHarness(t, cfg, nil, up, nil)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	start := time.Now()
+	_, err := io.WriteString(tlsConn, "GET /stalled HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	_, status, body := readResponse(t, bufio.NewReader(tlsConn))
+	assert.Less(t, time.Since(start), time.Second, "the stalled origin handshake is cut")
+	assert.Equal(t, http.StatusBadGateway, status, "a TLS failure is fatal, never a silent success")
+	assert.Contains(t, string(body), "origin TLS failed")
+	assert.Equal(t, int64(1), originHello.Load(), "the origin leg started its handshake")
+	_, _, heads := up.counters()
+	assert.Zero(t, heads, "no origin request is accepted behind a failed handshake")
+	require.Eventually(t, func() bool {
+		return harness.engine.counters.Releases.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond, "the failed session released its slot")
+}
+
+// TestMITMSessionMaxAgeH1Steady pins R65/§12.3: max_session_age is absolute
+// for an intercepted h1.1 session even while requests keep flowing.
+func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(int, *Head, []byte) (fakeReply, bool) {
+			return fakeReply{status: http.StatusOK, body: "ok"}, true
+		})}
+	cfg := testProxyConfig()
+	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	br := bufio.NewReader(tlsConn)
+
+	start := time.Now()
+	var cutAt time.Time
+	for time.Since(start) < 3*time.Second {
+		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := io.WriteString(tlsConn,
+			"GET /steady HTTP/1.1\r\nHost: mitm.test\r\n\r\n"); err != nil {
+			cutAt = time.Now()
+			break
+		}
+		if err := consumeMITMResponse(br); err != nil {
+			cutAt = time.Now()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.False(t, cutAt.IsZero(), "max_session_age never cut the h1.1 session")
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.GreaterOrEqual(t, cutAt.Sub(start), 150*time.Millisecond, "the cap is not an early abort")
+}
+
+// TestMITMSessionMaxAgeH2Steady pins R65/§12.3 for h2: the absolute cap ends
+// the client connection while streams keep completing.
+func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))}
+	cfg := testProxyConfig()
+	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	start := time.Now()
+	var cutErr error
+	for time.Since(start) < 3*time.Second {
+		request := &http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "mitm.test", Path: "/steady"},
+			Host:   "mitm.test",
+			Header: make(http.Header),
+		}
+		response, err := clientConn.RoundTrip(request)
+		if err != nil {
+			cutErr = err
+			break
+		}
+		_, readErr := io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			cutErr = readErr
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Error(t, cutErr, "max_session_age never cut the h2 session")
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond, "the cap is not an early abort")
+}
+
+// TestMITMSessionMaxAgeUpgradeRelay pins R65/§12.3 for the 101 path: the relay
+// meter reaches both wrapped TLS legs, so the absolute cap closes it.
+func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, _ *bufio.Reader, _ string) {
+		tlsConn := tls.Server(conn, originConfig)
+		defer func() { _ = tlsConn.Close() }()
+		_ = tlsConn.HandshakeContext(context.Background())
+		br := bufio.NewReader(tlsConn)
+		if _, _, err := readRawHead(br); err != nil {
+			return
+		}
+		if _, err := io.WriteString(tlsConn,
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+			return
+		}
+		_, _ = io.Copy(tlsConn, br)
+	}}
+	cfg := testProxyConfig()
+	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+
+	_, err := io.WriteString(tlsConn,
+		"GET /upgrade HTTP/1.1\r\nHost: mitm.test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(tlsConn)
+	_, head, err := readRawHead(br)
+	require.NoError(t, err)
+	status, err := headStatus(head.Line)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+
+	start := time.Now()
+	var cutAt time.Time
+	for time.Since(start) < 3*time.Second {
+		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := io.WriteString(tlsConn, "ping"); err != nil {
+			cutAt = time.Now()
+			break
+		}
+		echo := make([]byte, 4)
+		if _, err := io.ReadFull(br, echo); err != nil {
+			cutAt = time.Now()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.False(t, cutAt.IsZero(), "max_session_age never cut the opaque upgrade relay")
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.GreaterOrEqual(t, cutAt.Sub(start), 150*time.Millisecond, "the cap is not an early abort")
 }

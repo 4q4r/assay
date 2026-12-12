@@ -249,12 +249,6 @@ func (s *Server) handleIntercept(
 		s.logf("event=intercept_preface_buffered host=%s bytes=%d\n", host, clientBR.Buffered())
 		return
 	}
-	leaf, err := s.mitm.leafFor(host)
-	if err != nil {
-		s.logf("event=intercept_leaf_failed host=%s err=%v\n", host, err)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "interception leaf failed\n")
-		return
-	}
 	sessionStart := s.clock.Now()
 	session := &mitmSession{}
 	defer session.release(s)
@@ -276,20 +270,45 @@ func (s *Server) handleIntercept(
 		return
 	}
 	var offered []string
+	// The leaf follows the client's SNI, not the CONNECT host: a CONNECT to an
+	// IP literal still has to serve a certificate for the name the client
+	// verifies. The CONNECT host is only the fallback when the ClientHello
+	// carries no server_name (§10.2).
 	serverConfig := &tls.Config{
-		Certificates: []tls.Certificate{*leaf},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{alpnH2, alpnHTTP11},
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{alpnH2, alpnHTTP11},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			offered = append([]string(nil), hello.SupportedProtos...)
-			return nil, nil
+			name := strings.TrimSpace(hello.ServerName)
+			if name == "" {
+				name = host
+			}
+			leaf, leafErr := s.mitm.leafFor(name)
+			if leafErr != nil {
+				return nil, leafErr
+			}
+			return &tls.Config{
+				Certificates: []tls.Certificate{*leaf},
+				MinVersion:   tls.VersionTLS12,
+				NextProtos:   []string{alpnH2, alpnHTTP11},
+			}, nil
 		},
 	}
+	// handshake_timeout covers the client TLS handshake; the established
+	// session then returns to the idle_timeout regime (§7.5).
+	armHeadRead(client, s.cfg.HandshakeTimeout.Duration)
 	clientTLS := tls.Server(client, serverConfig)
-	if err = clientTLS.HandshakeContext(ctx); err != nil {
+	handshakeErr := clientTLS.HandshakeContext(ctx)
+	rearmIdle(client)
+	if handshakeErr != nil {
 		_ = tunnel.Close()
-		s.logf("event=intercept_tls_failed host=%s err=%v\n", host, err)
+		s.logf("event=intercept_tls_failed host=%s err=%v\n", host, handshakeErr)
 		return
+	}
+	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
+		// The cap is absolute from the session start and must reach through
+		// the TLS wrapper to the tracked connection (§12.3, R65).
+		setSessionHard(clientTLS, sessionStart.Add(maxAge))
 	}
 	negotiated := clientTLS.ConnectionState().NegotiatedProtocol
 	if negotiated != alpnH2 {
@@ -557,11 +576,15 @@ func (s *Server) originTLSDial(
 		MinVersion: tls.VersionTLS12,
 		NextProtos: append([]string(nil), alpn...),
 	}
+	// handshake_timeout covers the origin TLS handshake; the tunnel then
+	// returns to its idle_timeout regime (§7.5).
+	armHeadRead(tunnel, s.cfg.HandshakeTimeout.Duration)
 	conn := tls.Client(tunnel, tlsConfig)
 	if err = conn.HandshakeContext(ctx); err != nil {
 		_ = tunnel.Close()
 		return nil, "", err
 	}
+	rearmIdle(tunnel)
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
 }
 
@@ -813,7 +836,7 @@ func (s *Server) serveMITMH1Request(
 		}
 		if attempt.status == http.StatusSwitchingProtocols {
 			s.logf("event=intercept_upgrade_opaque host=%s\n", logHost(hostport))
-			s.relayMITMUpgrade(client, clientBR, attempt)
+			s.relayMITMUpgrade(client, clientBR, attempt, sessionStart)
 			return false
 		}
 		trigger := s.firstTrigger(s.mitmFacts(attempt, sessionStart, requestNumber))
@@ -895,13 +918,19 @@ func responseHeadOf(attempt *mitmAttempt) *Head {
 }
 
 // relayMITMUpgrade passes the 101 through and turns the rest of the session
-// into an opaque relay (§10.5 step 7).
-func (s *Server) relayMITMUpgrade(client net.Conn, clientBR *bufio.Reader, attempt *mitmAttempt) {
+// into an opaque relay (§10.5 step 7). Both legs are moved onto one meter so
+// idle_timeout and the absolute session cap cover the wrapped TLS connections.
+func (s *Server) relayMITMUpgrade(
+	client net.Conn,
+	clientBR *bufio.Reader,
+	attempt *mitmAttempt,
+	sessionStart time.Time,
+) {
 	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
 	attachMeter(client, meter)
 	attachMeter(attempt.conn, meter)
 	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
-		meter.setHard(time.Now().Add(maxAge))
+		meter.setHard(sessionStart.Add(maxAge))
 	}
 	if _, err := client.Write(attempt.rawHead); err != nil {
 		attempt.close()
