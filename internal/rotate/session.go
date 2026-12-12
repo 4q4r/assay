@@ -34,9 +34,12 @@ func newSessionRegistry(engine *Engine) *sessionRegistry {
 	}
 }
 
-// register adds one live session. seenEpoch starts at the current rotation
+// register adds one live session. seenEpoch is seeded with the current rotation
 // epoch, so a session created after a rotate call does not re-point on its
-// first request (§12.2).
+// first request (§12.2). A bump that lands between the epoch read and the map
+// insert leaves seenEpoch one behind: the session's first boundary then claims
+// that bump while it still owns no slot, so it consumes the bump and rotates
+// nothing. The race is therefore benign and the ordering is left as is.
 func (r *sessionRegistry) register() *sessionHandle {
 	handle := &sessionHandle{registry: r}
 	if r.engine != nil {

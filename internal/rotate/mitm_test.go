@@ -1500,6 +1500,105 @@ func TestMITMH2RotatesAtStreamBoundary(t *testing.T) {
 	assert.Equal(t, "a-ok", first.body, "the earlier stream finishes unaffected")
 }
 
+// TestMITMH2ConcurrentStreamsRotateOncePerBump pins the concurrent variant of
+// the stream boundary: after one bump, two streams that cross the boundary
+// together produce exactly one re-point for that bump, while a stream that
+// entered before the bump keeps its connection and finishes unchanged.
+func TestMITMH2ConcurrentStreamsRotateOncePerBump(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/a" {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+		_, _ = io.WriteString(w, strings.TrimPrefix(request.URL.Path, "/")+"-ok")
+	})
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, originHandler)}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	type result struct {
+		path string
+		body string
+		err  error
+	}
+	results := make(chan result, 3)
+	roundTrip := func(path string) {
+		request := &http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "mitm.test", Path: path},
+			Host:   "mitm.test",
+			Header: make(http.Header),
+		}
+		response, err := clientConn.RoundTrip(request)
+		if err != nil {
+			results <- result{path: path, err: err}
+			return
+		}
+		body, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		results <- result{path: path, body: string(body), err: readErr}
+	}
+
+	go roundTrip("/a")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pre-bump stream never reached the origin")
+	}
+
+	require.Equal(t, uint64(1), harness.engine.RequestRotation())
+
+	start := make(chan struct{})
+	for _, path := range []string{"/b", "/c"} {
+		go func() {
+			<-start
+			roundTrip(path)
+		}()
+	}
+	close(start)
+
+	bodies := make(map[string]string, 2)
+	for range 2 {
+		select {
+		case outcome := <-results:
+			require.NoError(t, outcome.err)
+			bodies[outcome.path] = outcome.body
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the post-bump streams")
+		}
+	}
+	assert.Equal(t, "b-ok", bodies["/b"])
+	assert.Equal(t, "c-ok", bodies["/c"])
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.Len(t, mappings, 2, "one acquire and exactly one re-point for one bump")
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+	assert.NotEqual(t, acquiredTag, rotatedTag, "the post-bump streams dial the new exit")
+	total, _, _ := up.counters()
+	assert.Equal(t, 3, total, "the pre-bump stream kept its pending-origin connection")
+
+	close(release)
+	var first result
+	select {
+	case first = <-results:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the pre-bump stream")
+	}
+	require.NoError(t, first.err)
+	assert.Equal(t, "/a", first.path)
+	assert.Equal(t, "a-ok", first.body, "the pre-bump stream finishes unchanged")
+}
+
 // TestMITMRotateWithoutSlotAcquiresCurrentPool pins the no-slot clause for the
 // MITM session: a boundary with no slot only consumes the bump, and the next
 // acquire takes a slot from the current pool without a rotation error.

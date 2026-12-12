@@ -72,3 +72,42 @@ func TestRotationEpochStartsAtCurrent(t *testing.T) {
 	assert.True(t, handle.epochStale(), "the bump is observed")
 	assert.False(t, handle.epochStale(), "one bump is applied exactly once")
 }
+
+// TestEpochStaleClaimsExactlyOnceUnderContention pins the atomic claim behind
+// the rotation boundary (§12.2). After one bump, exactly one of the concurrent
+// boundary checks may observe it; every other contender must see the bump as
+// already applied. A plain store instead of a compare-and-swap lets several
+// contenders claim the same bump and rotate the session more than once.
+func TestEpochStaleClaimsExactlyOnceUnderContention(t *testing.T) {
+	engine := engineNew(t, &engineFakeCore{}, 1, time.Second)
+	registry := newSessionRegistry(engine)
+	handle := registry.register()
+	t.Cleanup(func() { registry.unregister(handle) })
+
+	const (
+		contenders = 64
+		rounds     = 200
+	)
+	for round := range rounds {
+		engine.RequestRotation()
+		results := make([]bool, contenders)
+		start := make(chan struct{})
+		var wait sync.WaitGroup
+		for index := range contenders {
+			wait.Go(func() {
+				<-start
+				results[index] = handle.epochStale()
+			})
+		}
+		close(start)
+		wait.Wait()
+		claimed := 0
+		for _, stale := range results {
+			if stale {
+				claimed++
+			}
+		}
+		require.Equal(t, 1, claimed,
+			"round %d: %d boundaries claimed one epoch bump", round, claimed)
+	}
+}
