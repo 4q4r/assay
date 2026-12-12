@@ -1667,3 +1667,45 @@ func TestMITMUpgradeMarkedOpaque(t *testing.T) {
 	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
 	assert.Equal(t, 1, calls, "an opaque session is never re-pointed")
 }
+
+// TestStreamGateSerializesRegistrationAndDrain pins the invariant the h2
+// handler depends on: a stream that arrives after the connection ended is
+// refused, and the drain waits for the streams already in flight. Neither
+// property can be expressed with a bare sync.WaitGroup, whose Add must not
+// happen concurrently with Wait.
+func TestStreamGateSerializesRegistrationAndDrain(t *testing.T) {
+	t.Run("refuses a stream after close", func(t *testing.T) {
+		var gate streamGate
+		require.True(t, gate.begin())
+		gate.done()
+		gate.closeAndWait()
+		assert.False(t, gate.begin(), "a stream arriving after the connection ended is refused")
+	})
+
+	t.Run("drain waits for in-flight streams", func(t *testing.T) {
+		var gate streamGate
+		require.True(t, gate.begin())
+		release := make(chan struct{})
+		go func() {
+			<-release
+			gate.done()
+		}()
+		drained := make(chan struct{})
+		go func() {
+			gate.closeAndWait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+			t.Fatal("closeAndWait returned while a stream was in flight")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			t.Fatal("closeAndWait did not return after the last stream finished")
+		}
+		assert.False(t, gate.begin())
+	})
+}

@@ -131,6 +131,40 @@ func (i *interceptor) bypassed(host string) bool {
 	return false
 }
 
+// streamGate counts one session's h2 stream handlers so the connection
+// goroutine can wait for them before the session releases its slot. A bare
+// sync.WaitGroup cannot express this: Add on a zero counter must happen before
+// Wait, and the h2 server starts handlers from its own goroutines, one of
+// which can still be entering after ServeConn has returned.
+type streamGate struct {
+	mu      sync.Mutex
+	closed  bool
+	streams sync.WaitGroup
+}
+
+// begin registers an in-flight stream. It reports false once the gate is
+// closed, where the h2 connection is gone and the stream has no client left
+// to answer.
+func (g *streamGate) begin() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.streams.Add(1)
+	return true
+}
+
+func (g *streamGate) done() { g.streams.Done() }
+
+// closeAndWait refuses new streams, then waits for the in-flight ones.
+func (g *streamGate) closeAndWait() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.streams.Wait()
+}
+
 // mitmSession owns the rotation slot of one intercepted client session. The h2
 // server runs one goroutine per stream, so every slot read, rotation and
 // release is serialized here.
@@ -140,7 +174,7 @@ type mitmSession struct {
 	pending   *mitmAttempt
 	originErr error
 	requests  atomic.Int64
-	streams   sync.WaitGroup
+	streams   streamGate
 
 	// handle is the connection's control-surface registration (§12.2): the
 	// session applies one re-point per rotation epoch bump and marks itself
@@ -1570,12 +1604,14 @@ func (s *Server) serveH2(
 	server.ServeConn(client, &h2ServeConnOpts{
 		Context: ctx,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-			session.streams.Add(1)
-			defer session.streams.Done()
+			if !session.streams.begin() {
+				return
+			}
+			defer session.streams.done()
 			s.handleMITMH2Stream(ctx, w, request, hostport, captured, session, sessionStart)
 		}),
 	})
-	session.streams.Wait()
+	session.streams.closeAndWait()
 }
 
 func (s *Server) handleMITMH2Stream(
