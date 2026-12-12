@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"assay/internal/config"
+	"assay/internal/mimicry"
 )
 
 const (
@@ -65,6 +66,7 @@ type Server struct {
 	logOut   io.Writer
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
 	mitm     *interceptor
+	mimicry  mimicry.Shim
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
@@ -91,12 +93,31 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 			caDir = engine.cfg.StateFileDir
 		}
 		server.mitm = newInterceptor(cfg, caDir, opts.originRoots)
-		// Task 8 is the Go TLS baseline; the path stays deliberately labelled
-		// stealth-hostile until Task 9 adds capture-shaped mimicry (§10.1).
-		server.logf("event=intercept_enabled path=stealth-hostile\n")
 		if server.mitm.caErr != nil {
 			server.logf("event=intercept_ca_failed err=%v\n", server.mitm.caErr)
 		}
+	}
+	if cfg.Mimicry.Enabled {
+		// Capture-first replay (§15.5). The shim snapshot is taken here so a
+		// config reload replaces the whole server rather than mutating it.
+		shimOpts := mimicry.Options{
+			Enabled:         true,
+			Profile:         cfg.Mimicry.Profile,
+			H2:              cfg.Mimicry.H2,
+			OnReplayFailure: cfg.Mimicry.OnReplayFailure,
+			BluntMimicry:    cfg.Mimicry.BluntMimicry,
+			SystemRoots:     opts.originRoots,
+			Logf:            server.logf,
+		}
+		if server.mitm != nil {
+			shimOpts.Counters = server.mitm
+		}
+		server.mimicry = mimicry.NewWithOptions(shimOpts)
+		server.logf("event=intercept_enabled path=mimicry h2=%t\n", cfg.Mimicry.H2)
+	} else if server.mitm != nil {
+		// The Go TLS baseline: byte-faithful inside the tunnel but fingerprint
+		// hostile outside it (§10.1).
+		server.logf("event=intercept_enabled path=stealth-hostile\n")
 	}
 	return server
 }
@@ -1386,10 +1407,11 @@ func (c *deadlineConn) rebind(meter *idleMeter) {
 	meter.register(c.Conn)
 }
 
-// armHeadRead applies a handshake budget to a deadlineConn; other conn types
+// armHeadRead applies a handshake budget to a deadlineConn, including one
+// wrapped by a capture prefix (R70) or a buffered reader; other conn types
 // (test doubles) keep the raw SetReadDeadline behaviour.
 func armHeadRead(conn net.Conn, timeout time.Duration) {
-	if dc, ok := conn.(*deadlineConn); ok {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.armHead(timeout)
 		return
 	}
@@ -1399,7 +1421,7 @@ func armHeadRead(conn net.Conn, timeout time.Duration) {
 }
 
 func rearmIdle(conn net.Conn) {
-	if dc, ok := conn.(*deadlineConn); ok {
+	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.disarmHead()
 	}
 }
