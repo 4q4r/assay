@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -137,6 +138,11 @@ type Engine struct {
 	generation uint64
 	slotEpoch  uint64
 	counters   Counters
+
+	// rotationEpoch is the process-wide control-plane rotation marker (§12.2).
+	// It is bumped only by the control surface; sessions compare their own
+	// seen value against it at their next boundary.
+	rotationEpoch atomic.Uint64
 
 	planner   *ReturnPlanner
 	scheduler *scheduler
@@ -701,6 +707,110 @@ func (e *Engine) Release(slot *Slot) {
 	e.mu.Unlock()
 	e.free.give(slot.Index)
 	e.counters.Releases.Add(1)
+}
+
+// RequestRotation bumps the process-wide rotation epoch and returns the new
+// value (§12.2). The control surface calls it; sessions observe the change at
+// their next request/stream boundary. It never contacts a session.
+func (e *Engine) RequestRotation() uint64 { return e.rotationEpoch.Add(1) }
+
+// RotationEpoch reads the current rotation epoch.
+func (e *Engine) RotationEpoch() uint64 { return e.rotationEpoch.Load() }
+
+// LiveSlot is one live slot binding as reported by status --live: the slot
+// index, the node tag the balancer points at, and the candidate key.
+type LiveSlot struct {
+	Index int    `json:"index"`
+	Tag   string `json:"tag"`
+	Key   string `json:"key"`
+}
+
+// LiveSlots returns a copy of the current slot bindings under e.mu. Read-only:
+// it neither mutates the engine nor retains its slices.
+func (e *Engine) LiveSlots() []LiveSlot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snapshot := e.snapshot.Load()
+	slots := make([]LiveSlot, 0, len(e.bindings))
+	for index := range e.bindings {
+		binding := e.bindings[index]
+		if binding.epoch == 0 || binding.key == "" {
+			continue
+		}
+		tag := ""
+		if snapshot != nil {
+			for _, candidate := range snapshot.Candidates {
+				if candidate.Key == binding.key {
+					tag = candidate.Tag
+					break
+				}
+			}
+		}
+		slots = append(slots, LiveSlot{Index: index, Tag: tag, Key: binding.key})
+	}
+	return slots
+}
+
+// PoolCounts summarises the pool by lifecycle state under e.mu: available,
+// in_use, cooling and removed. A fresh engine (no snapshot) reports zeros.
+//
+//nolint:nonamedreturns // the brief's pinned four-count signature names each state at the call site.
+func (e *Engine) PoolCounts() (available, inUse, cooling, removed int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snapshot := e.snapshot.Load()
+	if snapshot == nil {
+		return 0, 0, 0, 0
+	}
+	for i := range snapshot.Candidates {
+		if i >= len(e.states) {
+			break
+		}
+		switch e.states[i].status {
+		case nodeAvailable:
+			available++
+		case nodeInUse:
+			inUse++
+		case nodeCooling:
+			cooling++
+		case nodeRemoved:
+			removed++
+		}
+	}
+	return available, inUse, cooling, removed
+}
+
+// GateInfo is one active provider-level gate with its deadline.
+type GateInfo struct {
+	Scope string    `json:"scope"`
+	Gate  string    `json:"gate"`
+	DueAt time.Time `json:"due_at"`
+}
+
+// Gates returns a sorted copy of the active gates under e.mu.
+func (e *Engine) Gates() []GateInfo {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	gates := make([]GateInfo, 0, len(e.gates))
+	for key, due := range e.gates {
+		gates = append(gates, GateInfo{Scope: key.Scope, Gate: key.Gate, DueAt: due})
+	}
+	sort.Slice(gates, func(i, j int) bool {
+		if gates[i].Scope != gates[j].Scope {
+			return gates[i].Scope < gates[j].Scope
+		}
+		return gates[i].Gate < gates[j].Gate
+	})
+	return gates
+}
+
+// NextReturn reports the earliest cooling deadline inside the exhaustion
+// budget, or zero when no bounded wait can help. It reuses the acquire wait's
+// own scan under e.mu.
+func (e *Engine) NextReturn() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.nextReturnLocked(e.clock.Now(), e.exhaustionBudget())
 }
 
 // Rotate moves one live slot to the next unused node without releasing the slot

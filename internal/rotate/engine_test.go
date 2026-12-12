@@ -576,3 +576,107 @@ func TestRotateOverrideFailureReleasesSlot(t *testing.T) {
 	require.NotNil(t, reacquired)
 	assert.Equal(t, slot.Index, reacquired.Index)
 }
+
+// TestRotationEpochMonotonic pins the control-plane marker: every request
+// bumps the epoch by one and the read never rewinds it.
+func TestRotationEpochMonotonic(t *testing.T) {
+	engine := engineNew(t, &engineFakeCore{}, 1, time.Second)
+	require.Zero(t, engine.RotationEpoch())
+	assert.Equal(t, uint64(1), engine.RequestRotation())
+	assert.Equal(t, uint64(1), engine.RotationEpoch())
+	assert.Equal(t, uint64(2), engine.RequestRotation())
+	assert.Equal(t, uint64(2), engine.RotationEpoch())
+}
+
+// TestLiveSlotsCopyUnderLock pins the read-only accessor: the report carries
+// index/tag/key and mutating the returned slice cannot touch the engine.
+func TestLiveSlotsCopyUnderLock(t *testing.T) {
+	engine := engineNew(t, &engineFakeCore{}, 2, time.Second)
+	engine.Update(engineSelection(testNodes(3)...), nil, nil)
+	slot := engineAcquire(t, engine, "session-live")
+
+	slots := engine.LiveSlots()
+	require.Len(t, slots, 1)
+	assert.Equal(t, slot.Index, slots[0].Index)
+	assert.Equal(t, slot.OutboundTag, slots[0].Tag)
+	assert.NotEmpty(t, slots[0].Key)
+
+	slots[0].Tag = "mutated"
+	slots[0].Key = "mutated"
+	again := engine.LiveSlots()
+	require.Len(t, again, 1)
+	assert.Equal(t, slot.OutboundTag, again[0].Tag)
+	assert.NotEqual(t, "mutated", again[0].Key)
+
+	engine.Release(slot)
+	assert.Empty(t, engine.LiveSlots())
+}
+
+// TestPoolCountsAndGatesSnapshot drives a controlled pool through in_use,
+// cooling and removed and checks the status counts, the gate snapshot and the
+// next cooling deadline; every returned slice is a copy.
+func TestPoolCountsAndGatesSnapshot(t *testing.T) {
+	engine := engineNew(t, &engineFakeCore{}, 2, time.Second)
+	engine.cfg.ExhaustionWait = time.Hour
+	engine.cfg.AcquireTimeout = 0
+	engine.Update(engineSelection(testNodes(4)...), nil, nil)
+
+	available, inUse, cooling, removed := engine.PoolCounts()
+	require.Equal(t, 4, available)
+	require.Equal(t, 0, inUse)
+	require.Equal(t, 0, cooling)
+	require.Equal(t, 0, removed)
+
+	first := engineAcquire(t, engine, "session-a")
+	second := engineAcquire(t, engine, "session-b")
+	available, inUse, cooling, removed = engine.PoolCounts()
+	require.Equal(t, 2, available)
+	require.Equal(t, 2, inUse)
+	require.Zero(t, cooling)
+	require.Zero(t, removed)
+
+	engine.Release(first)
+	due := time.Now().Add(30 * time.Minute)
+	engine.mu.Lock()
+	engine.markRemovedLocked(engine.bindings[second.Index].key)
+	engine.gates[gateKey{Scope: "provider", Gate: "api.example"}] = due
+	// The released node is already cooling; give it a persisted fixed
+	// deadline so NextReturn has a bounded wait to report.
+	for index, candidate := range engine.snapshot.Load().Candidates {
+		if candidate.Tag == first.OutboundTag {
+			engine.states[index].plan = ReturnPlan{Due: due, Policy: &Policy{Kind: PolicyFixed}}
+		}
+	}
+	engine.mu.Unlock()
+
+	available, inUse, cooling, removed = engine.PoolCounts()
+	assert.Equal(t, 2, available)
+	assert.Zero(t, inUse)
+	assert.Equal(t, 1, cooling)
+	assert.Equal(t, 1, removed)
+
+	gates := engine.Gates()
+	require.Len(t, gates, 1)
+	assert.Equal(t, "provider", gates[0].Scope)
+	assert.Equal(t, "api.example", gates[0].Gate)
+	assert.True(t, gates[0].DueAt.Equal(due))
+	gates[0].Scope = "mutated"
+	require.Equal(t, "provider", engine.Gates()[0].Scope)
+	assert.True(t, engine.NextReturn().Equal(due))
+
+	engine.Update(engineSelection(), nil, []string{})
+	available, inUse, cooling, removed = engine.PoolCounts()
+	assert.Zero(t, available+inUse+cooling+removed, "a fresh snapshot zeroes the counts")
+	assert.True(t, engine.NextReturn().IsZero())
+}
+
+// TestPoolCountsGatesEmptySnapshot pins the fresh-engine shapes: zeros and
+// empty (non-nil) slices without a published snapshot.
+func TestPoolCountsGatesEmptySnapshot(t *testing.T) {
+	engine := engineNew(t, &engineFakeCore{}, 1, time.Second)
+	available, inUse, cooling, removed := engine.PoolCounts()
+	assert.Zero(t, available+inUse+cooling+removed)
+	assert.NotNil(t, engine.LiveSlots())
+	assert.NotNil(t, engine.Gates())
+	assert.True(t, engine.NextReturn().IsZero())
+}
