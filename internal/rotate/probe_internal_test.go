@@ -2,6 +2,7 @@ package rotate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -9,6 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 // probeEngine builds an engine whose §15.7 seam is wired: the probe dialer is
@@ -130,6 +135,13 @@ func tunnelProxyServing(t *testing.T, originAddr string) *probeInbound {
 // records it. The handshake is abandoned after the hello.
 func seedProbeCapture(t *testing.T, shim mimicry.Shim, host string) *mimicry.Capture {
 	t.Helper()
+	return seedProbeCaptureALPN(t, shim, host, "h2", "http/1.1")
+}
+
+// seedProbeCaptureALPN is seedProbeCapture with an explicit ALPN offer: the
+// unknown-ALPN test needs a capture that advertises a non-browser protocol.
+func seedProbeCaptureALPN(t *testing.T, shim mimicry.Shim, host string, alpn ...string) *mimicry.Capture {
+	t.Helper()
 	clientRaw, serverRaw := net.Pipe()
 	done := make(chan struct{})
 	go func() {
@@ -137,7 +149,7 @@ func seedProbeCapture(t *testing.T, shim mimicry.Shim, host string) *mimicry.Cap
 		_ = tls.Client(clientRaw, &tls.Config{
 			ServerName:         host,
 			MinVersion:         tls.VersionTLS12,
-			NextProtos:         []string{"h2", "http/1.1"},
+			NextProtos:         alpn,
 			InsecureSkipVerify: true,
 		}).HandshakeContext(context.Background())
 	}()
@@ -147,6 +159,7 @@ func seedProbeCapture(t *testing.T, shim mimicry.Shim, host string) *mimicry.Cap
 	_ = serverRaw.Close()
 	<-done
 	require.Equal(t, mimicry.VerdictReplayable, capture.Verdict)
+	require.Equal(t, alpn, capture.ALPN)
 	return capture
 }
 
@@ -268,6 +281,125 @@ func TestProbeHTTPSUsesShapedH2(t *testing.T) {
 	assert.Equal(t, "provider.test", originRequest.Host)
 	assert.Equal(t, "/h2", originRequest.URL.RequestURI())
 	assert.Equal(t, "2", originRequest.Header.Get("X-Probe"))
+}
+
+// TestProbeHTTPSH2UsesReplayedCaptureShape pins the §15.7 hand-over: the h2
+// origin leg is shaped by the capture InternalReplayDial replayed, not by the
+// configured profile. The configured profile is chrome; the seeded capture is
+// firefox, whose SETTINGS (initial window 131072, max frame size 16384) differ
+// from chromium's (initial window 6291456, max header list 262144). Passing
+// nil to H2Client would shape the chrome profile and fail both assertions.
+func TestProbeHTTPSH2UsesReplayedCaptureShape(t *testing.T) {
+	certificate, roots := mitmOriginCertificate(t, "localhost")
+	settingsCh := make(chan h2Settings, 1)
+	originAddress := newProbeListener(t, func(raw net.Conn) {
+		tlsConn := tls.Server(raw, &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{alpnH2},
+		})
+		defer func() { _ = tlsConn.Close() }()
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
+			return
+		}
+		recorder := &plaintextRecorder{Conn: tlsConn}
+		server := &h2Server{}
+		//nolint:staticcheck // x/net/http2.ServeConn is the only seam over a pre-verified conn.
+		server.ServeConn(recorder, &h2ServeConnOpts{Handler: http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) {
+				select {
+				case settingsCh <- parseH2ClientSettings(recorder.snapshot()):
+				default:
+				}
+				_, _ = w.Write([]byte("firefox-shaped"))
+			})})
+	})
+
+	inbound := tunnelProxyServing(t, originAddress)
+	shim := mimicry.NewWithOptions(mimicry.Options{
+		Enabled: true, Profile: "chrome", SystemRoots: roots,
+	})
+	capture := seedProbeFixtureCapture(t, shim, "firefox-replay.bin")
+	require.Equal(t, "localhost", capture.SNI)
+	require.Equal(t, mimicry.FamilyFirefox, capture.FamilyName())
+
+	engine := probeEngine(t, shim, true)
+	engine.dialProbe = func(ctx context.Context, _ *Slot) (net.Conn, error) {
+		return probeDialContext(ctx, inbound.address())
+	}
+	result, err := engine.doProbe(context.Background(), &Slot{
+		Index: 0, User: "rot-0", Pass: "secret",
+	}, ProbeRequest{
+		URL:             "https://localhost/h2",
+		Method:          http.MethodGet,
+		Timeout:         5 * time.Second,
+		MaxResponseBody: 1024,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, result.Status)
+	assert.Equal(t, "firefox-shaped", string(result.BodyPrefix))
+
+	var settings h2Settings
+	select {
+	case settings = <-settingsCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the h2 origin never observed the client SETTINGS")
+	}
+	require.NoError(t, settings.err)
+	assert.Equal(t, uint32(131072), settings.values[http2.SettingInitialWindowSize],
+		"a firefox capture must drive the firefox SETTINGS shape")
+	assert.Equal(t, uint32(16384), settings.values[http2.SettingMaxFrameSize],
+		"the firefox max frame size must survive the probe hand-over")
+	_, chromeOnly := settings.values[http2.SettingMaxHeaderListSize]
+	assert.False(t, chromeOnly, "the chrome profile shape must not leak into the replayed capture")
+}
+
+// TestProbeHTTPSRejectsUnsupportedALPN pins the loud-failure branch: when the
+// origin selects an ALPN the ordered h1.1 writer cannot speak (a captured
+// non-browser hello offers spdy/3 here), the probe errors instead of silently
+// speaking h1.1, and the inbound connection is closed.
+func TestProbeHTTPSRejectsUnsupportedALPN(t *testing.T) {
+	certificate, roots := mitmOriginCertificate(t, "localhost")
+	originAddress := newProbeListener(t, func(raw net.Conn) {
+		tlsConn := tls.Server(raw, &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{"spdy/3"},
+		})
+		defer func() { _ = tlsConn.Close() }()
+		if err := tlsConn.HandshakeContext(context.Background()); err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, tlsConn)
+	})
+
+	inbound := tunnelProxyServing(t, originAddress)
+	shim := mimicry.NewWithOptions(mimicry.Options{
+		Enabled: true, Profile: "chrome", SystemRoots: roots,
+	})
+	seedProbeCaptureALPN(t, shim, "localhost", "spdy/3")
+
+	engine := probeEngine(t, shim, true)
+	tracked := &closeTrackingConn{}
+	engine.dialProbe = func(ctx context.Context, _ *Slot) (net.Conn, error) {
+		conn, err := probeDialContext(ctx, inbound.address())
+		if err != nil {
+			return nil, err
+		}
+		tracked.Conn = conn
+		return tracked, nil
+	}
+	_, err := engine.doProbe(context.Background(), &Slot{
+		Index: 0, User: "rot-0", Pass: "secret",
+	}, ProbeRequest{
+		URL:             "https://localhost/ping",
+		Method:          http.MethodGet,
+		Timeout:         5 * time.Second,
+		MaxResponseBody: 1024,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unsupported ALPN "spdy/3"`)
+	assert.True(t, tracked.wasClosed(), "the loud ALPN error must close the probe tunnel")
 }
 
 // TestProbeHTTPAbsoluteFormOrdered pins the plaintext hop: absolute-form URL,
@@ -442,4 +574,122 @@ func probeBasicAuth() string {
 func fieldValue(head *Head, name string) string {
 	value, _ := firstFieldValue(head.Fields, name)
 	return value
+}
+
+// seedProbeFixtureCapture feeds a captured ClientHello fixture through the
+// public Capture seam. The fixture's family differs from the configured
+// profile, so the h2 shape assertion can tell the replayed capture from the
+// profile fallback.
+func seedProbeFixtureCapture(t *testing.T, shim mimicry.Shim, fixture string) *mimicry.Capture {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "mimicry", "testdata", fixture))
+	require.NoError(t, err)
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_, _ = client.Write(raw)
+		close(done)
+	}()
+	capture, err := shim.Capture(server)
+	_ = client.Close()
+	_ = server.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture writer did not return")
+	}
+	require.NoError(t, err)
+	require.Equal(t, mimicry.VerdictReplayable, capture.Verdict)
+	return capture
+}
+
+// plaintextRecorder records what the origin's h2 server reads after TLS
+// termination, so a test can inspect the client's SETTINGS frame.
+type plaintextRecorder struct {
+	net.Conn
+
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *plaintextRecorder) Read(p []byte) (int, error) {
+	read, err := c.Conn.Read(p)
+	if read > 0 {
+		c.mu.Lock()
+		_, _ = c.buf.Write(p[:read])
+		c.mu.Unlock()
+	}
+	return read, err
+}
+
+func (c *plaintextRecorder) snapshot() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.buf.Bytes())
+}
+
+// h2Settings is one parsed client SETTINGS frame or the parse failure. It is
+// built on the origin's serving goroutine, so it carries the error instead of
+// calling testing helpers there.
+type h2Settings struct {
+	values map[http2.SettingID]uint32
+	err    error
+}
+
+// parseH2ClientSettings parses the first frame after the HTTP/2 client preface:
+// the client SETTINGS that carry the family shape.
+func parseH2ClientSettings(raw []byte) h2Settings {
+	const (
+		frameHeaderLen = 9
+		settingLen     = 6
+	)
+	prefaceLen := len(http2.ClientPreface)
+	if len(raw) < prefaceLen+frameHeaderLen {
+		return h2Settings{err: fmt.Errorf(
+			"recorded %d bytes, want at least %d", len(raw), prefaceLen+frameHeaderLen)}
+	}
+	if string(raw[:prefaceLen]) != http2.ClientPreface {
+		return h2Settings{err: fmt.Errorf("unexpected client preface %q", raw[:prefaceLen])}
+	}
+	head := raw[prefaceLen:]
+	length := int(head[0])<<16 | int(head[1])<<8 | int(head[2])
+	if http2.FrameType(head[3]) != http2.FrameSettings {
+		return h2Settings{err: fmt.Errorf("first frame type %d, want SETTINGS", head[3])}
+	}
+	payload := head[frameHeaderLen:]
+	if length > len(payload) {
+		return h2Settings{err: fmt.Errorf(
+			"SETTINGS length %d exceeds the recorded %d", length, len(payload))}
+	}
+	if length%settingLen != 0 {
+		return h2Settings{err: fmt.Errorf("SETTINGS length %d is not a multiple of %d", length, settingLen)}
+	}
+	values := make(map[http2.SettingID]uint32, length/settingLen)
+	for offset := 0; offset < length; offset += settingLen {
+		entry := payload[offset : offset+settingLen]
+		id := http2.SettingID(uint16(entry[0])<<8 | uint16(entry[1]))
+		values[id] = uint32(entry[2])<<24 | uint32(entry[3])<<16 | uint32(entry[4])<<8 | uint32(entry[5])
+	}
+	return h2Settings{values: values}
+}
+
+// closeTrackingConn records whether the probe closed its inbound connection.
+type closeTrackingConn struct {
+	net.Conn
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *closeTrackingConn) wasClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
