@@ -451,6 +451,9 @@ func (e *Engine) nextStateLocked(
 		state.plan = previousState.plan
 		state.attempt = previousState.attempt
 		state.planGen = previousState.planGen
+		// R55: the cooling start survives a snapshot publish so a later
+		// node_returned measures the real cooling duration.
+		state.coolingAt = previousState.coolingAt
 	}
 	return state
 }
@@ -484,6 +487,10 @@ func (e *Engine) restorePersistedLocked(key string, now time.Time) (nodeState, b
 		status:  nodeCooling,
 		plan:    ReturnPlan{Policy: policy, Action: ReturnCool, Due: due},
 		planGen: e.planSeq,
+		// R55: a deadline restored from the state file measures cooling from
+		// the restart (the earliest instant this process observed it cooling);
+		// the pre-restart duration is unknowable and deliberately not guessed.
+		coolingAt: now,
 	}, true
 }
 

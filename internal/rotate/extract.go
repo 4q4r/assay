@@ -300,6 +300,8 @@ func parseUnixValue(value string) (time.Time, error) {
 // isExtractFailureReason reports whether a plan reason names an extraction
 // failure (§6.5.5). Every such plan is counted and logged regardless of the
 // resulting action, including the fallback and trigger release paths.
+// extractReasonAwaiting is deliberately excluded (R54): it marks the normal
+// from=request extract plan issued on a clean release, not a failure.
 func isExtractFailureReason(reason string) bool {
 	switch reason {
 	case extractReasonMissingHeader,
@@ -308,8 +310,7 @@ func isExtractFailureReason(reason string) bool {
 		extractReasonMissingValue,
 		extractReasonUnparsable,
 		extractReasonClockSkew,
-		extractReasonRequestError,
-		extractReasonAwaiting:
+		extractReasonRequestError:
 		return true
 	default:
 		return false

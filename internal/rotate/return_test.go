@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1111,6 +1114,80 @@ func TestExtractFailLoggedOnTrigger(t *testing.T) {
 	assert.Equal(t, nodeRemoved, state.status)
 }
 
+// TestAwaitingPlanIsNotExtractFailure pins R54: issuing the configured
+// from=request extract request is the normal plan, not an extraction failure.
+// A clean release leaves the counter at zero and logs no extract_fail line; a
+// real failure afterwards is then counted exactly once, not twice.
+func TestAwaitingPlanIsNotExtractFailure(t *testing.T) {
+	clock := newFakeClock()
+	var calls atomic.Int32
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots: 2, ProbeMaxParallel: 1,
+		PoolReturn: "provider",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			{
+				Name: "provider", Kind: "extract", From: "request",
+				Extract: &config.ExtractPolicyConfig{
+					Source: "header", Name: "X-Ratelimit-Reset",
+					Format: "unix", Scope: "node",
+				},
+				Request: &config.ProbeRequestConfig{
+					URL: "http://provider.test/quota", Timeout: dur(time.Second),
+				},
+			},
+		},
+	})
+	engine.probeDo = func(context.Context, *Slot, ProbeRequest) (ProbeResult, error) {
+		if calls.Add(1) == 1 {
+			return ProbeResult{
+				Status: http.StatusOK,
+				Headers: http.Header{"X-Ratelimit-Reset": {
+					strconv.FormatInt(clock.Now().Add(10*time.Second).Unix(), 10),
+				}},
+			}, nil
+		}
+		return ProbeResult{Status: http.StatusOK}, nil
+	}
+	engine.Update(engineSelection(engineNode("pool-test-01", "key-a", 10)), nil, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go engine.Run(ctx)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+
+	due := clock.Now().Add(10 * time.Second)
+	require.Eventually(t, func() bool {
+		state, ok := stateOf(t, engine, "key-a")
+		return ok && state.status == nodeCooling && state.plan.Due.Equal(due)
+	}, 2*time.Second, 5*time.Millisecond, "the successful extract response is applied")
+
+	assert.Equal(t, uint64(0), engine.counters.ExtractFailures.Load(),
+		"issuing the extract request is not an extraction failure")
+	assert.NotContains(t, logs.String(), "event=extract_fail")
+
+	require.Eventually(t, func() bool { return clock.timersCreated() >= 1 },
+		2*time.Second, 5*time.Millisecond, "the extract deadline is armed")
+	clock.Advance(10 * time.Second)
+	require.Eventually(t, func() bool {
+		state, ok := stateOf(t, engine, "key-a")
+		return ok && state.status == nodeAvailable
+	}, 2*time.Second, 5*time.Millisecond, "the successful extract returns the node")
+
+	// A real extraction failure afterwards is counted exactly once.
+	slot = engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+	require.Eventually(t, func() bool {
+		return engine.counters.ExtractFailures.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond, "the real failure is counted")
+	assert.Equal(t, uint64(1), engine.counters.ExtractFailures.Load())
+	assert.Equal(t, 1, strings.Count(logs.String(), "event=extract_fail"),
+		"one failing attempt yields exactly one failure event")
+	assert.Contains(t, logs.String(),
+		"event=extract_fail node=pool-test-01 policy=provider reason=missing_header")
+}
+
 // TestExtractFailLoggedOnChainStep pins R48 for a chain step: a failed extract
 // step is counted and logged before the chain's on_failure branch runs.
 func TestExtractFailLoggedOnChainStep(t *testing.T) {
@@ -1178,6 +1255,39 @@ func TestPoolExhaustedLoggedOnAcquire(t *testing.T) {
 	assert.Contains(t, logs.String(), "next_return=-")
 }
 
+// TestPoolExhaustedLoggedOnFreeSlotExhaustion pins R56: the free-slot timeout
+// path logs the ring counts even though the pick path never ran, so it reports
+// the still-available node the pick path would have taken.
+func TestPoolExhaustedLoggedOnFreeSlotExhaustion(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots:      1,
+		PoolReturn: "short",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			fixedConfig("short", 30*time.Second, 0),
+		},
+	})
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	held := engineAcquire(t, engine, "session-0")
+	require.NotNil(t, held)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := engine.Acquire(context.Background(), "session-1")
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return clock.timersCreated() >= 1 },
+		2*time.Second, 5*time.Millisecond, "the free-slot wait is armed")
+	clock.Advance(time.Second)
+
+	require.ErrorIs(t, <-done, ErrExhausted)
+	assert.Contains(t, logs.String(),
+		"event=pool_exhausted available=1 in_use=1 cooling=0",
+		"the free-slot path sees the available node the pick path never reached")
+	assert.Contains(t, logs.String(), "next_return=-")
+}
+
 // TestPoolExhaustedLoggedOnRotate pins R46 site (b): a Rotate that cannot pick
 // the next node logs the same §6.5.8 exhaustion line.
 func TestPoolExhaustedLoggedOnRotate(t *testing.T) {
@@ -1220,6 +1330,10 @@ func TestNodeReturnedLogsCooledMs(t *testing.T) {
 	engine.Release(slot)
 	require.Eventually(t, func() bool { return clock.timersCreated() >= 1 },
 		2*time.Second, 5*time.Millisecond, "the fixed deadline is armed")
+
+	// R55: a snapshot publish while the node cools must not erase the cooling
+	// start, so the later return still measures the whole cooling window.
+	engine.Update(twoNodeSelection(), nil, nil)
 
 	clock.Advance(5 * time.Second)
 	require.Eventually(t, func() bool {
