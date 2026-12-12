@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -54,10 +55,16 @@ func TestStateFileRoundTrip(t *testing.T) {
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, fs.FileMode(stateFileMode), info.Mode().Perm(), "the state file is 0600")
 	dirInfo, err := os.Stat(dir)
 	require.NoError(t, err)
-	assert.Equal(t, fs.FileMode(stateDirMode), dirInfo.Mode().Perm())
+	// R60: Windows has no Unix permission bits — Go reports 0666/0777
+	// regardless of the mode passed to OpenFile/MkdirAll/Chmod — so the
+	// 0600/0700 posture is only assertable on non-Windows hosts. Everything
+	// else in this test runs on every platform.
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, fs.FileMode(stateFileMode), info.Mode().Perm(), "the state file is 0600")
+		assert.Equal(t, fs.FileMode(stateDirMode), dirInfo.Mode().Perm())
+	}
 
 	leftovers, err := filepath.Glob(filepath.Join(dir, stateTempPattern))
 	require.NoError(t, err)
@@ -70,9 +77,11 @@ func TestStateFileRoundTrip(t *testing.T) {
 }
 
 // TestStateFileAtomicWrite pins temp+rename: a failed write leaves the
-// previous file intact and no partial file behind.
+// previous file intact and no partial file behind. POSIX makes the directory
+// read-only; Windows makes the destination file read-only, which fails the
+// replacing rename with access denied — the same failure condition (R61).
 func TestStateFileAtomicWrite(t *testing.T) {
-	if os.Geteuid() == 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("root bypasses directory permissions")
 	}
 	clock := newFakeClock()
@@ -84,9 +93,17 @@ func TestStateFileAtomicWrite(t *testing.T) {
 	current.Nodes = []stateNode{{Key: "key-a", DueAt: clock.Now().Add(time.Minute), Policy: "short"}}
 	require.NoError(t, file.Flush(clock.Now()))
 
-	require.NoError(t, os.Chmod(dir, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	require.Error(t, file.Flush(clock.Now()), "a read-only directory cannot be written")
+	if runtime.GOOS == "windows" {
+		// Windows ignores directory permission bits for write access (a
+		// read-only directory stays writable), so block the rename through a
+		// read-only destination file instead and restore the mode afterwards.
+		require.NoError(t, os.Chmod(path, 0o444))
+		t.Cleanup(func() { _ = os.Chmod(path, stateFileMode) })
+	} else {
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+	require.Error(t, file.Flush(clock.Now()), "an unwritable destination fails the atomic write")
 
 	loaded, err := Load(path)
 	require.NoError(t, err)
