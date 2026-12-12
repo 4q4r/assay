@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -228,4 +229,86 @@ func TestSynctestTimers(t *testing.T) {
 			t.Fatal("Run did not return after cancellation")
 		}
 	})
+}
+
+// advanceOnArmClock wraps the deterministic fake clock: the first timer arm
+// advances the clock by advance before the timer is created, reproducing a
+// clock jump inside the scheduler's read-then-arm window. Later arms are plain.
+type advanceOnArmClock struct {
+	*fakeClock
+
+	advance time.Duration
+	once    sync.Once
+}
+
+//nolint:ireturn // the Clock interface requires returning the Timer seam type.
+func (c *advanceOnArmClock) NewTimer(after time.Duration) Timer {
+	c.once.Do(func() { c.Advance(c.advance) })
+	return c.fakeClock.NewTimer(after)
+}
+
+// TestSchedulerRearmsWhenClockAdvancesDuringArm pins the arm-time race: the
+// clock can jump between the scheduler's delay read and the timer creation, so
+// the timer is armed from a later instant than the delay was measured at and
+// would sleep past the entry's deadline. The scheduler must re-read the clock
+// after arming, drop the stale timer and process the already-due entry without
+// waiting for another clock advance.
+func TestSchedulerRearmsWhenClockAdvancesDuringArm(t *testing.T) {
+	base := newFakeClock()
+	clock := &advanceOnArmClock{fakeClock: base, advance: 30 * time.Second}
+	engine := policyConfigEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, &engineFakeCore{},
+		EngineConfig{
+			Slots:      1,
+			PoolReturn: "short",
+			ReturnPolicies: []config.ReturnPolicyConfig{
+				fixedConfig("short", 30*time.Second, 0),
+			},
+		})
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+
+	state, ok := stateOf(t, engine, "key-a")
+	require.True(t, ok)
+	require.Equal(t, nodeCooling, state.status)
+	require.Equal(t, base.Now().Add(30*time.Second), state.plan.Due)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	// Release notified the scheduler before the loop was running. Drain the
+	// buffered wake so the first pass arms the timer, mirroring a release that
+	// wakes a parked loop: the wake is consumed before the arm, leaving none to
+	// re-evaluate the arm.
+	select {
+	case <-engine.scheduler.wake:
+	default:
+		t.Fatal("the release left no buffered wake")
+	}
+
+	go func() {
+		defer close(done)
+		engine.scheduler.run(ctx)
+	}()
+
+	// The racing arm jumps the clock from the delay-read instant to the entry's
+	// deadline; no further Advance follows. A scheduler that keeps the armed
+	// timer sleeps for another 30s and never returns the node.
+	require.Eventually(t, func() bool {
+		current, ok := stateOf(t, engine, "key-a")
+		return ok && current.status == nodeAvailable
+	}, 2*time.Second, 5*time.Millisecond,
+		"the scheduler slept past the entry's deadline after the clock advanced during arming")
+
+	// The stale timer was dropped, not left to fire: the racing arm is the only
+	// timer the scheduler ever created.
+	assert.Equal(t, 1, base.timersCreated())
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the scheduler goroutine did not return")
+	}
 }
