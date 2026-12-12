@@ -94,6 +94,17 @@ func newMITMHarness(
 // proxy minted. next is the exact ALPN list the client offers.
 func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
 	t.Helper()
+	tlsConn, _ := h.dialMITMTimed(t, next)
+	return tlsConn
+}
+
+// dialMITMTimed dials the intercepted session and also reports when the proxy
+// acknowledged the CONNECT. The configured max_session_age is absolute from the
+// session start, which sits immediately before that acknowledgement (§12.3), so
+// age assertions anchor there: the leaf minting and the client TLS handshake
+// that follow the acknowledgement both run inside the cap window.
+func (h *mitmHarness) dialMITMTimed(t *testing.T, next []string) (*tls.Conn, time.Time) {
+	t.Helper()
 	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", h.addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = raw.Close() })
@@ -104,6 +115,7 @@ func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
 	br := bufio.NewReader(raw)
 	_, status := readResponseHeadOnly(t, br)
 	require.Equal(t, http.StatusOK, status)
+	connectAt := time.Now()
 
 	tlsConn := tls.Client(raw, &tls.Config{
 		RootCAs:    h.proxyRoots,
@@ -113,7 +125,7 @@ func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
 	})
 	require.NoError(t, tlsConn.HandshakeContext(context.Background()))
 	t.Cleanup(func() { _ = tlsConn.Close() })
-	return tlsConn
+	return tlsConn, connectAt
 }
 
 func (h *mitmHarness) dialRaw(t *testing.T, target string) (net.Conn, *bufio.Reader) {
@@ -1264,7 +1276,7 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 	cfg := testProxyConfig()
 	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
-	tlsConn := harness.dialMITM(t, []string{"h2"})
+	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
 
 	start := time.Now()
@@ -1291,7 +1303,11 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 	}
 	require.Error(t, cutErr, "max_session_age never cut the h2 session")
 	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond, "the cap is not an early abort")
+	// The cap is absolute from the session start, so it must be aged from the
+	// CONNECT acknowledgement: the leaf minting and the client TLS handshake
+	// run inside the cap window and would otherwise shrink the measured age by
+	// up to a few hundred milliseconds under load.
+	assert.GreaterOrEqual(t, time.Since(connectAt), 150*time.Millisecond, "the cap is not an early abort")
 }
 
 // TestMITMSessionMaxAgeUpgradeRelay pins R65/§12.3 for the 101 path: the relay
