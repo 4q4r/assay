@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"assay/internal/config"
@@ -52,6 +51,10 @@ const (
 // errControlAlreadyLive refuses startup when another daemon owns the socket.
 var errControlAlreadyLive = errors.New(
 	"rotate: control socket is owned by a live daemon")
+
+// errControlClosed refuses a Start that races a Close: the server is already
+// shut down and the freshly bound listener is discarded.
+var errControlClosed = errors.New("rotate: control server is closed")
 
 // errControlOversized marks a control request beyond the 4 KiB contract.
 var errControlOversized = errors.New("rotate: control request is oversized")
@@ -131,6 +134,21 @@ func (c *ControlServer) Start(ctx context.Context) error {
 		return err
 	}
 	c.listenMu.Lock()
+	if c.draining.Load() {
+		// Close raced this Start and already consumed the close latch.
+		// Production calls Start then Close sequentially; this recheck only
+		// closes the window where Close lands while Start is binding, so the
+		// listener can never outlive the closed server.
+		c.listener = nil
+		c.owned = false
+		c.listenMu.Unlock()
+		_ = listener.Close()
+		if removeErr := os.Remove(c.socket); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			return fmt.Errorf("%w: remove control socket %s: %w",
+				errControlClosed, c.socket, removeErr)
+		}
+		return errControlClosed
+	}
 	c.listener = listener
 	c.owned = true
 	c.listenMu.Unlock()
@@ -539,15 +557,6 @@ func resolveControlSocket(socket string) (string, error) {
 		return "", fmt.Errorf("rotate: control socket parent %s: %w", dir, err)
 	}
 	return expanded, nil
-}
-
-// isStaleSocketError reports whether a failed control-socket probe means the
-// path was left behind by a dead daemon and may be taken over (§12.2): the
-// connect attempt was refused, or the path vanished between inspection and
-// dial. Timeouts, permission errors and every other failure may belong to a
-// live owner and must never unlink the socket.
-func isStaleSocketError(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
 
 // listenControlSocket binds the socket: a stale socket is unlinked and taken

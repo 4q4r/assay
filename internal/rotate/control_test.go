@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -291,27 +289,20 @@ func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 	})
 }
 
-// TestIsStaleSocketError pins the unlink classification (§12.2): only a
-// refused connect or a vanished path marks the socket stale; a timeout or a
-// permission failure may belong to a live owner and must never unlink.
-func TestIsStaleSocketError(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "connection refused", err: syscall.ECONNREFUSED, want: true},
-		{name: "wrapped connection refused", err: fmt.Errorf("dial: %w", syscall.ECONNREFUSED), want: true},
-		{name: "path vanished", err: syscall.ENOENT, want: true},
-		{name: "deadline exceeded", err: os.ErrDeadlineExceeded, want: false},
-		{name: "connect timeout", err: syscall.ETIMEDOUT, want: false},
-		{name: "permission denied", err: syscall.EACCES, want: false},
-	}
-	for _, row := range tests {
-		t.Run(row.name, func(t *testing.T) {
-			assert.Equal(t, row.want, isStaleSocketError(row.err))
-		})
-	}
+// TestControlStartAfterCloseFails pins the Start/Close ordering: a server
+// closed before it ever started refuses to bind, reports the closed state and
+// leaves no socket behind.
+func TestControlStartAfterCloseFails(t *testing.T) {
+	cfg := controlTestConfig(t)
+	control, err := NewControlServer(nil, cfg, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = control.Close() })
+	require.NoError(t, control.Close())
+
+	err = control.Start(context.Background())
+	require.ErrorIs(t, err, errControlClosed)
+	_, statErr := os.Lstat(control.SocketPath())
+	assert.True(t, os.IsNotExist(statErr), "the discarded listener's socket is unlinked")
 }
 
 // TestControlCloseDoesNotUnlinkForeignSocket pins Close ownership: an instance
