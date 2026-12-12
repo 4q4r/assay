@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1669,9 +1670,10 @@ func TestMITMUpgradeMarkedOpaque(t *testing.T) {
 }
 
 // TestStreamGateSerializesRegistrationAndDrain pins the invariant the h2
-// handler depends on: a stream that arrives after the connection ended is
-// refused, and the drain waits for the streams already in flight. Neither
-// property can be expressed with a bare sync.WaitGroup, whose Add must not
+// handler depends on: the drain marks the gate closed before it waits, a
+// stream that arrives while the drain is running is refused instead of racing
+// its first Add against Wait, and a stream already in flight is still waited
+// for. A bare sync.WaitGroup cannot express any of this, because Add must not
 // happen concurrently with Wait.
 func TestStreamGateSerializesRegistrationAndDrain(t *testing.T) {
 	t.Run("refuses a stream after close", func(t *testing.T) {
@@ -1682,30 +1684,95 @@ func TestStreamGateSerializesRegistrationAndDrain(t *testing.T) {
 		assert.False(t, gate.begin(), "a stream arriving after the connection ended is refused")
 	})
 
-	t.Run("drain waits for in-flight streams", func(t *testing.T) {
+	t.Run("refuses a stream while the drain is running", func(t *testing.T) {
 		var gate streamGate
 		require.True(t, gate.begin())
 		release := make(chan struct{})
+		released := false
+		unblock := func() {
+			if !released {
+				released = true
+				close(release)
+			}
+		}
+		defer unblock()
+		finished := make(chan struct{})
 		go func() {
 			<-release
 			gate.done()
+			close(finished)
 		}()
 		drained := make(chan struct{})
 		go func() {
 			gate.closeAndWait()
 			close(drained)
 		}()
+		// The registered stream keeps the drain blocked. A gate that records
+		// its closed state only after Wait therefore admits every begin below,
+		// while one that records it before Wait refuses them. The refusal must
+		// be observed before the stream is released, otherwise the drain is
+		// not running any more.
+		time.Sleep(50 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for gate.begin() {
+			gate.done()
+			if time.Now().After(deadline) {
+				t.Fatal("registration admitted while the drain was already running")
+			}
+			runtime.Gosched()
+		}
+		// The registered stream is still in flight, so the drain cannot have
+		// returned yet; a gate that only marks itself closed without waiting
+		// would break the h2 session accounting the same way.
 		select {
 		case <-drained:
 			t.Fatal("closeAndWait returned while a stream was in flight")
 		case <-time.After(50 * time.Millisecond):
 		}
-		close(release)
+		unblock()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the in-flight stream did not finish")
+		}
 		select {
 		case <-drained:
 		case <-time.After(5 * time.Second):
-			t.Fatal("closeAndWait did not return after the last stream finished")
+			t.Fatal("the drain did not return after the last stream finished")
 		}
-		assert.False(t, gate.begin())
+	})
+
+	t.Run("registration never races the drain", func(_ *testing.T) {
+		// The race detector, not a wall-clock assertion, is what fails here: a
+		// gate that admits a stream without ordering its first Add before Wait
+		// is reported by -race as soon as both land in the same run. Every
+		// round starts from a zero counter, where that ordering is required.
+		const rounds = 2000
+		for range rounds {
+			var gate streamGate
+			start := make(chan struct{})
+			registered := make(chan struct{})
+			release := make(chan struct{})
+			drained := make(chan struct{})
+			go func() {
+				<-start
+				ok := gate.begin()
+				close(registered)
+				if ok {
+					<-release
+					gate.done()
+				}
+			}()
+			go func() {
+				<-start
+				gate.closeAndWait()
+				close(drained)
+			}()
+			close(start)
+			<-registered
+			runtime.Gosched()
+			close(release)
+			<-drained
+		}
 	})
 }
