@@ -1242,7 +1242,7 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	cfg := testProxyConfig()
 	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
-	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"http/1.1"})
 	br := bufio.NewReader(tlsConn)
 
 	start := time.Now()
@@ -1262,7 +1262,11 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	}
 	require.False(t, cutAt.IsZero(), "max_session_age never cut the h1.1 session")
 	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.GreaterOrEqual(t, cutAt.Sub(start), 150*time.Millisecond, "the cap is not an early abort")
+	// The cap is absolute from the session start, so it must be aged from the
+	// CONNECT acknowledgement: the leaf minting and the client TLS handshake
+	// run inside the cap window and would otherwise shrink the measured age by
+	// up to a few hundred milliseconds under load.
+	assert.GreaterOrEqual(t, cutAt.Sub(connectAt), 150*time.Millisecond, "the cap is not an early abort")
 }
 
 // TestMITMSessionMaxAgeH2Steady pins R65/§12.3 for h2: the absolute cap ends
