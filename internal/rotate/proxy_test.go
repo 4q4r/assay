@@ -659,6 +659,24 @@ func TestProxyChunkSizeNearMaxInt64Rejected(t *testing.T) {
 	_, requestStatus, _ := readResponse(t, requestHarness.clientBR)
 	require.Equal(t, http.StatusBadRequest, requestStatus,
 		"an overflowing chunk size on the request leg is a 400")
+
+	// R45: an over-long client chunk line is client framing too, so the request
+	// leg answers 400 rather than the generic 502 transport classification.
+	// The response-leg 502 above is untouched: runAttempt checks the head
+	// overflow before the generic framing branch.
+	overLongHarness := newProxyHarness(t, cfg, nil, nil, &fakeUpstream{}, ServerOptions{})
+	go func() {
+		_ = overLongHarness.client.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(overLongHarness.client,
+			"POST http://example.com/long HTTP/1.1\r\nHost: example.com\r\n"+
+				"Transfer-Encoding: chunked\r\n\r\n"+strings.Repeat("1", 20_000)+"\r\nZ")
+	}()
+	_ = overLongHarness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, overLongStatus, _ := readResponse(t, overLongHarness.clientBR)
+	require.Equal(t, http.StatusBadRequest, overLongStatus,
+		"an over-long client chunk line is client framing (400), not a 502")
+	assert.NotContains(t, overLongHarness.logs.String(), "event=rotation_transport_error",
+		"an over-long chunk line is not a transport failure")
 }
 
 // TestProxyTrickleBodySurvivesHandshakeTimeout pins F3/R35: handshake_timeout

@@ -1069,10 +1069,14 @@ func (s *Server) logTransportError(hostport string) {
 
 // isFramingProtocolError reports a malformed peer head or body framing
 // (including conflicting Content-Length duplicates): a 400 on the request leg,
-// a 502 on the response leg, never a transport failure.
+// a 502 on the response leg, never a transport failure. errHeadTooLarge belongs
+// here for over-long client chunk lines; an over-long upstream response head is
+// still handled by the explicit branch in runAttempt before this check, so its
+// 502 answer is unchanged.
 func isFramingProtocolError(err error) bool {
 	for _, protocolErr := range []error{
 		errHeadBadLineEnding,
+		errHeadTooLarge,
 		errHeadLineTooLong,
 		errHeadTooManyFields,
 		errHeadObsFold,
