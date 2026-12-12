@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"testing"
@@ -20,7 +19,7 @@ import (
 // session bytes, carries only the handshake, and resolves to a stable cache
 // key across independent reads of the same hello.
 func TestCaptureBindsSession(t *testing.T) {
-	shim, _ := newReplayShim(Options{})
+	shim := newReplayShim(Options{})
 	raw := loadFixture(t, "safari.bin")
 
 	first, err := captureFromBytes(t, shim, raw)
@@ -53,7 +52,7 @@ func TestCaptureBindsSession(t *testing.T) {
 // TestCaptureStopsAtHelloEnd pins the bounded reader: it consumes exactly the
 // ClientHello and leaves every following byte untouched.
 func TestCaptureStopsAtHelloEnd(t *testing.T) {
-	shim, _ := newReplayShim(Options{})
+	shim := newReplayShim(Options{})
 	hello := loadFixture(t, "safari.bin")
 	tail := []byte("GET /after-hello HTTP/1.1\r\nHost: leftover\r\n\r\n")
 
@@ -85,7 +84,7 @@ func TestCaptureStopsAtHelloEnd(t *testing.T) {
 // TestCaptureNoApplicationDataRetained pins that the capture never retains
 // application bytes, even when they arrive in the same read as the hello.
 func TestCaptureNoApplicationDataRetained(t *testing.T) {
-	shim, _ := newReplayShim(Options{})
+	shim := newReplayShim(Options{})
 	hello := loadFixture(t, "chrome-replay.bin")
 	secret := []byte("Authorization: Bearer super-secret-token\r\n\r\n")
 
@@ -106,7 +105,7 @@ func TestCaptureNoApplicationDataRetained(t *testing.T) {
 // TestCaptureCap64KiB pins the 64 KiB bound: a preface that never completes a
 // ClientHello is rejected instead of buffered without limit.
 func TestCaptureCap64KiB(t *testing.T) {
-	shim, _ := newReplayShim(Options{})
+	shim := newReplayShim(Options{})
 	// One handshake message claiming 65532 bytes; each record carries 16384
 	// bytes, so four records leave the message incomplete and the next record
 	// header would cross the cap.
@@ -121,7 +120,7 @@ func TestCaptureCap64KiB(t *testing.T) {
 	binary.BigEndian.PutUint16(record[3:5], uint16(len(payload)))
 	copy(record[5:], payload)
 
-	var stream []byte
+	stream := make([]byte, 0, len(record)*6)
 	for range 6 {
 		stream = append(stream, record...)
 	}
@@ -134,7 +133,7 @@ func TestCaptureCap64KiB(t *testing.T) {
 	_ = client.Close()
 	_ = server.Close()
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrCaptureTooLarge), "got %v", err)
+	require.ErrorIs(t, err, ErrCaptureTooLarge)
 	assert.Equal(t, ClassCapture, ClassOf(err))
 	assert.Nil(t, capture)
 }
@@ -182,7 +181,7 @@ func TestECHPSKNonParseableStaysOpaque(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			shim, _ := newReplayShim(Options{})
+			shim := newReplayShim(Options{})
 			capture, err := captureFromBytes(t, shim, tc.raw)
 			require.NoError(t, err)
 			assert.Equal(t, tc.verdict, capture.Verdict)
@@ -196,7 +195,7 @@ func TestECHPSKNonParseableStaysOpaque(t *testing.T) {
 			defer func() { _ = peer.Close() }()
 			_, replayErr := shim.ReplayDial(context.Background(), capture, "localhost:443", tunnel)
 			require.Error(t, replayErr, "the replay layer refuses the hello")
-			assert.True(t, errors.Is(replayErr, ErrNotReplayable))
+			require.ErrorIs(t, replayErr, ErrNotReplayable)
 			assert.Equal(t, ClassPolicy, ClassOf(replayErr))
 		})
 	}
@@ -208,7 +207,7 @@ func TestECHPSKNonParseableStaysOpaque(t *testing.T) {
 func TestCaptureUnknownExtensionDropped(t *testing.T) {
 	raw := insertExtension(t, loadFixture(t, "safari.bin"), 0x1234, []byte{0xde, 0xad, 0xbe, 0xef})
 
-	shim, _ := newReplayShim(Options{Enabled: true})
+	shim := newReplayShim(Options{Enabled: true})
 	counters := &testCounters{}
 	shim.opts.Counters = counters
 	capture, err := captureFromBytes(t, shim, raw)
@@ -218,7 +217,7 @@ func TestCaptureUnknownExtensionDropped(t *testing.T) {
 	assert.Equal(t, 1, counters.unknownDrops(), "the dropped extension is counted")
 
 	sink := &testSink{}
-	blunt, _ := newReplayShim(Options{Enabled: true, BluntMimicry: true})
+	blunt := newReplayShim(Options{Enabled: true, BluntMimicry: true})
 	blunt.opts.Logf = sink.logf
 	bluntCounters := &testCounters{}
 	blunt.opts.Counters = bluntCounters
@@ -324,7 +323,7 @@ func TestFixtureShape(t *testing.T) {
 	} {
 		raw := loadFixture(t, name)
 		require.Equal(t, byte(recordTypeHandshake), raw[0], name)
-		assert.Equal(t, int(binary.BigEndian.Uint16(raw[3:5]))+5, len(raw), name)
+		assert.Len(t, raw, int(binary.BigEndian.Uint16(raw[3:5]))+5, name)
 		require.Greater(t, len(raw), 4, name)
 		assert.Equal(t, byte(handshakeTypeHello), raw[5], name)
 	}

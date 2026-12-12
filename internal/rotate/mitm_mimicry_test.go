@@ -38,6 +38,7 @@ func mimicryConfig(t *testing.T, h2 bool, policy string) config.RotateConfig {
 // stay the real client hello; only the unit-tested classification is pinned.
 type familyShim struct {
 	mimicry.Shim
+
 	family string
 }
 
@@ -55,6 +56,7 @@ func (s *familyShim) Capture(conn net.Conn) (*mimicry.Capture, error) {
 // client's own, only the classification the policy reads is pinned.
 type verdictShim struct {
 	mimicry.Shim
+
 	verdict string
 }
 
@@ -70,9 +72,11 @@ func (s *verdictShim) Capture(conn net.Conn) (*mimicry.Capture, error) {
 // h2Spy counts shaped h2 attempts without changing behaviour.
 type h2Spy struct {
 	mimicry.Shim
+
 	calls atomic.Int64
 }
 
+//nolint:ireturn // the spy forwards the H2Client contract unchanged.
 func (s *h2Spy) H2Client(capture *mimicry.Capture) (mimicry.H2Client, error) {
 	s.calls.Add(1)
 	return s.Shim.H2Client(capture)
@@ -81,6 +85,7 @@ func (s *h2Spy) H2Client(capture *mimicry.Capture) (mimicry.H2Client, error) {
 // replayRecorder records every capture and every replay request.
 type replayRecorder struct {
 	mimicry.Shim
+
 	mu       sync.Mutex
 	captures int
 	replays  []*mimicry.Capture
@@ -114,6 +119,7 @@ func (r *replayRecorder) ReplayDial(
 // client that pipelines CONNECT and ClientHello (R70).
 type pipelinedTLSConn struct {
 	net.Conn
+
 	preface   []byte
 	writeOnce sync.Once
 	writeErr  error
@@ -263,7 +269,9 @@ func TestSessionCapCancelsOriginStall(t *testing.T) {
 	// verified, before the request is read: either a classified 502 or a cut
 	// connection is correct. The stall itself must end at the cap, not at the
 	// 30 s handshake_timeout.
-	_, _, _ = readRawHead(bufio.NewReader(tlsConn))
+	if _, _, readErr := readRawHead(bufio.NewReader(tlsConn)); readErr != nil {
+		t.Logf("raw head read ended: %v", readErr)
+	}
 	elapsed := time.Since(start)
 
 	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "the stall lasted until the session cap")

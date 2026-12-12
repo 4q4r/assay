@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -33,9 +32,11 @@ type shapedOrigin struct {
 // connectShaped starts the shaped client over a loopback pair. The origin half
 // consumes the preface and the shaped control frames, answers with its own
 // SETTINGS and returns once the client handshake completes.
+//
+//nolint:ireturn // the test drives the H2Conn contract, not the private shaper.
 func connectShaped(t *testing.T, shape h2Shape) (H2Conn, *shapedOrigin) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 
@@ -47,7 +48,7 @@ func connectShaped(t *testing.T, shape h2Shape) (H2Conn, *shapedOrigin) {
 		}
 	}()
 
-	clientRaw, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	clientRaw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", listener.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = clientRaw.Close() })
 
@@ -178,7 +179,7 @@ func (o *shapedOrigin) writeReply(t *testing.T, streamID uint32, status int, bod
 // settingsList flattens a SETTINGS frame preserving wire order.
 func settingsList(frame *http2.SettingsFrame) []http2.Setting {
 	settings := make([]http2.Setting, 0, frame.NumSettings())
-	for index := 0; index < frame.NumSettings(); index++ {
+	for index := range frame.NumSettings() {
 		settings = append(settings, frame.Setting(index))
 	}
 	return settings
@@ -259,7 +260,7 @@ func TestH2SettingsGolden(t *testing.T) {
 	// A family outside the subset is refused, never guessed.
 	_, err := h2ShapeFor("opera")
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrH2OutOfSubset))
+	require.ErrorIs(t, err, ErrH2OutOfSubset)
 	assert.Equal(t, ClassH2, ClassOf(err))
 }
 
@@ -414,7 +415,7 @@ func TestH2OutOfSubsetFailsLoud(t *testing.T) {
 		}))
 		result := awaitTrip(t, done)
 		require.Error(t, result.err)
-		assert.True(t, errors.Is(result.err, ErrH2OutOfSubset))
+		require.ErrorIs(t, result.err, ErrH2OutOfSubset)
 		assert.Equal(t, ClassH2, ClassOf(result.err))
 	})
 
@@ -427,7 +428,7 @@ func TestH2OutOfSubsetFailsLoud(t *testing.T) {
 		require.NoError(t, origin.framer.WriteRSTStream(head.streamID+2, http2.ErrCodeCancel))
 		result := awaitTrip(t, done)
 		require.Error(t, result.err)
-		assert.True(t, errors.Is(result.err, ErrH2OutOfSubset))
+		require.ErrorIs(t, result.err, ErrH2OutOfSubset)
 		assert.Equal(t, ClassH2, ClassOf(result.err))
 	})
 
@@ -435,7 +436,7 @@ func TestH2OutOfSubsetFailsLoud(t *testing.T) {
 		shim := New(true)
 		_, err := shim.H2Client(&Capture{Verdict: VerdictReplayable, Family: "opera"})
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, ErrH2OutOfSubset))
+		require.ErrorIs(t, err, ErrH2OutOfSubset)
 		assert.Equal(t, ClassH2, ClassOf(err))
 	})
 

@@ -77,11 +77,6 @@ func (i *interceptor) MimicryPassthrough(reason string) { i.mimicryPassthrough.A
 // MimicryUnknownExtensionDropped implements mimicry.Counters.
 func (i *interceptor) MimicryUnknownExtensionDropped() { i.mimicryUnknownDrops.Add(1) }
 
-// mimicryPassthroughCount reads the labelled counter (status surface and tests).
-func (i *interceptor) mimicryPassthroughCount(reason string) uint64 {
-	return i.mimicryPassthrough.Load(reason)
-}
-
 // newInterceptor loads or creates the CA and records a failure instead of
 // panicking: a broken CA is answered loudly on every intercepted CONNECT.
 func newInterceptor(cfg config.RotateConfig, caDir string, originRoots *x509.CertPool) *interceptor {
@@ -340,40 +335,9 @@ func (s *Server) handleIntercept(
 	// R70: bytes buffered past the CONNECT head are the ClientHello, not an
 	// error. The capture reads through the buffered reader and the same bytes
 	// are fed back to tls.Server verbatim.
-	tlsSource := net.Conn(client)
-	if clientBR != nil {
-		tlsSource = &bufferedReaderConn{Conn: client, src: clientBR}
-	}
-	if s.mimicry != nil && s.cfg.Mimicry.Enabled {
-		capture, captureErr := s.mimicry.Capture(tlsSource)
-		if captureErr != nil {
-			s.logf("event=mimicry_capture_failed host=%s err=%v\n", host, captureErr)
-			_ = tunnel.Close()
-			return
-		}
-		action, _ := mimicry.Decide(capture, s.cfg.Mimicry.OnReplayFailure,
-			s.cfg.Mimicry.Profile != "")
-		session.replay = &sessionReplay{
-			shim:       s.mimicry,
-			capture:    capture,
-			action:     action,
-			policy:     s.cfg.Mimicry.OnReplayFailure,
-			profileSet: s.cfg.Mimicry.Profile != "",
-		}
-		if action == mimicry.ActionPassthrough {
-			// Byte-exact P0 fallback (§15.5 step 0): nothing beyond 200 has
-			// been sent to the client, so relaying the captured bytes into the
-			// open tunnel is exact rather than a downgrade.
-			s.logf("event=mimicry_passthrough reason=%s host=%s\n", capture.Verdict, host)
-			if s.mitm != nil {
-				s.mitm.MimicryPassthrough(capture.Verdict)
-			}
-			s.relayMimicryPassthrough(ctx, client, clientBR, capture, tunnel, sessionStart)
-			return
-		}
-		// Replay/profile continue to the client handshake and fail at the
-		// origin seam where the answer is a classified 502.
-		tlsSource = &prefixConn{Conn: tlsSource, prefix: capture.Raw}
+	tlsSource, proceed := s.captureHandoff(ctx, client, clientBR, tunnel, session, host, sessionStart)
+	if !proceed {
+		return
 	}
 	var offered []string
 	// The leaf follows the client's SNI, not the CONNECT host: a CONNECT to an
@@ -384,12 +348,7 @@ func (s *Server) handleIntercept(
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{alpnH2, alpnHTTP11},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			offered = append([]string(nil), hello.SupportedProtos...)
-			name := strings.TrimSpace(hello.ServerName)
-			if name == "" {
-				name = host
-			}
-			leaf, leafErr := s.mitm.leafFor(name)
+			leaf, leafErr := s.leafForClient(host, &offered, hello)
 			if leafErr != nil {
 				return nil, leafErr
 			}
@@ -432,11 +391,75 @@ func (s *Server) handleIntercept(
 	s.serveMITMH1(sessionCtx, clientTLS, tlsBR, hostport, offered, session, sessionStart)
 }
 
+// leafForClient resolves the leaf for the name the client verifies: its SNI,
+// or the CONNECT host when the ClientHello carries none (§10.2). It records
+// the ALPN list the client offered.
+func (s *Server) leafForClient(host string, offered *[]string, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	*offered = append([]string(nil), hello.SupportedProtos...)
+	name := strings.TrimSpace(hello.ServerName)
+	if name == "" {
+		name = host
+	}
+	return s.mitm.leafFor(name)
+}
+
+// captureHandoff applies R70 and §15.5 step 0: it consumes the buffered
+// ClientHello, decides the replay action, and either relays a non-replayable
+// session byte-exactly (proceed=false) or hands tls.Server a connection that
+// replays the captured bytes (proceed=true).
+func (s *Server) captureHandoff(
+	ctx context.Context,
+	client net.Conn,
+	clientBR *bufio.Reader,
+	tunnel net.Conn,
+	session *mitmSession,
+	host string,
+	sessionStart time.Time,
+) (net.Conn, bool) {
+	tlsSource := client
+	if clientBR != nil {
+		tlsSource = &bufferedReaderConn{Conn: client, src: clientBR}
+	}
+	if s.mimicry == nil || !s.cfg.Mimicry.Enabled {
+		return tlsSource, true
+	}
+	capture, captureErr := s.mimicry.Capture(tlsSource)
+	if captureErr != nil {
+		s.logf("event=mimicry_capture_failed host=%s err=%v\n", host, captureErr)
+		_ = tunnel.Close()
+		return nil, false
+	}
+	action, _ := mimicry.Decide(capture, s.cfg.Mimicry.OnReplayFailure,
+		s.cfg.Mimicry.Profile != "")
+	session.replay = &sessionReplay{
+		shim:       s.mimicry,
+		capture:    capture,
+		action:     action,
+		policy:     s.cfg.Mimicry.OnReplayFailure,
+		profileSet: s.cfg.Mimicry.Profile != "",
+	}
+	if action == mimicry.ActionPassthrough {
+		// Byte-exact P0 fallback (§15.5 step 0): nothing beyond 200 has been
+		// sent to the client, so relaying the captured bytes into the open
+		// tunnel is exact rather than a downgrade.
+		s.logf("event=mimicry_passthrough reason=%s host=%s\n", capture.Verdict, host)
+		if s.mitm != nil {
+			s.mitm.MimicryPassthrough(capture.Verdict)
+		}
+		s.relayMimicryPassthrough(ctx, client, clientBR, capture, tunnel, sessionStart)
+		return nil, false
+	}
+	// Replay/profile continue to the client handshake and fail at the origin
+	// seam where the answer is a classified 502.
+	return &prefixConn{Conn: tlsSource, prefix: capture.Raw}, true
+}
+
 // bufferedReaderConn serves bytes already buffered past the CONNECT head before
 // touching the socket (R70): a client that pipelines CONNECT and ClientHello
 // must not be dropped.
 type bufferedReaderConn struct {
 	net.Conn
+
 	src *bufio.Reader
 }
 
@@ -455,6 +478,7 @@ func (c *bufferedReaderConn) NetConn() net.Conn { return c.Conn }
 // bytes the client sent.
 type prefixConn struct {
 	net.Conn
+
 	prefix []byte
 }
 
@@ -490,6 +514,8 @@ func (r *sessionReplay) originDecision() (mimicry.Action, error) {
 		return r.action, nil
 	case mimicry.ActionPassthrough:
 		return mimicry.DecideAfterHandshake(r.capture, r.policy, r.profileSet)
+	case mimicry.ActionFail:
+		return mimicry.ActionFail, mimicry.FailError(r.capture, r.policy)
 	default:
 		return mimicry.ActionFail, mimicry.FailError(r.capture, r.policy)
 	}
@@ -863,7 +889,7 @@ func replayOriginTLSDial(
 	negotiated, ok := conn.(interface{ NegotiatedProtocol() string })
 	if !ok {
 		_ = conn.Close()
-		return nil, "", fmt.Errorf("rotate: replay connection does not expose ALPN")
+		return nil, "", errors.New("rotate: replay connection does not expose ALPN")
 	}
 	protocol := negotiated.NegotiatedProtocol()
 	if replay.capture != nil {

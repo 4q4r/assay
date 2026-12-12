@@ -26,7 +26,7 @@ func resolveProfile(name string) (Profile, error) {
 		return Profile{}, fmt.Errorf("mimicry: %s is empty; set one of %v", KeyProfile, profileNames)
 	}
 	var id utls.ClientHelloID
-	family := FamilyUnknown
+	var family string
 	switch name {
 	case "chrome":
 		id, family = utls.HelloChrome_Auto, FamilyChromium

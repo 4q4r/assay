@@ -101,7 +101,7 @@ func TestCheckNegotiatedALPNRule(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := CheckNegotiatedALPN(tc.captured, tc.negotiated)
 			require.Error(t, err)
-			assert.True(t, errors.Is(err, ErrALPNMismatch))
+			require.ErrorIs(t, err, ErrALPNMismatch)
 			assert.Equal(t, ClassALPN, ClassOf(err))
 		})
 	}
@@ -115,7 +115,7 @@ func TestReplayLateDegradesToFail(t *testing.T) {
 	action, err := DecideAfterHandshake(capture, "", false)
 	require.Error(t, err)
 	assert.Equal(t, ActionFail, action)
-	assert.True(t, errors.Is(err, ErrPassthroughLate))
+	require.ErrorIs(t, err, ErrPassthroughLate)
 	assert.Equal(t, ClassPolicy, ClassOf(err))
 	assert.Contains(t, err.Error(), "reason=late")
 
@@ -128,7 +128,7 @@ func TestReplayLateDegradesToFail(t *testing.T) {
 	// policy, which rotation maps to 502.
 	err = FailError(capture, PolicyFail)
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrNotReplayable))
+	require.ErrorIs(t, err, ErrNotReplayable)
 	assert.Equal(t, ClassPolicy, ClassOf(err))
 	assert.Contains(t, err.Error(), "verdict=psk policy=fail")
 }
@@ -173,13 +173,13 @@ func TestNomimicryGate(t *testing.T) {
 		assert.Empty(t, profile.Name)
 
 		_, captureErr := New(true).Capture(nil)
-		assert.True(t, errors.Is(captureErr, ErrUnsupported))
+		assert.ErrorIs(t, captureErr, ErrUnsupported)
 
 		_, replayErr := New(true).ReplayDial(context.Background(), nil, "localhost:443", nil)
-		assert.True(t, errors.Is(replayErr, ErrUnsupported))
+		assert.ErrorIs(t, replayErr, ErrUnsupported)
 
 		_, h2Err := New(true).H2Client(nil)
-		assert.True(t, errors.Is(h2Err, ErrUnsupported))
+		assert.ErrorIs(t, h2Err, ErrUnsupported)
 		return
 	}
 
@@ -191,5 +191,5 @@ func TestNomimicryGate(t *testing.T) {
 	// mimicry is enabled.
 	_, err = New(false).ResolveProfile("chrome")
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrUnsupported))
+	require.ErrorIs(t, err, ErrUnsupported)
 }

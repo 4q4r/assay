@@ -96,11 +96,13 @@ func h2ShapeFor(family string) (h2Shape, error) {
 // H2Client implements Shim.H2Client: it returns the origin-leg shaper for the
 // capture's family. A non-replayable capture has no family, so the configured
 // profile supplies it (the only case where a profile shapes h2 traffic).
+//
+//nolint:ireturn // Shim.H2Client is the package contract; the concrete shaper stays private.
 func (s *replayShim) H2Client(capture *Capture) (H2Client, error) {
 	if !s.opts.Enabled {
 		return nil, ErrUnsupported
 	}
-	family := FamilyUnknown
+	var family string
 	switch {
 	case capture != nil && capture.replayable():
 		family = capture.FamilyName()
@@ -129,6 +131,8 @@ type h2ShapedClient struct {
 
 // Connect performs the HTTP/2 client preface, emits the shaped SETTINGS and
 // initial WINDOW_UPDATE, and waits for the origin's SETTINGS.
+//
+//nolint:ireturn // H2Client.Connect returns the H2Conn contract; the concrete conn stays private.
 func (c *h2ShapedClient) Connect(conn net.Conn) (H2Conn, error) {
 	if conn == nil {
 		return nil, classified("h2", ClassH2, errors.New("nil origin connection"))
@@ -176,7 +180,6 @@ type h2Conn struct {
 	settingsSeen     bool
 	peerInitialWin   int64
 	connSendWindow   int64
-	streamSendWin    int64
 	nextStreamID     uint32
 	recvStreamBudget int64
 
@@ -218,7 +221,7 @@ func (c *h2Conn) handshake() error {
 	}
 	c.connSendWindow = h2DefaultWindow
 	for !c.settingsSeen {
-		if _, err := c.nextFrame(); err != nil {
+		if err := c.nextFrame(); err != nil {
 			return err
 		}
 	}
@@ -262,7 +265,7 @@ func (c *h2Conn) RoundTrip(ctx context.Context, request *H2Request) (*H2Response
 		}
 	}
 	for stream.response == nil {
-		if _, err := c.nextFrame(); err != nil {
+		if err := c.nextFrame(); err != nil {
 			return nil, err
 		}
 	}
@@ -326,28 +329,42 @@ func (c *h2Conn) fail(err error) error {
 func (c *h2Conn) writeHead(streamID uint32, request *H2Request, endStream bool) error {
 	c.encBuf.Reset()
 	for _, name := range c.shape.pseudoOrder {
-		value := ""
-		switch name {
-		case ":method":
-			value = request.Method
-		case ":authority":
-			value = request.Authority
-		case ":scheme":
-			value = request.Scheme
-		case ":path":
-			value = request.Path
-		}
-		if value == "" && name == ":scheme" {
-			value = "https"
-		}
-		if value == "" && name == ":path" {
-			value = "/"
-		}
-		if err := c.encoder.WriteField(hpack.HeaderField{Name: name, Value: value}); err != nil {
+		if err := c.encoder.WriteField(hpack.HeaderField{Name: name, Value: pseudoValue(name, request)}); err != nil {
 			return classified("h2", ClassH2, err)
 		}
 	}
-	for _, field := range request.Headers {
+	if err := c.writeRegular(request.Headers); err != nil {
+		return err
+	}
+	return c.writeHeaderBlock(streamID, c.encBuf.String(), endStream)
+}
+
+// pseudoValue derives one pseudo header from the request fields; scheme and
+// path carry their RFC 9113 defaults when the caller left them empty.
+func pseudoValue(name string, request *H2Request) string {
+	switch name {
+	case ":method":
+		return request.Method
+	case ":authority":
+		return request.Authority
+	case ":scheme":
+		if request.Scheme != "" {
+			return request.Scheme
+		}
+		return "https"
+	case ":path":
+		if request.Path != "" {
+			return request.Path
+		}
+		return "/"
+	}
+	return ""
+}
+
+// writeRegular emits the ordinary fields as captured: arrival order, lowercase,
+// hop-by-hop and host fields removed, nothing injected.
+func (c *h2Conn) writeRegular(headers []H2Header) error {
+	for _, field := range headers {
 		name := strings.ToLower(strings.TrimSpace(field.Name))
 		if name == "" || strings.HasPrefix(name, ":") || name == "host" || h2HopByHop(name) {
 			continue
@@ -356,7 +373,7 @@ func (c *h2Conn) writeHead(streamID uint32, request *H2Request, endStream bool) 
 			return classified("h2", ClassH2, err)
 		}
 	}
-	return c.writeHeaderBlock(streamID, c.encBuf.String(), endStream)
+	return nil
 }
 
 // writeHeaderBlock writes HEADERS plus CONTINUATION frames.
@@ -395,15 +412,9 @@ func (c *h2Conn) writeBody(stream *h2Stream, body io.Reader) error {
 		if stream.stopBody {
 			return nil
 		}
-		limit := int64(len(buf))
-		if c.connSendWindow < limit {
-			limit = c.connSendWindow
-		}
-		if stream.sendWindow < limit {
-			limit = stream.sendWindow
-		}
+		limit := min(int64(len(buf)), c.connSendWindow, stream.sendWindow)
 		if limit <= 0 {
-			if _, err := c.nextFrame(); err != nil {
+			if err := c.nextFrame(); err != nil {
 				return err
 			}
 			continue
@@ -436,81 +447,99 @@ func (c *h2Conn) writeBody(stream *h2Stream, body io.Reader) error {
 }
 
 // nextFrame reads and dispatches one frame, handling control frames inline.
-func (c *h2Conn) nextFrame() (http2.Frame, error) {
+func (c *h2Conn) nextFrame() error {
 	if err := c.currentErr(); err != nil {
-		return nil, err
+		return err
 	}
 	frame, err := c.framer.ReadFrame()
 	if err != nil {
 		if stored := c.currentErr(); stored != nil {
-			return nil, stored
+			return stored
 		}
-		return nil, classified("h2", ClassH2, err)
+		return classified("h2", ClassH2, err)
 	}
 	switch frame := frame.(type) {
 	case *http2.SettingsFrame:
-		if frame.IsAck() {
-			return frame, nil
-		}
-		if err := c.applySettings(frame); err != nil {
-			return nil, c.fail(err)
-		}
-		if err := c.framer.WriteSettingsAck(); err != nil {
-			return nil, c.fail(classified("h2", ClassH2, err))
-		}
-		return frame, nil
+		return c.handleSettings(frame)
 	case *http2.PingFrame:
-		if !frame.IsAck() {
-			if err := c.framer.WritePing(true, frame.Data); err != nil {
-				return nil, c.fail(classified("h2", ClassH2, err))
-			}
-		}
-		return frame, nil
+		return c.handlePing(frame)
 	case *http2.WindowUpdateFrame:
 		if err := c.applyWindowUpdate(frame); err != nil {
-			return nil, c.fail(err)
+			return c.fail(err)
 		}
-		return frame, nil
+		return nil
+	case *http2.MetaHeadersFrame:
+		if err := c.applyResponse(frame); err != nil {
+			return c.fail(err)
+		}
+		return nil
+	case *http2.DataFrame:
+		if err := c.applyData(frame); err != nil {
+			return c.fail(err)
+		}
+		return nil
+	default:
+		return c.failOddFrame(frame)
+	}
+}
+
+// handleSettings acknowledges the origin's SETTINGS after applying them.
+func (c *h2Conn) handleSettings(frame *http2.SettingsFrame) error {
+	if frame.IsAck() {
+		return nil
+	}
+	if err := c.applySettings(frame); err != nil {
+		return c.fail(err)
+	}
+	if err := c.framer.WriteSettingsAck(); err != nil {
+		return c.fail(classified("h2", ClassH2, err))
+	}
+	return nil
+}
+
+// handlePing echoes a PING that is not an acknowledgement.
+func (c *h2Conn) handlePing(frame *http2.PingFrame) error {
+	if !frame.IsAck() {
+		if err := c.framer.WritePing(true, frame.Data); err != nil {
+			return c.fail(classified("h2", ClassH2, err))
+		}
+	}
+	return nil
+}
+
+// failOddFrame classifies every frame outside the supported subset.
+func (c *h2Conn) failOddFrame(frame http2.Frame) error {
+	switch frame := frame.(type) {
 	case *http2.GoAwayFrame:
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("origin GOAWAY code=%v debug=%q", frame.ErrCode, frame.DebugData())))
 	case *http2.RSTStreamFrame:
 		if c.stream == nil || frame.StreamID != c.stream.id {
-			return nil, c.fail(classified("h2", ClassH2,
+			return c.fail(classified("h2", ClassH2,
 				fmt.Errorf("%w: RST_STREAM for unknown stream %d", ErrH2OutOfSubset, frame.StreamID)))
 		}
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("origin aborted the stream: RST_STREAM code=%v", frame.ErrCode)))
 	case *http2.PushPromiseFrame:
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("%w: server push", ErrH2OutOfSubset)))
 	case *http2.PriorityFrame, *http2.PriorityUpdateFrame:
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("%w: priority signal", ErrH2OutOfSubset)))
-	case *http2.MetaHeadersFrame:
-		if err := c.applyResponse(frame); err != nil {
-			return nil, c.fail(err)
-		}
-		return frame, nil
-	case *http2.DataFrame:
-		if err := c.applyData(frame); err != nil {
-			return nil, c.fail(err)
-		}
-		return frame, nil
 	case *http2.HeadersFrame:
 		// ReadMetaHeaders is configured, so a bare HEADERS frame means the
 		// decoder rejected the block or the frame is a malformed continuation.
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("%w: undecoded HEADERS frame", ErrH2OutOfSubset)))
 	default:
-		return nil, c.fail(classified("h2", ClassH2,
+		return c.fail(classified("h2", ClassH2,
 			fmt.Errorf("%w: frame %T", ErrH2OutOfSubset, frame)))
 	}
 }
 
 func (c *h2Conn) applySettings(frame *http2.SettingsFrame) error {
 	c.settingsSeen = true
-	for index := 0; index < frame.NumSettings(); index++ {
+	for index := range frame.NumSettings() {
 		setting := frame.Setting(index)
 		switch setting.ID {
 		case http2.SettingInitialWindowSize:
@@ -527,9 +556,10 @@ func (c *h2Conn) applySettings(frame *http2.SettingsFrame) error {
 				return classified("h2", ClassH2, errors.New("origin announced an illegal MAX_FRAME_SIZE"))
 			}
 		case http2.SettingHeaderTableSize, http2.SettingEnablePush,
-			http2.SettingMaxConcurrentStreams, http2.SettingMaxHeaderListSize:
+			http2.SettingMaxConcurrentStreams, http2.SettingMaxHeaderListSize,
+			http2.SettingEnableConnectProtocol, http2.SettingNoRFC7540Priorities:
 			// Informational for this client: the encoder keeps the default
-			// table and the subset never pushes.
+			// table, the subset never pushes and never sends priority signals.
 		default:
 			// RFC 9113 §6.5.2: unknown SETTINGS identifiers are ignored.
 		}
@@ -653,7 +683,7 @@ func (b *h2Body) Read(dst []byte) (int, error) {
 		if b.stream.done {
 			return 0, io.EOF
 		}
-		if _, err := b.conn.nextFrame(); err != nil {
+		if err := b.conn.nextFrame(); err != nil {
 			b.err = err
 			return 0, err
 		}
@@ -667,6 +697,7 @@ func (b *h2Body) Close() error {
 	}
 	b.closed = true
 	if b.stream.done || b.err != nil || b.conn.currentErr() != nil {
+		//nolint:nilerr // the stored stream error is the reason to stop, not a failure to report here.
 		return nil
 	}
 	_ = b.conn.framer.WriteRSTStream(b.stream.id, http2.ErrCodeCancel)
@@ -682,7 +713,7 @@ func (c *h2Conn) replenish(streamID uint32, consumed int64) {
 	if c.recvStreamBudget < h2FramePayload {
 		return
 	}
-	increment := uint32(c.recvStreamBudget)
+	increment := uint32(c.recvStreamBudget) //nolint:gosec // G115: the budget is credited below h2MaxWindow (2^31).
 	c.recvStreamBudget = 0
 	_ = c.framer.WriteWindowUpdate(0, increment)
 	if c.stream != nil && !c.stream.done {

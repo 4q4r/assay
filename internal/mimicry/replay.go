@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 
 	utls "github.com/refraction-networking/utls"
@@ -22,6 +23,7 @@ type replayShim struct {
 	logged map[string]struct{}
 }
 
+//nolint:ireturn // New is the package contract: callers get the Shim seam, not the uTLS-backed type.
 func newShim(opts Options) Shim {
 	return &replayShim{
 		opts:   opts,
@@ -37,8 +39,8 @@ func (s *replayShim) logf(format string, args ...any) {
 	s.opts.Logf(format, args...)
 }
 
-// logOnce emits one event per key for this process.
-func (s *replayShim) logOnce(key, format string, args ...any) {
+// logOncef emits one event per key for this process.
+func (s *replayShim) logOncef(key, format string, args ...any) {
 	if s == nil {
 		return
 	}
@@ -97,6 +99,7 @@ func (s *replayShim) ReplayDial(
 // into the rotate package, and forwards the deadline unwrapping seam.
 type alpnConn struct {
 	*utls.UConn
+
 	raw net.Conn
 }
 
@@ -111,42 +114,57 @@ func (c *alpnConn) NetConn() net.Conn { return c.raw }
 // specFor builds a fresh, per-connection spec from the capture (or the
 // explicitly configured profile fallback for a non-replayable capture).
 func (s *replayShim) specFor(capture *Capture, host string) (*utls.ClientHelloSpec, error) {
-	if capture == nil {
-		// Internal requests have no client leg: the configured profile is the
-		// only shape, and it must exist. The fallback is deterministic and
-		// logged once per host (§15.7).
-		s.logOnce("internal|"+normalizeSNI(host),
-			"event=mimicry_internal source=profile host=%s\n", normalizeSNI(host))
-		profile, err := resolveProfile(s.opts.Profile)
-		if err != nil {
-			return nil, err
-		}
-		spec, err := cloneClientHelloSpec(profileSpec(profile))
-		if err != nil {
-			return nil, err
-		}
-		setSpecSNI(spec, host, net.ParseIP(host) == nil)
-		return spec, nil
+	switch {
+	case capture == nil:
+		return s.internalSpec(host)
+	case capture.replayable():
+		return s.capturedSpec(capture, host)
+	default:
+		return s.policySpec(capture, host)
 	}
+}
 
-	if capture.replayable() {
-		if capture.SNI != "" && !sameHost(capture.SNI, host) {
-			return nil, classified("replay", ClassCapture,
-				fmt.Errorf("%w: captured %q target %q", ErrSNIMismatch, capture.SNI, host))
-		}
-		template, err := s.templateFor(capture)
-		if err != nil {
-			return nil, err
-		}
-		spec, err := cloneClientHelloSpec(template)
-		if err != nil {
-			return nil, err
-		}
-		setSpecSNI(spec, host, capture.SNI != "")
-		setSpecALPN(spec, capture.ALPN)
-		return spec, nil
+// internalSpec shapes an internal request: the configured profile is the only
+// shape, and it must exist. The fallback is deterministic and logged once per
+// host (§15.7).
+func (s *replayShim) internalSpec(host string) (*utls.ClientHelloSpec, error) {
+	s.logOncef("internal|"+normalizeSNI(host),
+		"event=mimicry_internal source=profile host=%s\n", normalizeSNI(host))
+	profile, err := resolveProfile(s.opts.Profile)
+	if err != nil {
+		return nil, err
 	}
+	spec, err := cloneClientHelloSpec(profileSpec(profile))
+	if err != nil {
+		return nil, err
+	}
+	setSpecSNI(spec, host, net.ParseIP(host) == nil)
+	return spec, nil
+}
 
+// capturedSpec replays the captured hello with the target host and the exact
+// captured ALPN list.
+func (s *replayShim) capturedSpec(capture *Capture, host string) (*utls.ClientHelloSpec, error) {
+	if capture.SNI != "" && !sameHost(capture.SNI, host) {
+		return nil, classified("replay", ClassCapture,
+			fmt.Errorf("%w: captured %q target %q", ErrSNIMismatch, capture.SNI, host))
+	}
+	template, err := s.templateFor(capture)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := cloneClientHelloSpec(template)
+	if err != nil {
+		return nil, err
+	}
+	setSpecSNI(spec, host, capture.SNI != "")
+	setSpecALPN(spec, capture.ALPN)
+	return spec, nil
+}
+
+// policySpec applies on_replay_failure for a non-replayable capture: only the
+// profile policy proceeds, and it names the verdict it replaced.
+func (s *replayShim) policySpec(capture *Capture, host string) (*utls.ClientHelloSpec, error) {
 	policy := s.opts.OnReplayFailure
 	if policy == "" {
 		policy = PolicyPassthrough
@@ -172,11 +190,11 @@ func (s *replayShim) specFor(capture *Capture, host string) (*utls.ClientHelloSp
 	hostKey := normalizeSNI(host)
 	switch capture.Verdict {
 	case VerdictECH:
-		s.logOnce("ech|"+hostKey, "event=mimicry_ech_dropped host=%s\n", hostKey)
+		s.logOncef("ech|"+hostKey, "event=mimicry_ech_dropped host=%s\n", hostKey)
 	case VerdictPSK:
-		s.logOnce("psk|"+hostKey, "event=mimicry_psk_dropped host=%s\n", hostKey)
+		s.logOncef("psk|"+hostKey, "event=mimicry_psk_dropped host=%s\n", hostKey)
 	}
-	s.logOnce("profile|"+hostKey,
+	s.logOncef("profile|"+hostKey,
 		"event=mimicry_profile_fallback host=%s reason=%s\n", hostKey, capture.Verdict)
 	return spec, nil
 }
@@ -323,34 +341,11 @@ func cloneClientHelloSpec(source *utls.ClientHelloSpec) (*utls.ClientHelloSpec, 
 // curve the hybrid share already uses. supported_groups, cipher suites and
 // the JA3/JA4-visible extension set stay exactly as captured.
 func normalizeHybridKeyShares(spec *utls.ClientHelloSpec) {
-	var (
-		shares  *utls.KeyShareExtension
-		curves  []utls.CurveID
-		hybrid  bool
-		hasX255 bool
-	)
-	for _, extension := range spec.Extensions {
-		switch ext := extension.(type) {
-		case *utls.KeyShareExtension:
-			shares = ext
-		case *utls.SupportedCurvesExtension:
-			curves = ext.Curves
-		}
-	}
+	shares, curves := keyShareState(spec)
 	if shares == nil || len(shares.KeyShares) == 0 {
 		return
 	}
-	for _, curve := range curves {
-		if curve == utls.X25519 {
-			hasX255 = true
-		}
-	}
-	for _, share := range shares.KeyShares {
-		if share.Group == utls.X25519MLKEM768 || share.Group == utls.X25519Kyber768Draft00 {
-			hybrid = true
-		}
-	}
-	if !hybrid || !hasX255 {
+	if !hasHybridShare(shares) || !slices.Contains(curves, utls.X25519) {
 		return
 	}
 	for index := range shares.KeyShares {
@@ -363,6 +358,41 @@ func normalizeHybridKeyShares(spec *utls.ClientHelloSpec) {
 	}
 }
 
+// keyShareState returns the hello's key-share extension and its advertised
+// supported groups (either may be absent).
+func keyShareState(spec *utls.ClientHelloSpec) (*utls.KeyShareExtension, []utls.CurveID) {
+	var (
+		shares *utls.KeyShareExtension
+		curves []utls.CurveID
+	)
+	for _, extension := range spec.Extensions {
+		switch ext := extension.(type) {
+		case *utls.KeyShareExtension:
+			shares = ext
+		case *utls.SupportedCurvesExtension:
+			curves = ext.Curves
+		}
+	}
+	return shares, curves
+}
+
+// hasHybridShare reports whether any key share uses a post-quantum hybrid
+// group.
+func hasHybridShare(shares *utls.KeyShareExtension) bool {
+	for _, share := range shares.KeyShares {
+		if share.Group == utls.X25519MLKEM768 || share.Group == utls.X25519Kyber768Draft00 {
+			return true
+		}
+	}
+	return false
+}
+
+// cloneExtension deep-copies one extension so ApplyPreset can mutate the copy.
+// The type switch is a flat dispatch over uTLS's extension set: every branch is
+// independent and one or three lines long, so splitting it would only scatter
+// the mapping.
+//
+//nolint:cyclop,ireturn // flat one-branch-per-extension dispatch returning the uTLS extension seam.
 func cloneExtension(extension utls.TLSExtension) (utls.TLSExtension, error) {
 	switch ext := extension.(type) {
 	case *utls.SNIExtension:
@@ -536,12 +566,6 @@ func (c *specCache) get(key string) (*utls.ClientHelloSpec, bool) {
 	}
 	c.order.MoveToFront(element)
 	return element.Value.(*cacheEntry).spec, true
-}
-
-func (c *specCache) len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.order.Len()
 }
 
 // compile-time surface checks.

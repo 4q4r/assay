@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -69,12 +68,6 @@ func (c *testCounters) MimicryUnknownExtensionDropped() {
 	c.unknown++
 }
 
-func (c *testCounters) passthroughCount(reason string) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.passthrough[reason]
-}
-
 func (c *testCounters) unknownDrops() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -111,7 +104,7 @@ func captureFromBytes(t *testing.T, shim Shim, raw []byte) (*Capture, error) {
 }
 
 // replayTo opens a tunnel to the recording origin and replays the capture.
-func replayTo(t *testing.T, shim Shim, capture *Capture, addr string) (net.Conn, error) {
+func replayTo(t *testing.T, shim Shim, capture *Capture, addr string) error {
 	t.Helper()
 	_, port, err := net.SplitHostPort(addr)
 	require.NoError(t, err)
@@ -120,15 +113,16 @@ func replayTo(t *testing.T, shim Shim, capture *Capture, addr string) (net.Conn,
 	require.NoError(t, err)
 	conn, replayErr := shim.ReplayDial(context.Background(), capture, net.JoinHostPort("localhost", port), tunnel)
 	if replayErr != nil {
-		return nil, replayErr
+		return replayErr
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return conn, nil
+	return nil
 }
 
 // teeConn records every byte the TLS server reads.
 type teeConn struct {
 	net.Conn
+
 	mu  sync.Mutex
 	buf []byte
 }
@@ -272,11 +266,11 @@ func testOriginCert(t *testing.T, hosts ...string) (tls.Certificate, *x509.CertP
 }
 
 // newReplayShim builds the uTLS shim with a recording sink.
-func newReplayShim(opts Options) (*replayShim, *testSink) {
+func newReplayShim(opts Options) *replayShim {
 	sink := &testSink{}
 	opts.Enabled = true
 	opts.Logf = sink.logf
-	return NewWithOptions(opts).(*replayShim), sink
+	return NewWithOptions(opts).(*replayShim)
 }
 
 // greasePlaceholder stands in for every GREASE code point so two hellos can
@@ -309,20 +303,19 @@ func TestGenerateFixtures(t *testing.T) {
 	if os.Getenv("MIMICRY_WRITE_FIXTURES") != "1" {
 		t.Skip("set MIMICRY_WRITE_FIXTURES=1 to regenerate testdata")
 	}
-	dir := "testdata"
-	writeFixture(t, dir, "chrome-ech.bin", presetRecord(t, utls.HelloChrome_Auto, "localhost"))
-	writeFixture(t, dir, "firefox-ech.bin", presetRecord(t, utls.HelloFirefox_Auto, "localhost"))
-	writeFixture(t, dir, "edge.bin", presetRecord(t, utls.HelloEdge_Auto, "localhost"))
-	writeFixture(t, dir, "safari.bin", presetRecord(t, utls.HelloSafari_Auto, "localhost"))
-	writeFixture(t, dir, "chrome-replay.bin",
-		dropExtension(t, presetRecord(t, utls.HelloChrome_Auto, "localhost"), extensionECH))
-	writeFixture(t, dir, "firefox-replay.bin",
-		dropExtension(t, presetRecord(t, utls.HelloFirefox_Auto, "localhost"), extensionECH))
+	writeFixture(t, "chrome-ech.bin", presetRecord(t, utls.HelloChrome_Auto))
+	writeFixture(t, "firefox-ech.bin", presetRecord(t, utls.HelloFirefox_Auto))
+	writeFixture(t, "edge.bin", presetRecord(t, utls.HelloEdge_Auto))
+	writeFixture(t, "safari.bin", presetRecord(t, utls.HelloSafari_Auto))
+	writeFixture(t, "chrome-replay.bin",
+		dropExtension(t, presetRecord(t, utls.HelloChrome_Auto), extensionECH))
+	writeFixture(t, "firefox-replay.bin",
+		dropExtension(t, presetRecord(t, utls.HelloFirefox_Auto), extensionECH))
 }
 
-func presetRecord(t *testing.T, id utls.ClientHelloID, serverName string) []byte {
+func presetRecord(t *testing.T, id utls.ClientHelloID) []byte {
 	t.Helper()
-	uconn := utls.UClient(&net.TCPConn{}, &utls.Config{ServerName: serverName}, id)
+	uconn := utls.UClient(&net.TCPConn{}, &utls.Config{ServerName: "localhost"}, id)
 	require.NoError(t, uconn.BuildHandshakeState())
 	raw := uconn.HandshakeState.Hello.Raw
 	record := make([]byte, 5+len(raw))
@@ -373,23 +366,23 @@ func dropExtension(t *testing.T, record []byte, drop uint16) []byte {
 	return out
 }
 
-func writeFixture(t *testing.T, dir, name string, record []byte) {
+func writeFixture(t *testing.T, name string, record []byte) {
 	t.Helper()
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, name), record, 0o644))
+	require.NoError(t, os.MkdirAll("testdata", 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join("testdata", name), record, 0o644))
 }
 
 // TestReplayJA3JA4Fields replays a recorded browser hello to a local TLS
 // recording origin and compares every JA3/JA4-relevant field.
 func TestReplayJA3JA4Fields(t *testing.T) {
 	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"h2", "http/1.1"})
-	shim, _ := newReplayShim(Options{SystemRoots: origin.roots})
+	shim := newReplayShim(Options{SystemRoots: origin.roots})
 	raw := loadFixture(t, "safari.bin")
 	capture, err := captureFromBytes(t, shim, raw)
 	require.NoError(t, err)
 	require.Equal(t, VerdictReplayable, capture.Verdict)
 
-	_, err = replayTo(t, shim, capture, origin.addr)
+	err = replayTo(t, shim, capture, origin.addr)
 	require.NoError(t, err)
 
 	recorded := origin.hello(t, 0)
@@ -442,12 +435,7 @@ func keyShareGroups(t *testing.T, hello *utls.PubClientHelloMsg) []uint16 {
 }
 
 func hasGREASE(values []uint16) bool {
-	for _, value := range values {
-		if isGREASEID(value) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(values, isGREASEID)
 }
 
 // greaseTuple collects the GREASE code points of one hello so two connections
@@ -480,14 +468,14 @@ func greaseTuple(t *testing.T, record []byte) []uint16 {
 // values: the spec is cached, the draw is per connection.
 func TestGreaseRerandomized(t *testing.T) {
 	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"h2", "http/1.1"})
-	shim, _ := newReplayShim(Options{SystemRoots: origin.roots})
+	shim := newReplayShim(Options{SystemRoots: origin.roots})
 	capture, err := captureFromBytes(t, shim, loadFixture(t, "chrome-replay.bin"))
 	require.NoError(t, err)
 	require.Equal(t, VerdictReplayable, capture.Verdict)
 
 	seen := make(map[string]bool)
 	for index := range 4 {
-		_, replayErr := replayTo(t, shim, capture, origin.addr)
+		replayErr := replayTo(t, shim, capture, origin.addr)
 		require.NoError(t, replayErr)
 		tuple := greaseTuple(t, origin.hello(t, index))
 		require.NotEmpty(t, tuple, "the captured hello must carry GREASE")
@@ -499,14 +487,14 @@ func TestGreaseRerandomized(t *testing.T) {
 // TestKeySharesDiffer pins fresh key shares per replay.
 func TestKeySharesDiffer(t *testing.T) {
 	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"h2", "http/1.1"})
-	shim, _ := newReplayShim(Options{SystemRoots: origin.roots})
+	shim := newReplayShim(Options{SystemRoots: origin.roots})
 	capture, err := captureFromBytes(t, shim, loadFixture(t, "chrome-replay.bin"))
 	require.NoError(t, err)
 
-	_, err = replayTo(t, shim, capture, origin.addr)
+	err = replayTo(t, shim, capture, origin.addr)
 	require.NoError(t, err)
 	first := keyShareData(t, origin.hello(t, 0))
-	_, err = replayTo(t, shim, capture, origin.addr)
+	err = replayTo(t, shim, capture, origin.addr)
 	require.NoError(t, err)
 	second := keyShareData(t, origin.hello(t, 1))
 
@@ -531,14 +519,14 @@ func keyShareData(t *testing.T, record []byte) []byte {
 // not vouch for is fatal and classified as a transport TLS error.
 func TestUpstreamVerificationAlwaysOn(t *testing.T) {
 	origin := newRecordingOrigin(t, []string{"other.invalid"}, []string{"h2", "http/1.1"})
-	shim, _ := newReplayShim(Options{SystemRoots: origin.roots})
+	shim := newReplayShim(Options{SystemRoots: origin.roots})
 	capture, err := captureFromBytes(t, shim, loadFixture(t, "safari.bin"))
 	require.NoError(t, err)
 
-	_, err = replayTo(t, shim, capture, origin.addr)
+	err = replayTo(t, shim, capture, origin.addr)
 	require.Error(t, err)
 	assert.Equal(t, ClassTLS, ClassOf(err))
-	assert.False(t, errors.Is(err, ErrNotReplayable))
+	assert.NotErrorIs(t, err, ErrNotReplayable)
 }
 
 // TestReplayPassthroughPolicy pins the default policy decision and that a
@@ -554,12 +542,12 @@ func TestReplayPassthroughPolicy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ActionPassthrough, action)
 
-	shim, _ := newReplayShim(Options{})
+	shim := newReplayShim(Options{})
 	tunnel, peer := net.Pipe()
 	defer func() { _ = peer.Close() }()
 	_, err = shim.ReplayDial(context.Background(), capture, "localhost:443", tunnel)
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrNotReplayable))
+	require.ErrorIs(t, err, ErrNotReplayable)
 	assert.Equal(t, ClassPolicy, ClassOf(err))
 }
 
@@ -572,7 +560,7 @@ func TestReplayProfilePolicyRequiresProfile(t *testing.T) {
 	assert.Equal(t, ActionFail, action)
 	assert.Contains(t, err.Error(), KeyProfile)
 
-	shim, _ := newReplayShim(Options{OnReplayFailure: PolicyProfile})
+	shim := newReplayShim(Options{OnReplayFailure: PolicyProfile})
 	tunnel, peer := net.Pipe()
 	defer func() { _ = peer.Close() }()
 	_, err = shim.ReplayDial(context.Background(), capture, "localhost:443", tunnel)
@@ -586,12 +574,12 @@ func TestReplayProfilePolicyRequiresProfile(t *testing.T) {
 func TestPlainPathDoesNotImportUTLS(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	require.NoError(t, err)
-	command := exec.Command("go", "list", "-deps", "-tags", "nomimicry", "./internal/rotate")
+	command := exec.CommandContext(context.Background(), "go", "list", "-deps", "-tags", "nomimicry", "./internal/rotate")
 	command.Dir = root
 	command.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
 	output, err := command.CombinedOutput()
 	require.NoError(t, err, string(output))
-	for _, line := range strings.Split(string(output), "\n") {
+	for line := range strings.SplitSeq(string(output), "\n") {
 		assert.NotContains(t, line, "refraction-networking/utls",
 			"the plain rotate path must not depend on uTLS")
 	}

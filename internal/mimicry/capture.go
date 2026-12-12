@@ -41,91 +41,128 @@ var (
 // handshake message, never past it, and feeds the same bytes back to the
 // caller for tls.Server via Capture.Raw.
 func (s *replayShim) Capture(conn net.Conn) (*Capture, error) {
+	capture, read, err := s.readCapture(conn)
+	if err != nil {
+		return nil, err
+	}
+	if !classifyCapture(capture, read) {
+		return capture, nil
+	}
+	s.attachSpec(capture, read)
+	return capture, nil
+}
+
+// captureRead is one bounded ClientHello read plus its parse outcome.
+type captureRead struct {
+	raw      []byte
+	hello    []byte
+	records  int
+	version  uint16
+	readErr  error
+	facts    helloFacts
+	parseErr error
+}
+
+// readCapture reads and parses the first ClientHello under the capture
+// deadline, refusing an oversized record set before any unbounded read.
+func (s *replayShim) readCapture(conn net.Conn) (*Capture, captureRead, error) {
+	var read captureRead
 	if !s.opts.Enabled {
-		return nil, ErrUnsupported
+		return nil, read, ErrUnsupported
 	}
 	if conn == nil {
-		return nil, classified("capture", ClassCapture, errors.New("nil connection"))
+		return nil, read, classified("capture", ClassCapture, errors.New("nil connection"))
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(captureReadTimeout)); err != nil {
-		return nil, classified("capture", ClassCapture, err)
+		return nil, read, classified("capture", ClassCapture, err)
 	}
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
 	capture := &Capture{Created: time.Now()}
-	raw, hello, records, version, readErr := readClientHello(conn)
-	capture.Raw = raw
-	if errors.Is(readErr, ErrCaptureTooLarge) {
-		return nil, classified("capture", ClassCapture, readErr)
+	read.raw, read.hello, read.records, read.version, read.readErr = readClientHello(conn)
+	capture.Raw = read.raw
+	if errors.Is(read.readErr, ErrCaptureTooLarge) {
+		return nil, read, classified("capture", ClassCapture, read.readErr)
 	}
-	if len(hello) >= 4 {
-		capture.Hello = append([]byte(nil), hello...)
+	if len(read.hello) >= 4 {
+		capture.Hello = append([]byte(nil), read.hello...)
 	}
+	read.facts, read.parseErr = parseHello(capture.Hello)
+	if read.parseErr == nil {
+		capture.SNI = read.facts.sni
+		capture.ALPN = append([]string(nil), read.facts.alpn...)
+		capture.Family = classifyFamily(read.facts)
+	}
+	return capture, read, nil
+}
 
-	facts, parseErr := parseHello(capture.Hello)
-	if parseErr == nil {
-		capture.SNI = facts.sni
-		capture.ALPN = append([]string(nil), facts.alpn...)
-		capture.Family = classifyFamily(facts)
-	}
+// classifyCapture sets the verdict and reports whether replay can proceed.
+func classifyCapture(capture *Capture, read captureRead) bool {
 	switch {
-	case readErr != nil, parseErr != nil:
+	case read.readErr != nil, read.parseErr != nil:
 		capture.Verdict = VerdictUnparseable
-		return capture, nil
-	case facts.hasECH:
+		return false
+	case read.facts.hasECH:
 		capture.Verdict = VerdictECH
-		return capture, nil
-	case facts.hasPSK:
+		return false
+	case read.facts.hasPSK:
 		capture.Verdict = VerdictPSK
-		return capture, nil
-	case records > 1:
+		return false
+	case read.records > 1:
 		// The replay layer re-emits one ClientHello record; a capture split
 		// across records cannot be replayed byte-faithfully.
 		capture.Verdict = VerdictSplit
-		return capture, nil
+		return false
 	}
-
 	capture.Verdict = VerdictReplayable
+	return true
+}
 
-	record := wrapRecord(capture.Hello, version)
-	// Reconstruct the spec. Unknown extensions are dropped and counted when
-	// blunt mimicry is off, because uTLS refuses them outright.
-	wire := record
+// attachSpec reconstructs and caches the replay spec. Unknown extensions are
+// dropped and counted when blunt mimicry is off, because uTLS refuses them
+// outright.
+func (s *replayShim) attachSpec(capture *Capture, read captureRead) {
+	wire := wrapRecord(capture.Hello, read.version)
 	if !s.opts.BluntMimicry {
 		filtered, dropped, filterErr := filterUnknownExtensions(capture.Hello)
 		if filterErr != nil {
 			capture.Verdict = VerdictUnparseable
-			return capture, nil
+			return
 		}
-		if len(dropped) > 0 && s.opts.Counters != nil {
+		if s.opts.Counters != nil {
 			for range dropped {
 				s.opts.Counters.MimicryUnknownExtensionDropped()
 			}
 		}
-		wire = wrapRecord(filtered, version)
-	} else if facts.sni != "" {
-		s.logOnce("blunt|"+facts.sni, "event=mimicry_blunt host=%s\n", facts.sni)
+		wire = wrapRecord(filtered, read.version)
+	} else if read.facts.sni != "" {
+		s.logOncef("blunt|"+read.facts.sni, "event=mimicry_blunt host=%s\n", read.facts.sni)
 	}
 
 	spec, specErr := (&utls.Fingerprinter{AllowBluntMimicry: s.opts.BluntMimicry}).
 		RawClientHello(wire)
 	if specErr != nil {
 		capture.Verdict = VerdictUnparseable
-		s.logf("event=mimicry_capture_unparseable host=%s err=%v\n", facts.sni, specErr)
-		return capture, nil
+		s.logf("event=mimicry_capture_unparseable host=%s err=%v\n", read.facts.sni, specErr)
+		return
 	}
 	key := captureKeyFor(capture.SNI, capture.Hello)
 	capture.spec = s.cacheCapture(&key, spec)
-	return capture, nil
 }
 
 // readClientHello buffers TLS records until the first handshake message is
 // complete. It reads only bytes the client already sent: every read asks for
 // an exact record length, so application data is never consumed.
-func readClientHello(conn net.Conn) (raw, hello []byte, records int, version uint16, err error) {
+func readClientHello(conn net.Conn) ([]byte, []byte, int, uint16, error) {
+	var (
+		raw     []byte
+		hello   []byte
+		records int
+		version uint16
+	)
 	for {
 		header := make([]byte, 5)
-		if _, err = io.ReadFull(conn, header); err != nil {
+		if _, err := io.ReadFull(conn, header); err != nil {
 			return raw, hello, records, version, err
 		}
 		if len(raw)+5 > CaptureCap {
@@ -139,34 +176,62 @@ func readClientHello(conn net.Conn) (raw, hello []byte, records int, version uin
 			return raw, hello, records, version, ErrCaptureTooLarge
 		}
 		payload := make([]byte, length)
-		if _, err = io.ReadFull(conn, payload); err != nil {
+		if _, err := io.ReadFull(conn, payload); err != nil {
 			return raw, hello, records, version, err
 		}
+		recordVersion, headerErr := recordHeader(header, records)
+		if headerErr != nil {
+			return raw, hello, records, version, headerErr
+		}
 		if records == 0 {
-			version = binary.BigEndian.Uint16(header[1:3])
-			if header[0] != recordTypeHandshake {
-				return raw, hello, records, version, errNotHandshake
-			}
-		} else if header[0] != recordTypeHandshake {
-			return raw, hello, records, version, errMalformed
+			version = recordVersion
 		}
 		raw = append(raw, header...)
 		raw = append(raw, payload...)
 		records++
 		hello = append(hello, payload...)
-		if len(hello) >= 4 {
-			messageLen := int(hello[1])<<16 | int(hello[2])<<8 | int(hello[3])
-			if messageLen <= 0 || messageLen > CaptureCap-4 {
-				return raw, hello, records, version, errMalformed
-			}
-			if hello[0] != handshakeTypeHello {
-				return raw, hello, records, version, errNoClientHello
-			}
-			if len(hello) >= 4+messageLen {
-				return raw, hello[:4+messageLen], records, version, nil
-			}
+		total, complete, helloErr := helloComplete(hello)
+		if helloErr != nil {
+			return raw, hello, records, version, helloErr
+		}
+		if complete {
+			return raw, hello[:total], records, version, nil
 		}
 	}
+}
+
+// recordHeader validates one record header and returns the record version of
+// the first record.
+func recordHeader(header []byte, records int) (uint16, error) {
+	if records == 0 {
+		if header[0] != recordTypeHandshake {
+			return 0, errNotHandshake
+		}
+		return binary.BigEndian.Uint16(header[1:3]), nil
+	}
+	if header[0] != recordTypeHandshake {
+		return 0, errMalformed
+	}
+	return 0, nil
+}
+
+// helloComplete reports whether the buffered bytes hold a complete ClientHello
+// handshake message and where it ends.
+func helloComplete(hello []byte) (int, bool, error) {
+	if len(hello) < 4 {
+		return 0, false, nil
+	}
+	messageLen := int(hello[1])<<16 | int(hello[2])<<8 | int(hello[3])
+	if messageLen <= 0 || messageLen > CaptureCap-4 {
+		return 0, false, errMalformed
+	}
+	if hello[0] != handshakeTypeHello {
+		return 0, false, errNoClientHello
+	}
+	if len(hello) < 4+messageLen {
+		return 0, false, nil
+	}
+	return 4 + messageLen, true, nil
 }
 
 // helloFacts are the capture-time facts used for classification and shaping.
@@ -325,13 +390,14 @@ func filterUnknownExtensions(hello []byte) ([]byte, []uint16, error) {
 
 	newBody := make([]byte, 0, len(body)-(extensionsLen-len(kept)))
 	newBody = append(newBody, body[:prefixEnd]...)
+	//nolint:gosec // G115: kept holds a u16 length-prefixed block, so len(kept) <= 0xffff.
 	newBody = append(newBody, byte(len(kept)>>8), byte(len(kept)))
 	newBody = append(newBody, kept...)
 	newHello := make([]byte, 4+len(newBody))
 	newHello[0] = handshakeTypeHello
-	newHello[1] = byte(len(newBody) >> 16)
-	newHello[2] = byte(len(newBody) >> 8)
-	newHello[3] = byte(len(newBody))
+	newHello[1] = byte(len(newBody) >> 16) //nolint:gosec // G115: the hello fits CaptureCap (64 KiB).
+	newHello[2] = byte(len(newBody) >> 8)  //nolint:gosec // G115: same bound, low byte below.
+	newHello[3] = byte(len(newBody))       //nolint:gosec // G115: same bound.
 	copy(newHello[4:], newBody)
 	return newHello, dropped, nil
 }
@@ -378,6 +444,7 @@ func wrapRecord(hello []byte, version uint16) []byte {
 	record := make([]byte, 5+len(hello))
 	record[0] = recordTypeHandshake
 	binary.BigEndian.PutUint16(record[1:3], version)
+	//nolint:gosec // G115: a captured hello is capped at 64 KiB, below the u16 record length.
 	binary.BigEndian.PutUint16(record[3:5], uint16(len(hello)))
 	copy(record[5:], hello)
 	return record

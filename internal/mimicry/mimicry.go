@@ -110,8 +110,7 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // ClassOf returns the classification of err, or "" when it carries none.
 func ClassOf(err error) string {
-	var classified *Error
-	if errors.As(err, &classified) {
+	if classified, ok := errors.AsType[*Error](err); ok {
 		return classified.Class
 	}
 	return ""
@@ -148,8 +147,6 @@ type Capture struct {
 	// spec is the *utls.ClientHelloSpec template in the replay build. It is
 	// unexported so the common Capture type compiles without uTLS.
 	spec any
-	// key is the cache key: (SNI, SHA-256(Hello)).
-	key string
 }
 
 // replayable reports whether the capture can drive a replay.
@@ -270,12 +267,16 @@ const (
 // New returns the replay implementation, or the stub with -tags nomimicry.
 // A disabled shim rejects work with ErrUnsupported: rotation only calls it
 // when [rotate.mimicry].enabled is true.
+//
+//nolint:ireturn // New is the package contract: callers get the Shim seam.
 func New(enabled bool) Shim {
 	return newShim(Options{Enabled: enabled})
 }
 
 // NewWithOptions builds the shim from the configured options. The stub build
 // still returns stub methods and names rotate.mimicry.enabled when enabled.
+//
+//nolint:ireturn // NewWithOptions is the package contract: callers get the Shim seam.
 func NewWithOptions(opts Options) Shim {
 	return newShim(opts)
 }
@@ -381,8 +382,8 @@ func UAFamily(ua string) string {
 
 // UAMismatch reports whether a non-empty UA claims a different family than the
 // capture. It changes nothing and never selects a profile (§15.6.2).
-func UAMismatch(capture *Capture, ua string) (claimed string, mismatch bool) {
-	claimed = UAFamily(ua)
+func UAMismatch(capture *Capture, ua string) (string, bool) {
+	claimed := UAFamily(ua)
 	if capture == nil || claimed == "" || capture.Family == "" || capture.Family == FamilyUnknown {
 		return claimed, false
 	}
