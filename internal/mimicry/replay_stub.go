@@ -53,4 +53,8 @@ func (s *stubShim) H2Client(*Capture) (H2Client, error) {
 	return nil, s.unsupported()
 }
 
+// InternalReplayCounts implements Shim: the stub build never replays, so both
+// counters stay zero.
+func (s *stubShim) InternalReplayCounts() (uint64, uint64) { return 0, 0 }
+
 var _ Shim = (*stubShim)(nil)

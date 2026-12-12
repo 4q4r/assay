@@ -731,3 +731,41 @@ func TestPlainPathDoesNotImportUTLS(t *testing.T) {
 	assert.True(t, slices.Contains(strings.Split(string(output), "\n"), "assay/internal/mimicry"),
 		"the rotate package still reaches the stub, not the uTLS implementation")
 }
+
+// TestInternalReplayCountsCaptureAndProfile pins the status --live mimicry
+// counters (§12.2): a seeded capture reuse increments captures, a fresh
+// profile fallback increments profiles, and neither counts anything else.
+func TestInternalReplayCountsCaptureAndProfile(t *testing.T) {
+	t.Run("seeded capture reuse", func(t *testing.T) {
+		origin := newRecordingOrigin(t, []string{"localhost"}, []string{"http/1.1"})
+		shim := NewWithOptions(Options{
+			Enabled: true, Profile: "chrome", SystemRoots: origin.roots,
+		})
+		raw := loadFixture(t, "safari.bin")
+		_, err := captureFromBytes(t, shim, raw)
+		require.NoError(t, err)
+
+		replayed, err := internalReplayTo(t, shim, origin.addr)
+		require.NoError(t, err)
+		require.NotNil(t, replayed)
+
+		captures, profiles := shim.InternalReplayCounts()
+		assert.Equal(t, uint64(1), captures, "the capture-sourced internal request is counted")
+		assert.Zero(t, profiles)
+	})
+
+	t.Run("profile fallback", func(t *testing.T) {
+		origin := newRecordingOrigin(t, []string{"localhost"}, []string{"http/1.1"})
+		shim := NewWithOptions(Options{
+			Enabled: true, Profile: "chrome", SystemRoots: origin.roots,
+		})
+
+		capture, err := internalReplayTo(t, shim, origin.addr)
+		require.NoError(t, err)
+		assert.Nil(t, capture, "no capture means the profile fallback ran")
+
+		captures, profiles := shim.InternalReplayCounts()
+		assert.Zero(t, captures)
+		assert.Equal(t, uint64(1), profiles, "the profile-sourced internal request is counted")
+	})
+}
