@@ -1,0 +1,179 @@
+package rotate
+
+import (
+	"bufio"
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// testHeadRaw is the ordered/case-preserving head every round-trip test uses.
+const testHeadRaw = "GET /x?q=1 HTTP/1.1\r\n" +
+	"Host: example.com\r\n" +
+	"x-lower: a\r\n" +
+	"X-MiXeD: b\r\n" +
+	"Accept: */*\r\n\r\n"
+
+func mustReadHead(t *testing.T, raw string) *Head {
+	t.Helper()
+	head, err := readHead(bufio.NewReader(strings.NewReader(raw)))
+	require.NoError(t, err)
+	require.NotNil(t, head)
+	return head
+}
+
+func headFieldNames(fields []HeaderField) []string {
+	names := make([]string, len(fields))
+	for i, field := range fields {
+		names[i] = field.Name
+	}
+	return names
+}
+
+func hasHeadField(fields []HeaderField, name string) bool {
+	for _, field := range fields {
+		if strings.EqualFold(field.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestHeadOrderAndCasingRoundTrip pins that the parser and serializer preserve
+// arrival order and the client's own casing byte for byte (§15.4).
+func TestHeadOrderAndCasingRoundTrip(t *testing.T) {
+	head := mustReadHead(t, testHeadRaw)
+
+	assert.Equal(t, "GET /x?q=1 HTTP/1.1", head.Line)
+	assert.Equal(t, []string{"Host", "x-lower", "X-MiXeD", "Accept"}, headFieldNames(head.Fields))
+	assert.Equal(t, "example.com", head.Fields[0].Value)
+	assert.Equal(t, "b", head.Fields[2].Value)
+
+	var out bytes.Buffer
+	require.NoError(t, writeHead(&out, head))
+	assert.Equal(t, testHeadRaw, out.String(), "head must round-trip byte for byte")
+}
+
+// TestHeadNoInjectedFields pins that forwarding never synthesizes Via,
+// Forwarded, X-Forwarded-* or a Host the client did not send (§15.4).
+func TestHeadNoInjectedFields(t *testing.T) {
+	head := mustReadHead(t, testHeadRaw)
+	forwarded := stripHopByHop(head.Fields)
+
+	assert.NotContains(t, headFieldNames(forwarded), "Via")
+	assert.NotContains(t, headFieldNames(forwarded), "Forwarded")
+	assert.False(t, hasHeadField(forwarded, "X-Forwarded-For"))
+	assert.False(t, hasHeadField(forwarded, "X-Forwarded-Proto"))
+	assert.False(t, hasHeadField(forwarded, "X-Forwarded-Host"))
+	assert.True(t, hasHeadField(forwarded, "Host"), "the client's own Host survives")
+	assert.Len(t, forwarded, len(head.Fields), "nothing is added and nothing unrelated is dropped")
+
+	withoutHost := mustReadHead(t, "GET / HTTP/1.1\r\nAccept: */*\r\n\r\n")
+	assert.False(t, hasHeadField(stripHopByHop(withoutHost.Fields), "Host"),
+		"a missing Host must never be synthesized")
+}
+
+// TestHeadFramingPreserved pins that Content-Length survives as-is and that a
+// chunked request keeps its Transfer-Encoding framing header; the body bytes
+// themselves are relayed verbatim (the proxy-level byte test lives in
+// proxy_test.go).
+func TestHeadFramingPreserved(t *testing.T) {
+	clHead := mustReadHead(t, "POST /submit HTTP/1.1\r\nHost: example.com\r\n"+
+		"Content-Length: 5\r\nX-Keep: 1\r\n\r\n")
+	framing, err := requestFraming(clHead)
+	require.NoError(t, err)
+	assert.Equal(t, framingContentLength, framing.mode)
+	assert.Equal(t, int64(5), framing.length)
+	assert.True(t, hasHeadField(stripHopByHop(clHead.Fields), "Content-Length"))
+	assert.True(t, hasHeadField(stripHopByHop(clHead.Fields), "X-Keep"))
+
+	chunkedHead := mustReadHead(t, "POST /submit HTTP/1.1\r\nHost: example.com\r\n"+
+		"Transfer-Encoding: chunked\r\nX-Keep: 1\r\n\r\n")
+	framing, err = requestFraming(chunkedHead)
+	require.NoError(t, err)
+	assert.Equal(t, framingChunked, framing.mode)
+	forwarded := stripHopByHop(chunkedHead.Fields)
+	assert.True(t, hasHeadField(forwarded, "Transfer-Encoding"),
+		"chunk framing needs its framing header or the origin cannot decode it")
+	assert.True(t, hasHeadField(forwarded, "X-Keep"))
+
+	bodyless := mustReadHead(t, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	framing, err = requestFraming(bodyless)
+	require.NoError(t, err)
+	assert.Equal(t, framingNone, framing.mode)
+}
+
+// TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
+// Content-Length with Transfer-Encoding, an oversized field line, more than
+// 128 fields, and CONNECT without host:port.
+func TestHeadStrictRejects(t *testing.T) {
+	t.Run("obs-fold", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nHost: a\r\n\tfolded\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadObsFold)
+	})
+	t.Run("nul", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET /\x00 HTTP/1.1\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadNUL)
+	})
+	t.Run("content-length-with-transfer-encoding", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadFramingConflict)
+	})
+	t.Run("oversized-field-line", func(t *testing.T) {
+		raw := "GET / HTTP/1.1\r\nX-Big: " + strings.Repeat("a", headMaxLineBytes+64) + "\r\n\r\n"
+		_, err := readHead(bufio.NewReader(strings.NewReader(raw)))
+		require.ErrorIs(t, err, errHeadLineTooLong)
+	})
+	t.Run("too-many-fields", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("GET / HTTP/1.1\r\n")
+		for range headMaxFields + 1 {
+			b.WriteString("X-F: v\r\n")
+		}
+		b.WriteString("\r\n")
+		_, err := readHead(bufio.NewReader(strings.NewReader(b.String())))
+		require.ErrorIs(t, err, errHeadTooManyFields)
+	})
+	t.Run("bare-lf", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\nHost: a\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
+	t.Run("connect-without-port", func(t *testing.T) {
+		head := &Head{Line: "CONNECT example.com HTTP/1.1"}
+		_, _, err := requestDestination(head, "CONNECT", "example.com")
+		require.Error(t, err)
+	})
+	t.Run("connect-well-formed", func(t *testing.T) {
+		head := &Head{Line: "CONNECT example.com:443 HTTP/1.1"}
+		target, hostport, err := requestDestination(head, "CONNECT", "example.com:443")
+		require.NoError(t, err)
+		require.Equal(t, "example.com:443", target)
+		require.Equal(t, "example.com:443", hostport)
+	})
+}
+
+// TestHeadConnectionNamedStripped pins that every field named by Connection is
+// stripped along with the fixed hop-by-hop set, and nothing else is (§15.4).
+func TestHeadConnectionNamedStripped(t *testing.T) {
+	head := mustReadHead(t, "GET / HTTP/1.1\r\n"+
+		"Host: example.com\r\n"+
+		"Connection: X-Custom, Keep-Alive\r\n"+
+		"X-Custom: drop-me\r\n"+
+		"Keep-Alive: timeout=5\r\n"+
+		"X-Keep: survive\r\n\r\n")
+	forwarded := stripHopByHop(head.Fields)
+
+	assert.False(t, hasHeadField(forwarded, "Connection"))
+	assert.False(t, hasHeadField(forwarded, "X-Custom"))
+	assert.False(t, hasHeadField(forwarded, "Keep-Alive"))
+	assert.True(t, hasHeadField(forwarded, "X-Keep"))
+	assert.True(t, hasHeadField(forwarded, "Host"))
+	assert.Equal(t, []string{"Host", "X-Keep"}, headFieldNames(forwarded),
+		"surviving fields keep their original relative order")
+}
