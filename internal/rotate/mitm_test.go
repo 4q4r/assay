@@ -1358,3 +1358,213 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 	assert.LessOrEqual(t, cutAge, sessionCap+capSlack,
 		"the cap is absolute from the session start, not the upgrade")
 }
+
+// TestMITMH1RotatesAtRequestBoundary pins the MITM h1.1 row of the §12.2
+// matrix: the pending origin opened at handshake is stale after a bump and is
+// never reused, the first request re-points once and dials under the new exit,
+// and the next bump moves the following request to the exit after that.
+func TestMITMH1RotatesAtRequestBoundary(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(_ int, _ *Head, _ []byte) (fakeReply, bool) {
+			return fakeReply{status: http.StatusOK, body: "ok"}, true
+		})}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	// Three candidates behind one slot: the handshake exit plus two re-points.
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	handshakeAttempts, _, _ := up.counters()
+	require.Equal(t, 1, handshakeAttempts, "the pending origin is opened before the client leg ends")
+	require.Equal(t, uint64(1), harness.engine.RequestRotation())
+
+	br := bufio.NewReader(tlsConn)
+	_, err := io.WriteString(tlsConn, "GET /one HTTP/1.1\r\nHost: mitm.test\r\n\r\n")
+	require.NoError(t, err)
+	_, status, body := readResponse(t, br)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "ok", string(body))
+
+	require.Equal(t, uint64(2), harness.engine.RequestRotation())
+	_, err = io.WriteString(tlsConn, "GET /two HTTP/1.1\r\nHost: mitm.test\r\n\r\n")
+	require.NoError(t, err)
+	_, status, body = readResponse(t, br)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "ok", string(body))
+
+	total, _, _ := up.counters()
+	assert.Equal(t, 3, total,
+		"the stale pending origin was closed: every request dialled a fresh one")
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.Len(t, mappings, 3, "one acquire override and exactly one override per bump")
+	tags := make([]string, 0, len(mappings))
+	for _, mapping := range mappings {
+		_, tag, _ := strings.Cut(mapping, "|")
+		tags = append(tags, tag)
+	}
+	assert.NotEqual(t, tags[0], tags[1], "the request after the first bump opens under a new exit")
+	assert.NotEqual(t, tags[1], tags[2], "the request after the second bump opens under a new exit")
+}
+
+// TestMITMH2RotatesAtStreamBoundary pins the MITM h2 row: the stream that
+// started before the bump keeps its connection and finishes unaffected, the
+// stream starting after it re-points once, and exactly one override fires for
+// that bump.
+func TestMITMH2RotatesAtStreamBoundary(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/a":
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			_, _ = io.WriteString(w, "a-ok")
+		default:
+			_, _ = io.WriteString(w, "b-ok")
+		}
+	})
+	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, originHandler)}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	type result struct {
+		path   string
+		status int
+		body   string
+		err    error
+	}
+	results := make(chan result, 2)
+	roundTrip := func(path string) {
+		request := &http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "mitm.test", Path: path},
+			Host:   "mitm.test",
+			Header: make(http.Header),
+		}
+		response, err := clientConn.RoundTrip(request)
+		if err != nil {
+			results <- result{path: path, err: err}
+			return
+		}
+		body, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		results <- result{path: path, status: response.StatusCode, body: string(body), err: readErr}
+	}
+
+	go roundTrip("/a")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first stream never reached the origin")
+	}
+
+	require.Equal(t, uint64(1), harness.engine.RequestRotation())
+	go roundTrip("/b")
+
+	var second result
+	select {
+	case second = <-results:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the post-bump stream")
+	}
+	require.NoError(t, second.err)
+	require.Equal(t, "/b", second.path)
+	assert.Equal(t, "b-ok", second.body)
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.Len(t, mappings, 2, "exactly one acquire and one re-point for one bump")
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+	assert.NotEqual(t, acquiredTag, rotatedTag, "the later stream dials the new exit")
+	total, _, _ := up.counters()
+	assert.Equal(t, 2, total, "the earlier stream kept its pending-origin connection")
+
+	close(release)
+	var first result
+	select {
+	case first = <-results:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the pre-bump stream")
+	}
+	require.NoError(t, first.err)
+	assert.Equal(t, "/a", first.path)
+	assert.Equal(t, "a-ok", first.body, "the earlier stream finishes unaffected")
+}
+
+// TestMITMRotateWithoutSlotAcquiresCurrentPool pins the no-slot clause for the
+// MITM session: a boundary with no slot only consumes the bump, and the next
+// acquire takes a slot from the current pool without a rotation error.
+func TestMITMRotateWithoutSlotAcquiresCurrentPool(t *testing.T) {
+	up := &fakeUpstream{}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg, nil, up, nil)
+	session := &mitmSession{handle: harness.server.sessions.register()}
+	t.Cleanup(func() {
+		session.release(harness.server)
+		harness.server.sessions.unregister(session.handle)
+	})
+
+	require.Equal(t, uint64(1), harness.engine.RequestRotation())
+	session.repoint(context.Background(), harness.server)
+	require.Nil(t, session.slot, "the boundary never invents a slot")
+	require.False(t, session.handle.epochStale(), "the bump is consumed")
+
+	slot, err := session.acquire(context.Background(), harness.server)
+	require.NoError(t, err)
+	require.NotNil(t, slot)
+	assert.Equal(t, slot, session.slot)
+
+	calls, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	assert.Equal(t, 1, calls, "the acquire is the only override; nothing rotated")
+	_, tag, _ := strings.Cut(mappings[0], "|")
+	assert.Equal(t, slot.OutboundTag, tag)
+}
+
+// TestMITMUpgradeMarkedOpaque pins the MITM 101 row: the connection handle is
+// marked opaque before the upgrade relay and stays counted as skipped.
+func TestMITMUpgradeMarkedOpaque(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(_ int, _ *Head, _ []byte) (fakeReply, bool) {
+			return fakeReply{
+				status: http.StatusSwitchingProtocols,
+				fields: []HeaderField{
+					{Name: "Upgrade", Value: "websocket"},
+					{Name: "Connection", Value: "Upgrade"},
+				},
+			}, true
+		})}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg, nil, up, roots)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	_, err := io.WriteString(tlsConn, "GET /ws HTTP/1.1\r\nHost: mitm.test\r\n"+
+		"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(tlsConn)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(harness.logs.String(), "event=intercept_upgrade_opaque host=mitm.test")
+	}, time.Second, 5*time.Millisecond)
+	active, opaque := harness.server.sessions.Counts()
+	require.Equal(t, 1, active)
+	require.Equal(t, 1, opaque, "the MITM 101 session is opaque")
+	assert.Zero(t, active-opaque, "a rotate would count it skipped, never marked")
+
+	calls, _ := harness.engine.core.(*engineFakeCore).recorded()
+	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
+	assert.Equal(t, 1, calls, "an opaque session is never re-pointed")
+}

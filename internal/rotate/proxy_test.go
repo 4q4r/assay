@@ -216,6 +216,7 @@ type proxyHarness struct {
 	core     *engineFakeCore
 	upstream *fakeUpstream
 	logs     *safeLog
+	server   *Server
 }
 
 func testNodes(count int) []model.SelectedNode {
@@ -279,6 +280,7 @@ func newProxyHarness(
 		core:     core,
 		upstream: up,
 		logs:     logs,
+		server:   server,
 	}
 	go server.ServeHTTP(context.Background(), serverConn)
 	t.Cleanup(func() {
@@ -1207,4 +1209,151 @@ func TestProxyCountersRequestsTriggersRetriesSkipped(t *testing.T) {
 	assert.Equal(t, uint64(1), skipCounters.ReplaySkipped.Load(), "rotation_replay_skipped_total")
 	assert.Equal(t, uint64(1), skipCounters.SkipByReason.Load("committed"),
 		"rotation_replay_skipped_total{reason}")
+}
+
+// TestPlainSessionRotatesAtRequestBoundary pins the plain HTTP row of the
+// §12.2 boundary matrix: a control rotate marks the session, the request that
+// follows re-points the held slot onto the next exit before it dials, and the
+// response already in flight is delivered unchanged.
+func TestPlainSessionRotatesAtRequestBoundary(t *testing.T) {
+	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
+		return fakeReply{status: http.StatusOK, body: fmt.Sprintf("body-%d", attempt)}
+	}}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, status, body := readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "body-0", string(body), "the in-flight response is never interrupted")
+
+	calls, mappings := harness.core.recorded()
+	require.Equal(t, 1, calls)
+	firstTag := strings.TrimPrefix(mappings[0], engineBalancerPrefix(0))
+	slotIndex := harness.engine.LiveSlots()[0].Index
+
+	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
+
+	harness.send(t, "GET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, status, body = readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "body-1", string(body))
+
+	calls, mappings = harness.core.recorded()
+	require.Equal(t, 2, calls, "the boundary re-point applies exactly one override")
+	secondTag := strings.TrimPrefix(mappings[1], engineBalancerPrefix(0))
+	assert.NotEqual(t, firstTag, secondTag, "the second request opens under the new exit")
+	assert.Equal(t, slotIndex, harness.engine.LiveSlots()[0].Index, "the slot index stays, the exit moves")
+	_ = harness.client.Close()
+}
+
+// engineBalancerPrefix is the fake core's mapping prefix for one slot.
+func engineBalancerPrefix(index int) string { return fmt.Sprintf("rot_%d|", index) }
+
+// TestPlainSessionRotateBumpWithoutSlot pins the no-slot clause: when the
+// boundary cannot rotate (no next node), the session ends up holding no slot
+// and the lazy acquire selects from the current pool without an error.
+func TestPlainSessionRotateBumpWithoutSlot(t *testing.T) {
+	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
+		return fakeReply{status: http.StatusOK, body: fmt.Sprintf("body-%d", attempt)}
+	}}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	// Only one node: the boundary rotation has nowhere to go.
+	nodes := testNodes(1)
+	harness.engine.Update(engineSelection(nodes...), nil, nil)
+
+	harness.send(t, "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, status, body := readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "body-0", string(body))
+
+	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
+
+	harness.send(t, "GET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, status, body = readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status, "a failed boundary rotation is recovered by the lazy acquire")
+	assert.Equal(t, "body-1", string(body))
+	assert.Contains(t, harness.logs.String(), "event=rotation_failed reason=rotate")
+
+	_, mappings := harness.core.recorded()
+	require.Len(t, mappings, 2)
+	assert.Equal(t, strings.SplitN(mappings[0], "|", 2)[1], strings.SplitN(mappings[1], "|", 2)[1],
+		"the current pool serves the recovered acquire")
+	_ = harness.client.Close()
+}
+
+// TestOpaqueConnectCountedSkipped pins the CONNECT row: the session is marked
+// opaque before the tunnel relay, so a rotate arriving while it is open skips
+// it (marked = active - opaque), and the tunnel bytes still flow.
+func TestOpaqueConnectCountedSkipped(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	registry := harness.server.Sessions()
+	require.Eventually(t, func() bool {
+		_, opaque := registry.Counts()
+		return opaque == 1
+	}, time.Second, 5*time.Millisecond, "the tunnel session is marked opaque before the relay")
+
+	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
+	active, opaque := registry.Counts()
+	assert.Equal(t, 1, active)
+	assert.Equal(t, 1, opaque)
+	assert.Zero(t, active-opaque, "an opaque tunnel is counted skipped, never marked")
+
+	_, err := io.WriteString(harness.client, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(harness.clientBR, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo), "a rotate never interrupts an open tunnel")
+}
+
+// TestUpgrade101MarkedOpaque pins the plain 101 row: the session is marked
+// opaque before the upgrade relay and stays usable across a rotate.
+func TestUpgrade101MarkedOpaque(t *testing.T) {
+	up := &fakeUpstream{}
+	up.tunnel = func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, head, err := readRawHead(br)
+		if err != nil {
+			return
+		}
+		up.mu.Lock()
+		up.heads = append(up.heads, head)
+		up.mu.Unlock()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = io.Copy(conn, br)
+	}
+	cfg := testProxyConfig()
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
+		"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, head, err := readRawHead(harness.clientBR)
+	require.NoError(t, err)
+	status, err := headStatus(head.Line)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+
+	registry := harness.server.Sessions()
+	active, opaque := registry.Counts()
+	require.Equal(t, 1, active)
+	require.Equal(t, 1, opaque, "a 101 tunnel is opaque before the relay")
+
+	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
+	_, err = io.WriteString(harness.client, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(harness.clientBR, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo))
 }

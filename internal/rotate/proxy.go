@@ -67,6 +67,7 @@ type Server struct {
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
 	mitm     *interceptor
 	mimicry  mimicry.Shim
+	sessions *sessionRegistry
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
@@ -86,6 +87,7 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 		clock:    opts.Clock,
 		logOut:   opts.LogOut,
 		dial:     opts.Dial,
+		sessions: newSessionRegistry(engine),
 	}
 	if cfg.Intercept || cfg.QUIC.Enabled {
 		caDir := opts.caDir
@@ -128,6 +130,12 @@ func (s *Server) logf(format string, args ...any) {
 	}
 	_, _ = fmt.Fprintf(s.logOut, format, args...)
 }
+
+// Sessions exposes the server-owned session registry to the control surface;
+// it is an explicit dependency, never a global.
+//
+//nolint:revive // the brief pins this accessor name and return; the registry stays package-private.
+func (s *Server) Sessions() *sessionRegistry { return s.sessions }
 
 func (s *Server) upstreamAddr() string {
 	port := s.cfg.InternalPort
@@ -190,6 +198,8 @@ func (s *Server) safeServe(serve func()) {
 // acquisition, CONNECT tunnels and the plain replay pipeline.
 func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
+	handle := s.sessions.register()
+	defer s.sessions.unregister(handle)
 	conn = newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
 	clientBR := bufio.NewReaderSize(conn, proxyReadBuffer)
 	sessionStart := s.clock.Now()
@@ -219,15 +229,25 @@ func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 		if !s.authorize(conn, head) {
 			return
 		}
+		// Control-plane rotation boundary (§12.2): the epoch is applied once
+		// per bump, before any slot use or origin dial. An in-flight response
+		// was already delivered; the next request opens under the new exit. A
+		// session with no slot only records the bump — its lazy acquire
+		// already selects from the current pool.
+		if s.engine != nil && handle.epochStale() {
+			if slot != nil {
+				slot = s.rotateForNextRequest(ctx, slot)
+			}
+		}
 		if strings.EqualFold(method, "CONNECT") {
-			s.handleConnect(ctx, conn, clientBR, head, method, target, &slot)
+			s.handleConnect(ctx, conn, clientBR, head, method, target, &slot, handle)
 			return
 		}
 		if !s.prepareSlot(ctx, conn, &slot, &requests) {
 			return
 		}
 		keepAlive, err := s.handleRequest(ctx, conn, clientBR, head, method, target, version,
-			&slot, sessionStart, requests+1)
+			&slot, sessionStart, requests+1, handle)
 		if err != nil {
 			return
 		}
@@ -434,6 +454,7 @@ func (s *Server) handleRequest(
 	slotPtr **Slot,
 	sessionStart time.Time,
 	requestNumber int,
+	handle *sessionHandle,
 ) (bool, error) {
 	originTarget, hostport, err := requestDestination(head, method, target)
 	if err != nil {
@@ -441,7 +462,7 @@ func (s *Server) handleRequest(
 		return false, err
 	}
 	return s.forwardPlain(ctx, client, clientBR, head, method, originTarget, version, hostport,
-		slotPtr, sessionStart, requestNumber)
+		slotPtr, sessionStart, requestNumber, handle)
 }
 
 // buildForwardedHead strips hop-by-hop fields and, only when the client asked
@@ -481,6 +502,7 @@ func (s *Server) forwardPlain(
 	slotPtr **Slot,
 	sessionStart time.Time,
 	requestNumber int,
+	handle *sessionHandle,
 ) (bool, error) {
 	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
 	retries := 0
@@ -502,12 +524,12 @@ func (s *Server) forwardPlain(
 			return false, nil
 		}
 		outcome, attemptErr := s.runAttempt(ctx, client, clientBR, forwardedHead, method, hostport,
-			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer, pending)
+			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer, pending, handle)
 		if attemptErr != nil {
 			return false, attemptErr
 		}
 		if outcome.attempt.status == http.StatusSwitchingProtocols {
-			s.relayUpgrade(client, clientBR, outcome.upstream, outcome.upstreamBR, outcome.attempt)
+			s.relayPlainUpgrade(client, clientBR, outcome.upstream, outcome.upstreamBR, outcome.attempt, handle)
 			return false, nil
 		}
 
@@ -620,6 +642,7 @@ func (s *Server) runAttempt(
 	bodySent *bool,
 	bodyBuffer *replayBuffer,
 	pending *establishedTunnel,
+	handle *sessionHandle,
 ) (*attemptOutcome, error) {
 	upstream, upstreamBR, err := s.attemptTunnel(ctx, client, slot, hostport, pending)
 	if err != nil {
@@ -638,7 +661,7 @@ func (s *Server) runAttempt(
 			// §7.1/R42: after a 101 the connection is an opaque tunnel. It uses
 			// the same relay and R35 deadlines as the post-body 101 path, and no
 			// path may close the upstream instead.
-			s.relayUpgrade(client, clientBR, upstream, upstreamBR, upgrade)
+			s.relayPlainUpgrade(client, clientBR, upstream, upstreamBR, upgrade, handle)
 			return nil, errSessionFinished
 		}
 		if finished {
@@ -1114,6 +1137,23 @@ func requireChunkCRLFTo(dst io.Writer, src *bufio.Reader) error {
 // relayUpgrade forwards a 101 response and then relays both directions raw.
 // The upgraded connection is an opaque tunnel under the same idle/hard deadline
 // regime as CONNECT (§7.1, §12.3).
+// relayPlainUpgrade marks the session opaque before handing a plain 101
+// connection to the upgrade relay (§12.2): once the tunnel starts, a rotate
+// arriving later counts the session skipped and never interrupts it.
+func (s *Server) relayPlainUpgrade(
+	client net.Conn,
+	clientBR *bufio.Reader,
+	upstream net.Conn,
+	upstreamBR *bufio.Reader,
+	attempt *plainAttempt,
+	handle *sessionHandle,
+) {
+	if handle != nil {
+		handle.markOpaque()
+	}
+	s.relayUpgrade(client, clientBR, upstream, upstreamBR, attempt)
+}
+
 func (s *Server) relayUpgrade(
 	client net.Conn,
 	clientBR *bufio.Reader,
@@ -1435,6 +1475,7 @@ func (s *Server) handleConnect(
 	head *Head,
 	method, target string,
 	slotPtr **Slot,
+	handle *sessionHandle,
 ) {
 	_, hostport, err := requestDestination(head, method, target)
 	if err != nil {
@@ -1444,7 +1485,7 @@ func (s *Server) handleConnect(
 	if s.mitm != nil {
 		switch s.mitm.action(hostport) {
 		case interceptTLS:
-			s.handleIntercept(ctx, client, clientBR, hostport)
+			s.handleIntercept(ctx, client, clientBR, hostport, handle)
 			return
 		case interceptBypass:
 			s.logf("event=intercept_bypass host=%s\n", logHost(hostport))
@@ -1463,6 +1504,11 @@ func (s *Server) handleConnect(
 	if _, writeErr := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); writeErr != nil {
 		_ = upstream.Close()
 		return
+	}
+	// The opaque tunnel runs to session end: mark before the relay so a rotate
+	// arriving while it is open only counts it skipped (§12.2).
+	if handle != nil {
+		handle.markOpaque()
 	}
 	s.relayTunnel(ctx, client, clientBR, upstream, upstreamBR, slotPtr, hostport)
 }
