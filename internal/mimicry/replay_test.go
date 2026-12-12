@@ -465,13 +465,43 @@ func greaseTuple(t *testing.T, record []byte) []uint16 {
 }
 
 // TestGreaseRerandomized pins that two replays never share their GREASE
-// values: the spec is cached, the draw is per connection.
+// values: the spec is cached, the draw is per connection. It also pins the
+// template-level representation: every captured GREASE extension must stay a
+// UtlsGREASEExtension placeholder, because any other representation (a static
+// value or a GenericExtension carrying a GREASE id) would replay that slot
+// unchanged on every connection.
 func TestGreaseRerandomized(t *testing.T) {
 	origin := newRecordingOrigin(t, []string{"localhost"}, []string{"h2", "http/1.1"})
 	shim := newReplayShim(Options{SystemRoots: origin.roots})
 	capture, err := captureFromBytes(t, shim, loadFixture(t, "chrome-replay.bin"))
 	require.NoError(t, err)
 	require.Equal(t, VerdictReplayable, capture.Verdict)
+
+	spec, err := shim.capturedSpec(capture, "localhost")
+	require.NoError(t, err)
+	capturedGrease := 0
+	ids, err := extensionIDs(capture.Hello)
+	require.NoError(t, err)
+	for _, id := range ids {
+		if isGREASEID(id) {
+			capturedGrease++
+		}
+	}
+	require.Positive(t, capturedGrease, "the captured fixture must carry GREASE extensions")
+	placeholders := 0
+	for _, extension := range spec.Extensions {
+		switch ext := extension.(type) {
+		case *utls.UtlsGREASEExtension:
+			assert.Equal(t, uint16(utls.GREASE_PLACEHOLDER), ext.Value,
+				"a captured GREASE extension must be a per-connection placeholder")
+			placeholders++
+		case *utls.GenericExtension:
+			assert.False(t, isGREASEID(ext.Id),
+				"GREASE id %#x must be a UtlsGREASEExtension, not a GenericExtension", ext.Id)
+		}
+	}
+	assert.Equal(t, capturedGrease, placeholders,
+		"every captured GREASE extension is replayed as a per-connection placeholder")
 
 	seen := make(map[string]bool)
 	for index := range 4 {
