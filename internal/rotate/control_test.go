@@ -89,17 +89,24 @@ func newControlFixture(t *testing.T) *controlFixture {
 	}
 }
 
+// controlTestTimeout bounds client-side waits in these tests. The Windows
+// -race leg runs the whole suite on a 2-vCPU runner, where a race-instrumented
+// daemon goroutine can be scheduled seconds after the client writes its body;
+// a 5s deadline turned that scheduling delay into i/o timeouts on correct
+// code. The wait stays bounded: the CI job timeout still catches a real hang.
+const controlTestTimeout = 30 * time.Second
+
 // exchange sends one raw control body and returns everything the daemon
 // replied. The caller decides whether a reply is expected at all.
 func exchange(t *testing.T, socket, raw string) ([]byte, error) {
 	t.Helper()
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	dialer := &net.Dialer{Timeout: controlTestTimeout}
 	conn, err := dialer.DialContext(context.Background(), "unix", socket)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(controlTestTimeout)); err != nil {
 		return nil, err
 	}
 	if _, err := io.WriteString(conn, raw); err != nil {
@@ -367,7 +374,7 @@ func TestRotateNowNonBlocking(t *testing.T) {
 	harness.send(t, "GET http://example.com/park HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(controlTestTimeout):
 		t.Fatal("the origin never received the request")
 	}
 
@@ -381,6 +388,8 @@ func TestRotateNowNonBlocking(t *testing.T) {
 		raw, callErr := exchange(t, control.SocketPath(), rotateRequest)
 		replied <- reply{body: raw, err: callErr}
 	}()
+	// This bound is the assertion itself: a non-blocking rotate replies while
+	// the origin is still parked, so the timeout case below must stay unreached.
 	select {
 	case outcome := <-replied:
 		require.NoError(t, outcome.err)
@@ -448,7 +457,7 @@ func TestRotateNowCountsMarkedAndOpaque(t *testing.T) {
 	require.Eventually(t, func() bool {
 		active, opaque := registry.Counts()
 		return active == 2 && opaque == 1
-	}, 2*time.Second, 5*time.Millisecond, "both sessions are registered, the tunnel is opaque")
+	}, controlTestTimeout, 5*time.Millisecond, "both sessions are registered, the tunnel is opaque")
 
 	var reply struct {
 		Marked  int    `json:"marked"`
