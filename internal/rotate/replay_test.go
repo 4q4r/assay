@@ -433,6 +433,55 @@ func TestNoReplayAfterServerByte(t *testing.T) {
 	assert.Equal(t, 1, calls, "no rotation happened after the commit")
 }
 
+// TestOpaqueCommitDropsRetryBuffer pins the second half of §9.5: once any
+// server byte reached the client the retention buffer is dropped and the
+// tunnel stops being replayable, even though the client bytes that would
+// otherwise satisfy the retry preconditions are still in the buffer.
+func TestOpaqueCommitDropsRetryBuffer(t *testing.T) {
+	up := &fakeUpstream{}
+	up.tunnel = func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return
+		}
+		if attempt > 0 {
+			// A post-commit retry must never be entered; fail every retry so
+			// the loop reaches its retry bound and the terminal EOF stays
+			// observable.
+			return
+		}
+		_, _ = conn.Write([]byte("w"))
+		// Transport failure after exactly one server byte.
+	}
+	cfg := testProxyConfig()
+	cfg.MaxRetries = 3
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// The retained chunk makes the tunnel retry-eligible until the commit.
+	_, err := io.WriteString(harness.client, "hello")
+	require.NoError(t, err)
+	one := make([]byte, 1)
+	_, err = io.ReadFull(harness.clientBR, one)
+	require.NoError(t, err)
+	require.Equal(t, "w", string(one))
+
+	// Terminal event: a committed tunnel closes the client instead of
+	// retrying. A retry would keep the client open and add attempts.
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = harness.clientBR.ReadByte()
+	require.ErrorIs(t, err, io.EOF, "a committed tunnel must close the client, not retry")
+
+	attempts, connects, _ := up.counters()
+	assert.Equal(t, 1, attempts, "a committed tunnel is never reopened")
+	assert.Equal(t, 1, connects)
+	calls, _ := harness.core.recorded()
+	assert.Equal(t, 1, calls, "no rotation happened after the commit")
+}
+
 // TestRotateReusesSameSlot is the engine-level R33 contract: the slot identity
 // survives, the exit changes, the override is re-pointed once and the old node
 // is parked by the built-in cycle.
