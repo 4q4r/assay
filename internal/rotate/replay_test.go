@@ -369,6 +369,45 @@ func TestOpaqueRetryBeforeFirstServerByte(t *testing.T) {
 	assert.NotEqual(t, firstTag, retryTag)
 }
 
+// TestOpaqueFirstChunkSurvivesConsecutiveRetries pins §9.5 for the whole retry
+// loop: the retained client bytes are not dropped between attempts, so two
+// transport failures before any server byte still replay the very first chunk
+// on the third tunnel.
+func TestOpaqueFirstChunkSurvivesConsecutiveRetries(t *testing.T) {
+	up := &fakeUpstream{}
+	up.tunnel = func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return
+		}
+		if attempt < 2 {
+			// Transport failure before a single server byte.
+			return
+		}
+		_, _ = conn.Write([]byte("world"))
+	}
+	cfg := testProxyConfig()
+	cfg.MaxRetries = 2
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	_, err := io.WriteString(harness.client, "hello")
+	require.NoError(t, err)
+	reply := make([]byte, 5)
+	_, err = io.ReadFull(harness.clientBR, reply)
+	require.NoError(t, err, "the retained chunk must survive every retry")
+	assert.Equal(t, "world", string(reply))
+
+	attempts, connects, _ := up.counters()
+	assert.Equal(t, 3, attempts, "the tunnel was reopened twice")
+	assert.Equal(t, 3, connects)
+	calls, _ := harness.core.recorded()
+	assert.Equal(t, 3, calls, "the slot was rotated twice")
+}
+
 // TestNoReplayAfterServerByte pins that once any server byte reached the
 // client, the tunnel is no longer replayable.
 func TestNoReplayAfterServerByte(t *testing.T) {

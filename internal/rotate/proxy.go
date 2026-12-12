@@ -1486,13 +1486,6 @@ func (t *tunnelState) retainedBytes() []byte {
 	return append([]byte(nil), t.retained...)
 }
 
-func (t *tunnelState) reset() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.committed = false
-	t.retained = nil
-}
-
 type tunnelResult struct {
 	fromClient bool
 	err        error
@@ -1632,7 +1625,6 @@ func (s *Server) relayTunnel(
 	}()
 
 	for {
-		state.reset()
 		upstreamDone := make(chan tunnelResult, 1)
 		go func() {
 			upstreamDone <- pumpUpstreamToClient(upstreamBR, client, state)
