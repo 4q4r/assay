@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -571,6 +572,58 @@ func TestFreshUpstreamTunnelPerRequest(t *testing.T) {
 	for i, connect := range up.connect {
 		assert.Equal(t, "CONNECT example.com:80 HTTP/1.1", connect.Line, "connect %d", i)
 	}
+}
+
+// TestPlainReplayEstablishmentFailure502FreesSlot pins the plain-path mapping
+// of a failed replacement-tunnel establishment: the client receives the
+// transport-failure answer (502, never the rotation 503), the dead slot is not
+// retried, and the engine returns the slot index to the free pool.
+func TestPlainReplayEstablishmentFailure502FreesSlot(t *testing.T) {
+	up := &fakeUpstream{
+		script: scriptedFailover(http.StatusTooManyRequests),
+		dialErr: func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("replay establishment refused")
+			}
+			return nil
+		},
+	}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	cfg.MaxRetries = 1
+	// The rotation and its failed establishment cool two nodes; the third
+	// stays selectable for the free-pool probe.
+	harness := newProxyHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusTooManyRequests)}, testNodes(3), up, ServerOptions{})
+
+	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, status, body := readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusBadGateway, status,
+		"a failed establishment is an origin-connection failure, never a rotation 503")
+	assert.Equal(t, "upstream connection failed\n", string(body))
+
+	dials, connects, _ := up.counters()
+	assert.Equal(t, 2, dials, "one session dial plus the failed replay dial, no retried dead slot")
+	assert.Equal(t, 1, connects, "no request reaches the origin on the failed replay")
+	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
+		"the failed replacement-tunnel establishment is counted")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=rotation_transport_error")
+	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
+
+	requireSlotReusable(t, harness.engine)
+}
+
+// requireSlotReusable proves a failed establishment returned its slot index to
+// the free pool: the probe acquisition must succeed instead of waiting out the
+// acquire timeout. The caller keeps at least one selectable candidate.
+func requireSlotReusable(t *testing.T, engine *Engine) {
+	t.Helper()
+	slot, err := engine.Acquire(context.Background(), "probe")
+	require.NoError(t, err, "the failed replay establishment must free its slot index")
+	assert.NotEmpty(t, engineBoundTag(engine, slot.Index),
+		"the probe acquisition is bound to an exit")
+	engine.Release(slot)
 }
 
 // TestProxyHugeChunkSizeDoesNotPanic pins F1/R34: an origin chunk line of

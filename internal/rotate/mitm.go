@@ -165,6 +165,45 @@ func (m *mitmSession) rotate(ctx context.Context, s *Server, trigger string) err
 	return nil
 }
 
+// rotateEstablished rotates the session slot and opens the replacement tunnel
+// as one critical section (§9.7): the engine holds the slot's establishment
+// lock across the override and the CONNECT handshake, so the exit cannot move
+// between them. The origin TLS handshake completes outside the lock, when the
+// retry attempt asks for the tunnel. A nil tunnel means the session had to
+// acquire a slot first; the caller then opens its own tunnel through
+// nextOrigin.
+func (m *mitmSession) rotateEstablished(
+	ctx context.Context,
+	s *Server,
+	trigger, hostport string,
+) (*establishedTunnel, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.slot == nil {
+		slot, err := s.acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		m.slot = slot
+		return nil, nil
+	}
+	var tunnel *establishedTunnel
+	rotated, err := s.engine.RotateEstablished(ctx, m.slot, trigger, nil, func(slot *Slot) error {
+		conn, br, openErr := s.openTunnel(ctx, slot, hostport)
+		if openErr != nil {
+			return fmt.Errorf("%w: %w", errEstablishTunnel, openErr)
+		}
+		tunnel = &establishedTunnel{conn: conn, br: br}
+		return nil
+	})
+	if err != nil {
+		m.slot = nil
+		return nil, err
+	}
+	m.slot = rotated
+	return tunnel, nil
+}
+
 func (m *mitmSession) release(s *Server) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -820,9 +859,10 @@ func (s *Server) serveMITMH1Request(
 	retries := 0
 	request := mitmRequestFromHead(head, method, target, version)
 	body := newMITMWireBody(clientBR, framing, clampBytes(s.cfg.MaxReplayBody.Bytes))
+	var opened *establishedTunnel
 
 	for {
-		attempt, err := session.nextOrigin(ctx, s, hostport, captured)
+		attempt, err := s.h1OriginAttempt(ctx, session, opened, hostport, captured)
 		if err != nil {
 			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
 			s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
@@ -846,9 +886,9 @@ func (s *Server) serveMITMH1Request(
 			s.engine.counters.Retries.Add(1)
 			attempt.close()
 			retries++
-			if err = session.rotate(ctx, s, trigger.Name); err != nil {
-				s.logf("event=rotation_failed reason=rotate host=%s\n", logHost(hostport))
-				s.writeMITMStatus(client, http.StatusServiceUnavailable, "rotation failed\n")
+			opened, err = session.rotateEstablished(ctx, s, trigger.Name, hostport)
+			if err != nil {
+				s.answerH1RotationFailure(client, hostport, err)
 				return false
 			}
 			continue
@@ -877,6 +917,34 @@ func (s *Server) serveMITMH1Request(
 		}
 		return keepAlive
 	}
+}
+
+// h1OriginAttempt returns the origin attempt for one h1 request attempt: the
+// tunnel the rotation opened for a replay, or a session-scoped connection.
+func (s *Server) h1OriginAttempt(
+	ctx context.Context,
+	session *mitmSession,
+	opened *establishedTunnel,
+	hostport string,
+	captured []string,
+) (*mitmAttempt, error) {
+	if opened != nil {
+		return s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured)
+	}
+	return session.nextOrigin(ctx, s, hostport, captured)
+}
+
+// answerH1RotationFailure writes the client answer for a failed replay
+// rotation: a failed establishment is an origin-connection failure, any other
+// rotation error is a 503.
+func (s *Server) answerH1RotationFailure(client net.Conn, hostport string, err error) {
+	if errors.Is(err, errEstablishTunnel) {
+		s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+		s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
+		return
+	}
+	s.logf("event=rotation_failed reason=rotate host=%s\n", logHost(hostport))
+	s.writeMITMStatus(client, http.StatusServiceUnavailable, "rotation failed\n")
 }
 
 // mitmReplayable is the replay gate for one intercepted attempt: the same
@@ -1085,8 +1153,14 @@ func (s *Server) handleMITMH2Stream(
 	intercepted := mitmRequestFromHTTP(request)
 	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
 	retries := 0
+	var opened *establishedTunnel
 	for {
-		attempt, err := session.nextOrigin(ctx, s, hostport, captured)
+		var attempt *mitmAttempt
+		if opened != nil {
+			attempt, err = s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured)
+		} else {
+			attempt, err = session.nextOrigin(ctx, s, hostport, captured)
+		}
 		if err != nil {
 			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
 			w.WriteHeader(mitmOriginStatus(err))
@@ -1105,7 +1179,15 @@ func (s *Server) handleMITMH2Stream(
 			s.engine.counters.Retries.Add(1)
 			attempt.close()
 			retries++
-			if err = session.rotate(ctx, s, trigger.Name); err != nil {
+			opened, err = session.rotateEstablished(ctx, s, trigger.Name, hostport)
+			if err != nil {
+				if errors.Is(err, errEstablishTunnel) {
+					// The replacement tunnel failed to open: the same answer
+					// as any other origin-connection failure.
+					s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
+					w.WriteHeader(mitmOriginStatus(err))
+					return
+				}
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}

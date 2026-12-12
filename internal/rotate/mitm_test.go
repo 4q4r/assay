@@ -697,6 +697,262 @@ func TestMITMH2ReplayRotatesSlot(t *testing.T) {
 	assert.GreaterOrEqual(t, retryOverrides, uint64(1))
 }
 
+// TestMITMH2ReplayUsesRotatedExit pins the §9.7 exit handoff: the retried
+// stream's origin tunnel is the tunnel the rotation opened under the
+// establishment lock, so it carries the post-rotation exit tag.
+func TestMITMH2ReplayUsesRotatedExit(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var attempts atomic.Int64
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", "131072")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(bytes.Repeat([]byte{'x'}, 128<<10))
+			return
+		}
+		_, _ = io.WriteString(w, "a-ok")
+	})
+	baseTunnel := h2Tunnel(originConfig, originHandler)
+	var enginePtr atomic.Pointer[Engine]
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, target string) {
+		if engine := enginePtr.Load(); engine != nil {
+			dialMu.Lock()
+			dialTags[attempt] = engineBoundTag(engine, 0)
+			dialMu.Unlock()
+		}
+		baseTunnel(attempt, conn, br, target)
+	}}
+	harness := newMITMHarness(t, testProxyConfig(),
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	enginePtr.Store(harness.engine)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	status, responseBody := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "a-ok", responseBody)
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.GreaterOrEqual(t, len(mappings), 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the first stream dialled the origin")
+	require.True(t, retrySeen, "the retried stream opened a fresh origin tunnel")
+	assert.Equal(t, acquiredTag, firstTag, "the first stream used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retried stream used the post-rotation exit tag")
+	assert.NotEqual(t, acquiredTag, rotatedTag)
+}
+
+// TestMITMH2ReplayEstablishmentFailure502FreesSlot pins the h2 per-stream
+// call-site answer of a failed replay establishment: only the triggering
+// stream is answered with the origin-failure status, the connection keeps
+// serving later streams, and the freed slot index is reusable by the next
+// stream's acquisition.
+func TestMITMH2ReplayEstablishmentFailure502FreesSlot(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var attempts atomic.Int64
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "first")
+			return
+		}
+		_, _ = io.WriteString(w, "b-ok")
+	})
+	up := &fakeUpstream{
+		tunnel: h2Tunnel(originConfig, originHandler),
+		dialErr: func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("replay establishment refused")
+			}
+			return nil
+		},
+	}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// The rotation and its failed establishment cool two nodes; the third
+	// stays selectable for the next stream.
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	status, responseBody := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusBadGateway, status,
+		"the triggering stream is answered with the origin-failure status")
+	assert.Empty(t, responseBody)
+
+	status, responseBody = h2Request(t, clientConn, "/b")
+	require.Equal(t, http.StatusOK, status,
+		"the connection keeps serving streams after the failed replay")
+	assert.Equal(t, "b-ok", responseBody)
+
+	dials, connects, _ := up.counters()
+	assert.Equal(t, 3, dials, "one session dial, the failed replay dial, one stream dial")
+	assert.Equal(t, 2, connects, "no request reaches the origin on the failed replay")
+	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
+		"the failed replacement-tunnel establishment is counted")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=rotation_replay transport=h2")
+	assert.Contains(t, logs, "event=intercept_origin_failed")
+	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
+}
+
+// TestMITMH1ReplayUsesRotatedExit pins the §13.2 item 6 exit handoff for the
+// h1.1 replay: the retried request travels over the tunnel the rotation opened
+// while the slot's establishment lock was held, so the retry dial carries the
+// post-rotation exit tag and happens inside that critical section.
+func TestMITMH1ReplayUsesRotatedExit(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(attempt int, _ *Head, _ []byte) (fakeReply, bool) {
+			if attempt == 0 {
+				return fakeReply{status: http.StatusServiceUnavailable, body: "first"}, true
+			}
+			return fakeReply{status: http.StatusOK, body: "a-ok"}, true
+		})}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// One candidate beyond the single slot: the occupied node cannot be the
+	// rotation's own target.
+	harness.engine.Update(engineSelection(testNodes(2)...), nil, nil)
+
+	// Probe the establishment lock at every upstream dial: the session-scoped
+	// dial runs outside it, the replay's replacement tunnel inside it. TryLock
+	// reports false when the requesting goroutine itself holds the mutex.
+	var enginePtr atomic.Pointer[Engine]
+	// cfg.Slots is 1 and the engine has no probe slots, so the session holds
+	// slot index 0. Pin that instead of deriving the index from the slice: a
+	// ProbeMaxParallel shift would silently make the probe watch another slot.
+	require.Zero(t, cfg.ProbeMaxParallel, "no probe entries exist at the session slot index")
+	const slotIndex = 0
+	var dialMu sync.Mutex
+	dialTags := map[int]string{}
+	dialLocked := map[int]bool{}
+	dials := 0
+	probe := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if engine := enginePtr.Load(); engine != nil {
+			locked := !engine.establish[slotIndex].TryLock()
+			if !locked {
+				engine.establish[slotIndex].Unlock()
+			}
+			tag := engineBoundTag(engine, slotIndex)
+			dialMu.Lock()
+			dialTags[dials] = tag
+			dialLocked[dials] = locked
+			dials++
+			dialMu.Unlock()
+		}
+		return up.dial(ctx, network, address)
+	}
+	harness.server.dial = probe
+	enginePtr.Store(harness.engine)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	_, err := io.WriteString(tlsConn,
+		"GET /replay HTTP/1.1\r\n"+
+			"Host: mitm.test\r\n"+
+			"Connection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(tlsConn)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusOK, status)
+	responseBody, err := io.ReadAll(br)
+	require.NoError(t, err)
+	assert.Equal(t, "a-ok", string(responseBody))
+
+	_, mappings := harness.engine.core.(*engineFakeCore).recorded()
+	require.GreaterOrEqual(t, len(mappings), 2)
+	_, acquiredTag, _ := strings.Cut(mappings[0], "|")
+	_, rotatedTag, _ := strings.Cut(mappings[1], "|")
+
+	dialMu.Lock()
+	firstTag, firstSeen := dialTags[0]
+	retryTag, retrySeen := dialTags[1]
+	firstLocked := dialLocked[0]
+	retryLocked := dialLocked[1]
+	total := dials
+	dialMu.Unlock()
+	require.True(t, firstSeen, "the session dialled the origin")
+	require.True(t, retrySeen, "the replay opened the rotation's tunnel")
+	assert.Equal(t, 2, total,
+		"the replay reused the rotation's tunnel instead of opening a second one")
+	assert.False(t, firstLocked, "the session-scoped dial runs outside the establishment lock")
+	assert.True(t, retryLocked, "the replay tunnel opens while the establishment lock is held")
+	assert.Equal(t, acquiredTag, firstTag, "the first request used the acquired exit")
+	assert.Equal(t, rotatedTag, retryTag,
+		"the retried request used the post-rotation exit tag")
+	assert.NotEqual(t, acquiredTag, rotatedTag)
+}
+
+// TestMITMH1ReplayEstablishmentFailure502FreesSlot pins the h1.1 call-site
+// answer of a failed replay establishment (answerH1RotationFailure): the
+// client gets the origin-failure answer, never the rotation 503, the dead slot
+// is not retried, and the engine frees the slot index.
+func TestMITMH1ReplayEstablishmentFailure502FreesSlot(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{
+		tunnel: h1Tunnel(originConfig, nil,
+			func(attempt int, _ *Head, _ []byte) (fakeReply, bool) {
+				if attempt == 0 {
+					return fakeReply{status: http.StatusServiceUnavailable, body: "first"}, true
+				}
+				return fakeReply{status: http.StatusOK, body: "a-ok"}, true
+			}),
+		dialErr: func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("replay establishment refused")
+			}
+			return nil
+		},
+	}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// The rotation and its failed establishment cool two nodes; the third
+	// stays selectable for the free-pool probe.
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	_, err := io.WriteString(tlsConn,
+		"GET /replay HTTP/1.1\r\n"+
+			"Host: mitm.test\r\n"+
+			"Connection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(tlsConn)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusBadGateway, status,
+		"a failed replay establishment is answered as an origin-connection failure")
+	responseBody, err := io.ReadAll(br)
+	require.NoError(t, err)
+	assert.Equal(t, "origin TLS failed\n", string(responseBody))
+
+	dials, connects, _ := up.counters()
+	assert.Equal(t, 2, dials, "one session dial plus the failed replay dial, no retried dead slot")
+	assert.Equal(t, 1, connects, "no request reaches the origin on the failed replay")
+	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
+		"the failed replacement-tunnel establishment is counted")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=intercept_origin_failed")
+	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
+
+	requireSlotReusable(t, harness.engine)
+}
+
 // TestMITMPinningBreakageDocumented pins the documented pinning failure and
 // the warnings that must accompany CA export.
 func TestMITMPinningBreakageDocumented(t *testing.T) {
