@@ -4,22 +4,34 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"assay/internal/config"
+	"assay/internal/mimicry"
 )
 
 // Bounded probe/extract request defaults (§6.5.4).
+// schemeHTTP and schemeHTTPS name the two probe transport paths; the ordered
+// writer and the h2 pseudo-header scheme share them.
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
 const (
 	probeDefaultTimeout      = 10 * time.Second
 	probeDefaultResponseBody = 64 << 10
@@ -66,7 +78,7 @@ func newProbeRequest(cfg *config.ProbeRequestConfig) (*ProbeRequest, error) {
 		return nil, fmt.Errorf("request url %q: %w", cfg.URL, err)
 	}
 	switch parsed.Scheme {
-	case "http", "https":
+	case schemeHTTP, schemeHTTPS:
 	default:
 		return nil, fmt.Errorf("request url %q must use http or https", cfg.URL)
 	}
@@ -149,9 +161,19 @@ func (e *Engine) doProbe(ctx context.Context, slot *Slot, request ProbeRequest) 
 
 // probeHop issues one bounded request through the node's exit on its own
 // connection. Redirects are handled by doProbe, never here.
+//
+// Every hop dials the rotation inbound and speaks the target scheme itself
+// (§15.7): an HTTPS target is tunneled with CONNECT and carries a real origin
+// TLS handshake, an HTTP target stays absolute-form for in-rot to route. The
+// hop never reuses a client session, cookie jar or credentials beyond the
+// configured headers plus the reserved slot's tunnel credential.
 func (e *Engine) probeHop(ctx context.Context, slot *Slot, request ProbeRequest) (ProbeResult, error) {
 	if e.dialProbe == nil {
 		return ProbeResult{}, errors.New("rotate: probe dialer is not configured")
+	}
+	target, err := url.Parse(request.URL)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe url %q: %w", request.URL, err)
 	}
 	conn, err := e.dialProbe(ctx, slot)
 	if err != nil {
@@ -167,29 +189,291 @@ func (e *Engine) probeHop(ctx context.Context, slot *Slot, request ProbeRequest)
 		return ProbeResult{}, fmt.Errorf("rotate: probe deadline: %w", err)
 	}
 
-	httpRequest, err := http.NewRequestWithContext(
-		ctx, request.Method, request.URL, bytes.NewReader(request.Body))
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("rotate: probe request: %w", err)
-	}
-	for name, value := range request.Headers {
-		httpRequest.Header.Set(name, value)
-	}
-	httpRequest.Header.Set("Proxy-Authorization", probeProxyAuthPrefix+
-		base64.StdEncoding.EncodeToString([]byte(slot.User+":"+slot.Pass)))
-
 	start := e.clock.Now()
-	if err := httpRequest.WriteProxy(conn); err != nil {
+	var result ProbeResult
+	switch target.Scheme {
+	case schemeHTTPS:
+		result, err = e.probeHTTPS(ctx, slot, conn, target, request, start)
+	case schemeHTTP:
+		result, err = e.probeHTTP(slot, conn, target, request, start)
+	default:
+		err = fmt.Errorf("rotate: probe url %q must use http or https", request.URL)
+	}
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	result.Total = e.clock.Now().Sub(start)
+	return result, nil
+}
+
+// probeHostPort returns the CONNECT authority for an HTTPS target.
+func probeHostPort(target *url.URL) (string, error) {
+	host := target.Hostname()
+	if host == "" {
+		return "", fmt.Errorf("rotate: probe url %q has no host", target.String())
+	}
+	port := target.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// probeAuthHeader builds the reserved slot's Basic tunnel credential.
+func probeAuthHeader(slot *Slot) (string, error) {
+	if slot == nil {
+		return "", errors.New("rotate: probe request has no slot")
+	}
+	return probeProxyAuthPrefix + base64.StdEncoding.EncodeToString([]byte(slot.User+":"+slot.Pass)), nil
+}
+
+// probeConfiguredFields returns the configured request headers in
+// deterministic name order. Host, Content-Length and Proxy-Authorization are
+// never taken from the table: the transport sets the first two itself and the
+// tunnel credential must never reach the origin (§15.7).
+func probeConfiguredFields(request ProbeRequest) []HeaderField {
+	names := make([]string, 0, len(request.Headers))
+	for name := range request.Headers {
+		switch {
+		case strings.EqualFold(name, "Host"),
+			strings.EqualFold(name, "Content-Length"),
+			strings.EqualFold(name, "Proxy-Authorization"):
+		default:
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	fields := make([]HeaderField, 0, len(names)+1)
+	for _, name := range names {
+		fields = append(fields, HeaderField{Name: name, Value: request.Headers[name]})
+	}
+	if len(request.Body) > 0 {
+		fields = append(fields, HeaderField{Name: "Content-Length", Value: strconv.Itoa(len(request.Body))})
+	}
+	return fields
+}
+
+// probeOriginHead assembles one origin request head: Host first, then the
+// configured fields in deterministic order. targetURI is origin-form for a
+// tunneled request and absolute-form for a plaintext proxy request.
+func probeOriginHead(method, targetURI, host string, request ProbeRequest) *Head {
+	fields := make([]HeaderField, 0, len(request.Headers)+2)
+	fields = append(fields, HeaderField{Name: "Host", Value: host})
+	fields = append(fields, probeConfiguredFields(request)...)
+	return &Head{Line: method + " " + targetURI + " " + proxyStartLineHTTP11, Fields: fields}
+}
+
+// probeHTTP sends one absolute-form request through the rotation inbound and
+// reads the origin response over the plaintext leg.
+func (e *Engine) probeHTTP(
+	slot *Slot, conn net.Conn, target *url.URL, request ProbeRequest, start time.Time,
+) (ProbeResult, error) {
+	auth, err := probeAuthHeader(slot)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	head := probeOriginHead(request.Method, target.String(), target.Host, request)
+	head.Fields = append(head.Fields, HeaderField{Name: "Proxy-Authorization", Value: auth})
+	if err := writeHead(conn, head); err != nil {
 		return ProbeResult{}, fmt.Errorf("rotate: probe write: %w", err)
 	}
+	if err := writeProbeBody(conn, request); err != nil {
+		return ProbeResult{}, err
+	}
+	return e.readProbeResponse(conn, request, start)
+}
+
+// probeHTTPS tunnels to the target with CONNECT, performs the origin TLS
+// handshake and then issues the request on the negotiated protocol.
+func (e *Engine) probeHTTPS(
+	ctx context.Context, slot *Slot, conn net.Conn, target *url.URL, request ProbeRequest, start time.Time,
+) (ProbeResult, error) {
+	hostport, err := probeHostPort(target)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	auth, err := probeAuthHeader(slot)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	connect := &Head{
+		Line: http.MethodConnect + " " + hostport + " " + proxyStartLineHTTP11,
+		Fields: []HeaderField{
+			{Name: "Host", Value: hostport},
+			{Name: "Proxy-Authorization", Value: auth},
+		},
+	}
+	if err := writeHead(conn, connect); err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe CONNECT write: %w", err)
+	}
+	tunnel, err := probeReadConnect(conn, hostport)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	origin, capture, err := e.probeOriginTLS(ctx, tunnel, hostport)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	switch protocol := probeNegotiatedProtocol(origin); protocol {
+	case alpnH2:
+		return e.probeHTTPSH2(ctx, origin, capture, target, request, start)
+	case "", alpnHTTP11:
+	default:
+		// The ordered h1.1 writer only speaks http/1.1; any other selection is
+		// a loud failure rather than a silent protocol violation.
+		return ProbeResult{}, fmt.Errorf("rotate: probe origin selected unsupported ALPN %q", protocol)
+	}
+	head := probeOriginHead(request.Method, target.RequestURI(), target.Host, request)
+	if err := writeHead(origin, head); err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe origin write: %w", err)
+	}
+	if err := writeProbeBody(origin, request); err != nil {
+		return ProbeResult{}, err
+	}
+	return e.readProbeResponse(origin, request, start)
+}
+
+// writeProbeBody writes the configured request body exactly once. The length
+// was already announced by probeOriginHead.
+func writeProbeBody(w io.Writer, request ProbeRequest) error {
+	if len(request.Body) == 0 {
+		return nil
+	}
+	if _, err := w.Write(request.Body); err != nil {
+		return fmt.Errorf("rotate: probe body write: %w", err)
+	}
+	return nil
+}
+
+// probeReadConnect reads the rotation inbound's CONNECT answer and returns the
+// tunnel continuation. Every byte past the response head belongs to the origin
+// TLS handshake, so the tunnel is served through the same buffered reader.
+func probeReadConnect(conn net.Conn, hostport string) (net.Conn, error) {
 	reader := bufio.NewReaderSize(conn, probeReadBufferBytes)
-	response, err := http.ReadResponse(reader, httpRequest)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return nil, fmt.Errorf("rotate: probe CONNECT read: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("rotate: probe CONNECT %s answered %d", hostport, response.StatusCode)
+	}
+	// A CONNECT 200 carries no message body; framing headers here would make
+	// the response object consume tunnel bytes, so they are refused loudly.
+	if response.ContentLength > 0 || len(response.TransferEncoding) > 0 {
+		return nil, fmt.Errorf("rotate: probe CONNECT %s carried a message body", hostport)
+	}
+	return &bufferedReaderConn{Conn: conn, src: reader}, nil
+}
+
+// probeOriginTLS performs the origin handshake for an internal request (§15.7).
+// With the mimicry shim enabled the ClientHello is a recent capture for the
+// same host or the configured profile — never Go's default; without it the
+// probe uses Go's verified handshake with the system roots and offers http/1.1
+// only, because no shaped h2 client exists on that path.
+func (e *Engine) probeOriginTLS(
+	ctx context.Context, tunnel net.Conn, hostport string,
+) (net.Conn, *mimicry.Capture, error) {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, nil, fmt.Errorf("rotate: probe target %q: %w", hostport, err)
+	}
+	if e.mimicry != nil && e.cfg.MimicryEnabled {
+		origin, capture, dialErr := e.mimicry.InternalReplayDial(ctx, hostport, tunnel)
+		if dialErr != nil {
+			return nil, nil, fmt.Errorf("rotate: probe internal replay: %w", dialErr)
+		}
+		return origin, capture, nil
+	}
+	config := &tls.Config{
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{alpnHTTP11},
+	}
+	origin := tls.Client(tunnel, config)
+	if err := origin.HandshakeContext(ctx); err != nil {
+		return nil, nil, fmt.Errorf("rotate: probe origin handshake: %w", err)
+	}
+	return origin, nil, nil
+}
+
+// probeNegotiatedProtocol returns the ALPN the origin selected. The replay shim
+// exposes it through NegotiatedProtocol; crypto/tls through ConnectionState.
+func probeNegotiatedProtocol(conn net.Conn) string {
+	if negotiated, ok := conn.(interface{ NegotiatedProtocol() string }); ok {
+		return negotiated.NegotiatedProtocol()
+	}
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		return tlsConn.ConnectionState().NegotiatedProtocol
+	}
+	return ""
+}
+
+// probeHTTPSH2 issues one request on the capture-shaped h2 client (§15.4.1).
+// The capture handed back by InternalReplayDial keeps the h2 shape in the same
+// family as the replayed ClientHello; a nil capture is the profile fallback.
+func (e *Engine) probeHTTPSH2(
+	ctx context.Context, origin net.Conn, capture *mimicry.Capture,
+	target *url.URL, request ProbeRequest, start time.Time,
+) (ProbeResult, error) {
+	if e.mimicry == nil {
+		return ProbeResult{}, errors.New("rotate: probe origin selected h2 without a mimicry client")
+	}
+	client, err := e.mimicry.H2Client(capture)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe h2 client: %w", err)
+	}
+	shaped, err := client.Connect(origin)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe h2 connect: %w", err)
+	}
+	defer func() { _ = shaped.Close() }()
+	shapedRequest := &mimicry.H2Request{
+		Method:        request.Method,
+		Scheme:        schemeHTTPS,
+		Authority:     target.Host,
+		Path:          target.RequestURI(),
+		ContentLength: -1,
+	}
+	for _, field := range probeConfiguredFields(request) {
+		shapedRequest.Headers = append(shapedRequest.Headers,
+			mimicry.H2Header{Name: field.Name, Value: field.Value})
+	}
+	if len(request.Body) > 0 {
+		shapedRequest.Body = bytes.NewReader(request.Body)
+		shapedRequest.ContentLength = int64(len(request.Body))
+	}
+	response, err := shaped.RoundTrip(ctx, shapedRequest)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe h2 round trip: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	ttfb := e.clock.Now().Sub(start)
+	body, err := readBoundedBody(response.Body, request.MaxResponseBody)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("rotate: probe body: %w", err)
+	}
+	headers := response.Headers.Clone()
+	return ProbeResult{
+		Status:     response.Status,
+		Headers:    headers,
+		Cookies:    (&http.Response{Header: headers}).Cookies(),
+		BodyPrefix: body,
+		TTFB:       ttfb,
+	}, nil
+}
+
+// readProbeResponse reads one bounded h1.1 response from the origin leg.
+func (e *Engine) readProbeResponse(
+	conn net.Conn, request ProbeRequest, start time.Time,
+) (ProbeResult, error) {
+	reader := bufio.NewReaderSize(conn, probeReadBufferBytes)
+	response, err := http.ReadResponse(reader, &http.Request{Method: request.Method})
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("rotate: probe read: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	ttfb := e.clock.Now().Sub(start)
-
 	body, err := readBoundedBody(response.Body, request.MaxResponseBody)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("rotate: probe body: %w", err)
@@ -200,7 +484,6 @@ func (e *Engine) probeHop(ctx context.Context, slot *Slot, request ProbeRequest)
 		Cookies:    response.Cookies(),
 		BodyPrefix: body,
 		TTFB:       ttfb,
-		Total:      e.clock.Now().Sub(start),
 	}, nil
 }
 
@@ -227,7 +510,7 @@ func resolveProbeRedirect(base, location string) (string, error) {
 		return "", fmt.Errorf("rotate: probe redirect location %q: %w", location, err)
 	}
 	switch target.Scheme {
-	case "http", "https":
+	case schemeHTTP, schemeHTTPS:
 	default:
 		return "", fmt.Errorf("rotate: probe redirect %q must use http or https", location)
 	}
