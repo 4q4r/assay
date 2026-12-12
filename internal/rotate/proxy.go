@@ -91,6 +91,12 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 			caDir = engine.cfg.StateFileDir
 		}
 		server.mitm = newInterceptor(cfg, caDir, opts.originRoots)
+		// Task 8 is the Go TLS baseline; the path stays deliberately labelled
+		// stealth-hostile until Task 9 adds capture-shaped mimicry (§10.1).
+		server.logf("event=intercept_enabled path=stealth-hostile\n")
+		if server.mitm.caErr != nil {
+			server.logf("event=intercept_ca_failed err=%v\n", server.mitm.caErr)
+		}
 	}
 	return server
 }

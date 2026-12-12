@@ -73,6 +73,11 @@ func newInterceptor(cfg config.RotateConfig, caDir string, originRoots *x509.Cer
 	return guard
 }
 
+// leafFor mints or returns the cached leaf for the client's SNI/IP (§10.2).
+func (i *interceptor) leafFor(host string) (*tls.Certificate, error) {
+	return i.ca.Leaf(host)
+}
+
 // action classifies a CONNECT target before any upstream tunnel is opened.
 func (i *interceptor) action(target string) interceptAction {
 	if !i.cfg.Intercept {
@@ -173,17 +178,17 @@ func (m *mitmSession) release(s *Server) {
 	}
 }
 
-// establish performs the session-scoped origin handshake (§10.5 step 4) so
-// that a certificate or ALPN failure is known before any request is read.
-func (m *mitmSession) establish(ctx context.Context, s *Server, hostport string, captured []string) {
-	slot, err := m.acquire(ctx, s)
-	if err != nil {
-		m.mu.Lock()
-		m.originErr = err
-		m.mu.Unlock()
-		return
-	}
-	attempt, err := s.openOriginAttempt(ctx, slot, hostport, captured)
+// establish completes the session-scoped origin handshake (§10.5 step 4) on
+// the tunnel opened before the client leg was terminated, so a certificate or
+// ALPN failure is known before any request is read.
+func (m *mitmSession) establish(
+	ctx context.Context,
+	s *Server,
+	hostport string,
+	tunnel net.Conn,
+	captured []string,
+) {
+	attempt, err := s.originAttemptFromTunnel(ctx, tunnel, hostport, captured)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -244,13 +249,30 @@ func (s *Server) handleIntercept(
 		s.logf("event=intercept_preface_buffered host=%s bytes=%d\n", host, clientBR.Buffered())
 		return
 	}
-	leaf, err := s.mitm.ca.Leaf(host)
+	leaf, err := s.mitm.leafFor(host)
 	if err != nil {
 		s.logf("event=intercept_leaf_failed host=%s err=%v\n", host, err)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "interception leaf failed\n")
 		return
 	}
+	sessionStart := s.clock.Now()
+	session := &mitmSession{}
+	defer session.release(s)
+	// §10.5 steps 1-2: the upstream CONNECT is opened before the client leg is
+	// terminated, so a failed slot or tunnel is a plain CONNECT error.
+	slot, err := session.acquire(ctx, s)
+	if err != nil {
+		s.writeAcquireFailure(client, err)
+		return
+	}
+	tunnel, _, err := s.openTunnel(ctx, slot, hostport)
+	if err != nil {
+		s.logTransportError(hostport)
+		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream tunnel failed\n")
+		return
+	}
 	if _, err = io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		_ = tunnel.Close()
 		return
 	}
 	var offered []string
@@ -265,6 +287,7 @@ func (s *Server) handleIntercept(
 	}
 	clientTLS := tls.Server(client, serverConfig)
 	if err = clientTLS.HandshakeContext(ctx); err != nil {
+		_ = tunnel.Close()
 		s.logf("event=intercept_tls_failed host=%s err=%v\n", host, err)
 		return
 	}
@@ -272,16 +295,13 @@ func (s *Server) handleIntercept(
 	if negotiated != alpnH2 {
 		negotiated = alpnHTTP11
 	}
-	sessionStart := s.clock.Now()
-	session := &mitmSession{}
-	defer session.release(s)
-	session.establish(ctx, s, hostport, offered)
+	session.establish(ctx, s, hostport, tunnel, offered)
 	if session.originErr != nil {
 		s.logf("event=intercept_origin_failed host=%s err=%v\n", host, session.originErr)
 	}
 	tlsBR := bufio.NewReaderSize(clientTLS, proxyReadBuffer)
 	if negotiated == alpnH2 {
-		s.serveMITMH2(ctx, clientTLS, hostport, offered, session, sessionStart)
+		s.serveH2(ctx, clientTLS, hostport, offered, session, sessionStart)
 		return
 	}
 	s.serveMITMH1(ctx, clientTLS, tlsBR, hostport, offered, session, sessionStart)
@@ -513,22 +533,18 @@ func (a *mitmAttempt) deliveryPrefix() []byte {
 	return a.prefix.facts
 }
 
-// originTLSDial opens the in-rot tunnel and performs the origin TLS handshake
-// with exactly the client's ALPN list in the client's order (D21). Verification
-// is always on; there is no insecure mode.
+// originTLSDial performs the origin TLS client handshake over an already-open
+// in-rot tunnel with exactly the client's ALPN list in the client's order
+// (D21). Verification is always on; Task 9 replaces only this handshake.
 func (s *Server) originTLSDial(
 	ctx context.Context,
-	slot *Slot,
-	hostport string,
+	tunnel net.Conn,
+	target string,
 	alpn []string,
 ) (net.Conn, string, error) {
-	raw, _, err := s.openTunnel(ctx, slot, hostport)
+	host, _, err := net.SplitHostPort(target)
 	if err != nil {
-		return nil, "", err
-	}
-	host, _, err := net.SplitHostPort(hostport)
-	if err != nil {
-		_ = raw.Close()
+		_ = tunnel.Close()
 		return nil, "", err
 	}
 	var roots *x509.CertPool
@@ -541,29 +557,41 @@ func (s *Server) originTLSDial(
 		MinVersion: tls.VersionTLS12,
 		NextProtos: append([]string(nil), alpn...),
 	}
-	conn := tls.Client(raw, tlsConfig)
+	conn := tls.Client(tunnel, tlsConfig)
 	if err = conn.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
+		_ = tunnel.Close()
 		return nil, "", err
 	}
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
 }
 
-// openOriginAttempt dials the origin through the slot tunnel and completes the
-// TLS handshake with exactly the client's ALPN list (§10.5 step 4). It happens
-// once per session, before any plaintext request is read, so a failed
-// verification is known before the first request is forwarded.
+// originAttemptFromTunnel builds one attempt around a verified origin leg.
+func (s *Server) originAttemptFromTunnel(
+	ctx context.Context,
+	tunnel net.Conn,
+	hostport string,
+	captured []string,
+) (*mitmAttempt, error) {
+	conn, alpn, err := s.originTLSDial(ctx, tunnel, hostport, captured)
+	if err != nil {
+		return nil, err
+	}
+	return &mitmAttempt{conn: conn, alpn: alpn, start: s.clock.Now()}, nil
+}
+
+// openOriginAttempt opens one fresh in-rot tunnel and verifies the origin leg
+// with exactly the client's ALPN list (§10.5 step 4).
 func (s *Server) openOriginAttempt(
 	ctx context.Context,
 	slot *Slot,
 	hostport string,
 	captured []string,
 ) (*mitmAttempt, error) {
-	conn, alpn, err := s.originTLSDial(ctx, slot, hostport, captured)
+	tunnel, _, err := s.openTunnel(ctx, slot, hostport)
 	if err != nil {
 		return nil, err
 	}
-	return &mitmAttempt{conn: conn, alpn: alpn, start: s.clock.Now()}, nil
+	return s.originAttemptFromTunnel(ctx, tunnel, hostport, captured)
 }
 
 // exchangeMITM performs one request on an already-verified origin connection.
@@ -985,8 +1013,8 @@ func (s *Server) copyH1BodyToH2(w io.Writer, attempt *mitmAttempt) error {
 	return fmt.Errorf("rotate: unsupported response framing %d", attempt.framing.mode)
 }
 
-// serveMITMH2 serves the intercepted client's h2 streams concurrently.
-func (s *Server) serveMITMH2(
+// serveH2 serves the intercepted client's h2 streams concurrently.
+func (s *Server) serveH2(
 	ctx context.Context,
 	client net.Conn,
 	hostport string,

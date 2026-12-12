@@ -338,15 +338,21 @@ func TestMITMOnlyWhenIntercept(t *testing.T) {
 		require.NotEmpty(t, state.VerifiedChains[0])
 		assert.Equal(t, "assay rotation CA", state.VerifiedChains[0][0].Issuer.CommonName)
 		assert.Equal(t, "http/1.1", state.NegotiatedProtocol)
+		assert.Contains(t, harness.logs.String(), "event=intercept_enabled path=stealth-hostile")
+
+		// The origin leg is verified before the first request is read (§10.5
+		// step 4): the server-side handshake runs right after the client leg,
+		// so the capture appears without any request having been sent.
+		require.Eventually(t, func() bool {
+			return len(recorder.lastOffered()) > 0
+		}, 2*time.Second, 5*time.Millisecond)
+		assert.Equal(t, []string{"http/1.1"}, recorder.lastOffered())
 
 		_, err := io.WriteString(tlsConn, "GET /secure HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
 		require.NoError(t, err)
 		_, status, body := readResponse(t, bufio.NewReader(tlsConn))
 		assert.Equal(t, http.StatusOK, status)
 		assert.Equal(t, "secure-ok", string(body))
-		// The origin handshake is session-scoped (§10.5 step 4); the client can
-		// only observe it once the first exchange has completed.
-		assert.Equal(t, []string{"http/1.1"}, recorder.lastOffered())
 	})
 }
 
