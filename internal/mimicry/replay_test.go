@@ -683,6 +683,36 @@ func TestInternalReplayCaptureExpires(t *testing.T) {
 	assert.Contains(t, sink.String(), "event=mimicry_internal source=profile host=localhost")
 }
 
+// TestCaptureRegistryEvictsOldestAtCapacity pins the bounded registry: with
+// more than CacheSize distinct hosts, insertion evicts the oldest entries while
+// the newest survive, without relying on the clock.
+func TestCaptureRegistryEvictsOldestAtCapacity(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	registry := newCaptureRegistry(CacheSize)
+	const hosts = CacheSize + 3
+	names := make([]string, hosts)
+	for index := range hosts {
+		names[index] = fmt.Sprintf("host-%04d.test", index)
+		registry.put(names[index], &Capture{
+			SNI:     names[index],
+			Verdict: VerdictReplayable,
+			Created: now,
+		})
+	}
+	lookup := func(index int) *Capture {
+		return registry.fresh(names[index], now.Add(time.Second), InternalCaptureTTL)
+	}
+	for index := range 3 {
+		assert.Nil(t, lookup(index), "the oldest entry must be evicted: %s", names[index])
+	}
+	assert.NotNil(t, lookup(3), "the oldest survivor must still be present")
+	assert.NotNil(t, lookup(hosts-1), "the newest entry must survive")
+	registry.mu.Lock()
+	size := len(registry.items)
+	registry.mu.Unlock()
+	assert.Equal(t, CacheSize, size, "the registry never exceeds its cap")
+}
+
 // TestPlainPathDoesNotImportUTLS proves the nomimicry graph of the rotate
 // package has no uTLS: the opaque and plain-HTTP paths carry no fingerprint
 // dependency, and the stub build compiles without it.
