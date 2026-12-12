@@ -532,6 +532,7 @@ func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
 	if err != nil {
 		if errors.Is(err, errNoFreeSlot) {
 			e.counters.Exhausted.Add(1)
+			e.logPoolExhausted()
 			return nil, fmt.Errorf("%w: no free slot within %s", ErrExhausted, e.cfg.AcquireTimeout)
 		}
 		return nil, err
@@ -556,6 +557,7 @@ func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
 	}
 	if !ok {
 		available, inUse, cooling := e.ringCountsLocked(snapshot)
+		e.logPoolExhaustedLocked()
 		e.mu.Unlock()
 		e.free.give(index)
 		e.counters.Exhausted.Add(1)
@@ -620,6 +622,27 @@ func (e *Engine) pickWithWaitLocked(ctx context.Context) (pool.Candidate, bool, 
 	e.refreshCoolingLocked(e.clock.Now())
 	candidate, ok = e.pickLocked()
 	return candidate, ok, nil
+}
+
+// logPoolExhaustedLocked emits the §6.5.8 exhaustion line with the current
+// ring counts and the earliest cooling deadline inside the exhaustion budget.
+// The caller holds e.mu.
+func (e *Engine) logPoolExhaustedLocked() {
+	var available, inUse, cooling int
+	if snapshot := e.snapshot.Load(); snapshot != nil {
+		available, inUse, cooling = e.ringCountsLocked(snapshot)
+	}
+	e.logf("event=pool_exhausted available=%d in_use=%d cooling=%d next_return=%s",
+		available, inUse, cooling,
+		formatInstant(e.nextReturnLocked(e.clock.Now(), e.exhaustionBudget())))
+}
+
+// logPoolExhausted emits the exhaustion line on a path that holds no engine
+// lock.
+func (e *Engine) logPoolExhausted() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.logPoolExhaustedLocked()
 }
 
 // Release returns the slot to the pool and applies the return policy to its
@@ -689,6 +712,7 @@ func (e *Engine) RotateWithFacts(
 		if snapshot != nil {
 			available, inUse, cooling = e.ringCountsLocked(snapshot)
 		}
+		e.logPoolExhaustedLocked()
 		e.bindings[slot.Index] = slotBinding{}
 		e.markCoolingLocked(oldKey)
 		e.mu.Unlock()

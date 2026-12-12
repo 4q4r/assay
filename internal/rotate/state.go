@@ -20,10 +20,11 @@ const (
 
 // nodeState is the engine-owned state of one snapshot position.
 type nodeState struct {
-	status  nodeStatus
-	plan    ReturnPlan
-	attempt int
-	planGen uint64
+	status    nodeStatus
+	plan      ReturnPlan
+	attempt   int
+	planGen   uint64
+	coolingAt time.Time
 }
 
 // Snapshot is one immutable generation of the ordered rotation pool. The
@@ -208,7 +209,9 @@ func (e *Engine) updateCoolingGaugeLocked() {
 
 // nextReturnLocked reports the earliest cooling deadline inside budget, or
 // the end of the budget while a probe is in flight (§6.5.7). A zero result
-// means no bounded wait can help.
+// means no bounded wait can help. R53 ruling: only node cooling deadlines
+// participate — provider gates are not cooling deadlines and intentionally do
+// not shorten this wait; do not "fix" the scan to include them.
 func (e *Engine) nextReturnLocked(now time.Time, budget time.Duration) time.Time {
 	if budget <= 0 {
 		return time.Time{}
@@ -262,6 +265,7 @@ func (e *Engine) markCoolingLocked(key string) {
 			e.states[i].plan = ReturnPlan{}
 			e.states[i].attempt = 0
 			e.states[i].planGen = 0
+			e.states[i].coolingAt = e.clock.Now()
 			e.updateCoolingGaugeLocked()
 			return
 		}

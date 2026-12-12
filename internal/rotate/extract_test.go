@@ -2,8 +2,11 @@ package rotate
 
 import (
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
+
+	"assay/internal/config"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,4 +203,43 @@ func TestExtractGatePlanFields(t *testing.T) {
 		assert.Equal(t, scope, plan.GateScope)
 		assert.Equal(t, "provider-a", plan.GateName)
 	}
+}
+
+// TestExtractClockSkewBand pins the absolute-format clock_skew band: an
+// instant within |parsed-now| <= clock_skew clamps to now before the min/max
+// clamp, while a zero band keeps the parsed instant.
+func TestExtractClockSkewBand(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	facts := func(instant time.Time) *Facts {
+		return &Facts{Headers: http.Header{
+			"X-Reset": {strconv.FormatInt(instant.Unix(), 10)},
+		}}
+	}
+
+	// A zero band must not absorb the parsed instant.
+	zeroBand := &extractSpec{
+		source: extractSourceHeader, name: "X-Reset", format: extractFormatUnix,
+		maxClockSkew: 24 * time.Hour,
+	}
+	due, _, ok := zeroBand.extractDue(facts(now.Add(3*time.Second)), now)
+	require.True(t, ok)
+	assert.True(t, due.Equal(now.Add(3*time.Second)), "a zero band keeps the parsed instant")
+
+	// The compiled config path must carry the configured band, not a default.
+	built, err := buildExtractSpec(&config.ExtractPolicyConfig{
+		Source: "header", Name: "X-Reset", Format: "unix",
+		ClockSkew: dur(10 * time.Second),
+	})
+	require.NoError(t, err)
+	policy := &Policy{Kind: PolicyExtract, Extract: built}
+	policy.applyExtractDefaults()
+	require.Equal(t, 10*time.Second, policy.Extract.clockSkew)
+
+	due, _, ok = policy.Extract.extractDue(facts(now.Add(8*time.Second)), now)
+	require.True(t, ok)
+	assert.Equal(t, now, due, "an instant inside the configured band clamps to now")
+
+	due, _, ok = policy.Extract.extractDue(facts(now.Add(20*time.Second)), now)
+	require.True(t, ok)
+	assert.True(t, due.Equal(now.Add(20*time.Second)), "an instant outside the band keeps its value")
 }

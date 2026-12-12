@@ -29,6 +29,8 @@ const (
 	extractReasonUnparsable    = "unparsable"
 	extractReasonClockSkew     = "clock_skew"
 	extractReasonMissingValue  = "missing_value"
+	extractReasonRequestError  = "request_error"
+	extractReasonAwaiting      = "awaiting_response"
 
 	extractUnixMillisecondCutoff = int64(1_000_000_000_000)
 )
@@ -295,6 +297,25 @@ func parseUnixValue(value string) (time.Time, error) {
 	return time.Unix(number, 0), nil
 }
 
+// isExtractFailureReason reports whether a plan reason names an extraction
+// failure (§6.5.5). Every such plan is counted and logged regardless of the
+// resulting action, including the fallback and trigger release paths.
+func isExtractFailureReason(reason string) bool {
+	switch reason {
+	case extractReasonMissingHeader,
+		extractReasonMissingPath,
+		extractReasonMissingRegex,
+		extractReasonMissingValue,
+		extractReasonUnparsable,
+		extractReasonClockSkew,
+		extractReasonRequestError,
+		extractReasonAwaiting:
+		return true
+	default:
+		return false
+	}
+}
+
 // extractDue applies the parsed value with the documented skew and clamp
 // rules. It returns the on_missing reason when the value is unusable.
 func (spec *extractSpec) extractDue(facts *Facts, now time.Time) (time.Time, string, bool) {
@@ -306,16 +327,30 @@ func (spec *extractSpec) extractDue(facts *Facts, now time.Time) (time.Time, str
 	if err != nil {
 		return time.Time{}, extractReasonUnparsable, false
 	}
-	if absolute && spec.maxClockSkew > 0 {
-		skew := instant.Sub(now)
-		if skew < 0 {
-			skew = -skew
+	if absolute {
+		if spec.clockSkew > 0 && withinClockSkew(instant, now, spec.clockSkew) {
+			instant = now
 		}
-		if skew > spec.maxClockSkew {
-			return time.Time{}, extractReasonClockSkew, false
+		if spec.maxClockSkew > 0 {
+			skew := instant.Sub(now)
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > spec.maxClockSkew {
+				return time.Time{}, extractReasonClockSkew, false
+			}
 		}
 	}
 	return spec.clampDue(instant, now), "", true
+}
+
+// withinClockSkew reports |instant - now| <= band.
+func withinClockSkew(instant, now time.Time, band time.Duration) bool {
+	skew := instant.Sub(now)
+	if skew < 0 {
+		skew = -skew
+	}
+	return skew <= band
 }
 
 // clampDue implements due = clamp(parsed, now+min, now+max); a past instant

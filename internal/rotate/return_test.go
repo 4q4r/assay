@@ -1025,3 +1025,208 @@ func TestProbePassFailBackoffEvictTimeout(t *testing.T) {
 		return ok && state.status == nodeRemoved
 	}, 2*time.Second, 10*time.Millisecond, "a timeout counts as a failed attempt")
 }
+
+// logEngine builds an engine whose §6.5.8 event lines go to a locked buffer.
+func logEngine(t *testing.T, clock Clock, random Random, cfg EngineConfig) (*Engine, *lockedBuffer) {
+	t.Helper()
+	logs := &lockedBuffer{}
+	if cfg.SecretFile == "" {
+		cfg.SecretFile = engineSecretPath(t)
+	}
+	if cfg.Slots == 0 {
+		cfg.Slots = 2
+	}
+	if cfg.MaxConns == 0 {
+		cfg.MaxConns = cfg.Slots * 4
+	}
+	if cfg.AcquireTimeout == 0 {
+		cfg.AcquireTimeout = time.Second
+	}
+	engine, err := New(cfg, EngineDeps{
+		Core: &engineFakeCore{}, Clock: clock, Random: random, LogOut: logs,
+	})
+	require.NoError(t, err)
+	return engine, logs
+}
+
+// TestExtractFailLoggedOnFallback pins R48: an on_missing="fallback" plan is
+// counted and logged as an extraction failure even though the node cools.
+func TestExtractFailLoggedOnFallback(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots: 2, ProbeMaxParallel: 1,
+		PoolReturn: "provider",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			{
+				Name: "provider", Kind: "extract", From: "trigger",
+				OnMissing: "fallback", Fallback: "default",
+				Extract: &config.ExtractPolicyConfig{
+					Source: "header", Name: "Retry-After",
+					Format: "retry_after", Scope: "node",
+				},
+			},
+			fixedConfig("default", 30*time.Second, 0),
+		},
+	})
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+
+	assert.Contains(t, logs.String(),
+		"event=extract_fail node=pool-test-01 policy=provider reason=missing_value")
+	assert.Equal(t, uint64(1), engine.counters.ExtractFailures.Load())
+
+	state, ok := stateOf(t, engine, "key-a")
+	require.True(t, ok)
+	assert.Equal(t, nodeCooling, state.status, "the fallback still cools the node")
+	require.NotNil(t, state.plan.Policy)
+	assert.Equal(t, "default", state.plan.Policy.Name)
+}
+
+// TestExtractFailLoggedOnTrigger pins R48 for the release-path evict branch: a
+// trigger-sourced extract failure is counted and logged before the node drops.
+func TestExtractFailLoggedOnTrigger(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots: 2, ProbeMaxParallel: 1,
+		PoolReturn: "provider",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			extractConfig(&config.ExtractPolicyConfig{
+				Source: "header", Name: "Retry-After",
+				Format: "retry_after", Scope: "node",
+			}),
+		},
+	})
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+
+	assert.Contains(t, logs.String(),
+		"event=extract_fail node=pool-test-01 policy=provider reason=missing_value")
+	assert.Equal(t, uint64(1), engine.counters.ExtractFailures.Load())
+	state, ok := stateOf(t, engine, "key-a")
+	require.True(t, ok)
+	assert.Equal(t, nodeRemoved, state.status)
+}
+
+// TestExtractFailLoggedOnChainStep pins R48 for a chain step: a failed extract
+// step is counted and logged before the chain's on_failure branch runs.
+func TestExtractFailLoggedOnChainStep(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots: 2, ProbeMaxParallel: 1,
+		PoolReturn: "provider-chain",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			{Name: "provider-chain", Kind: "chain", Steps: []string{"quota"}, OnFailure: "evict"},
+			{
+				Name: "quota", Kind: "extract", From: "request",
+				Extract: &config.ExtractPolicyConfig{
+					Source: "header", Name: "Retry-After",
+					Format: "retry_after", Scope: "node",
+				},
+				Request: &config.ProbeRequestConfig{
+					URL: "http://provider.test/quota", Timeout: dur(time.Second),
+				},
+			},
+		},
+	})
+	engine.probeDo = func(context.Context, *Slot, ProbeRequest) (ProbeResult, error) {
+		return ProbeResult{Status: http.StatusOK}, nil
+	}
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go engine.Run(ctx)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+
+	require.Eventually(t, func() bool {
+		return engine.counters.ExtractFailures.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond, "the chain step failure is counted")
+	assert.Contains(t, logs.String(),
+		"event=extract_fail node=pool-test-01 policy=quota reason=missing_header")
+	require.Eventually(t, func() bool {
+		state, ok := stateOf(t, engine, "key-a")
+		return ok && state.status == nodeRemoved
+	}, 2*time.Second, 5*time.Millisecond, "the chain's on_failure evicts the node")
+}
+
+// TestPoolExhaustedLoggedOnAcquire pins R46 site (a): Acquire logs the ring
+// counts and the next return when no node is available.
+func TestPoolExhaustedLoggedOnAcquire(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots:      2,
+		PoolReturn: "short",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			fixedConfig("short", 30*time.Second, 0),
+		},
+	})
+	engine.Update(engineSelection(engineNode("pool-test-01", "key-a", 10)), nil, nil)
+
+	first := engineAcquire(t, engine, "session-0")
+	require.NotNil(t, first)
+
+	_, err := engine.Acquire(context.Background(), "session-1")
+	require.ErrorIs(t, err, ErrExhausted)
+	assert.Contains(t, logs.String(),
+		"event=pool_exhausted available=0 in_use=1 cooling=0")
+	assert.Contains(t, logs.String(), "next_return=-")
+}
+
+// TestPoolExhaustedLoggedOnRotate pins R46 site (b): a Rotate that cannot pick
+// the next node logs the same §6.5.8 exhaustion line.
+func TestPoolExhaustedLoggedOnRotate(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots:      1,
+		PoolReturn: "short",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			fixedConfig("short", 30*time.Second, 0),
+		},
+	})
+	engine.Update(engineSelection(engineNode("pool-test-01", "key-a", 10)), nil, nil)
+
+	slot := engineAcquire(t, engine, "session-0")
+	_, err := engine.Rotate(context.Background(), slot, "")
+	require.ErrorIs(t, err, ErrExhausted)
+	assert.Contains(t, logs.String(),
+		"event=pool_exhausted available=0 in_use=1 cooling=0")
+	assert.Contains(t, logs.String(), "next_return=-")
+}
+
+// TestNodeReturnedLogsCooledMs pins R51: node_returned carries the measured
+// cooling duration in milliseconds.
+func TestNodeReturnedLogsCooledMs(t *testing.T) {
+	clock := newFakeClock()
+	engine, logs := logEngine(t, clock, &sequenceRandom{values: []float64{0.5}}, EngineConfig{
+		Slots:      1,
+		PoolReturn: "short",
+		ReturnPolicies: []config.ReturnPolicyConfig{
+			fixedConfig("short", 5*time.Second, 0),
+		},
+	})
+	engine.Update(twoNodeSelection(), nil, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go engine.scheduler.run(ctx)
+
+	slot := engineAcquire(t, engine, "session-0")
+	engine.Release(slot)
+	require.Eventually(t, func() bool { return clock.timersCreated() >= 1 },
+		2*time.Second, 5*time.Millisecond, "the fixed deadline is armed")
+
+	clock.Advance(5 * time.Second)
+	require.Eventually(t, func() bool {
+		state, ok := stateOf(t, engine, "key-a")
+		return ok && state.status == nodeAvailable
+	}, 2*time.Second, 5*time.Millisecond, "the scheduler returns the node")
+
+	assert.Contains(t, logs.String(),
+		"event=node_returned node=pool-test-01 policy=short cooled_ms=5000")
+}

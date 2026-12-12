@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,4 +346,133 @@ func TestProbeLogsNoPayload(t *testing.T) {
 	assert.NotContains(t, output, "provider.test")
 	assert.NotContains(t, output, "topsecret")
 	assert.NotContains(t, output, "Set-Cookie")
+}
+
+// probeHopRecord is one dialed hop observed by the fake exit.
+type probeHopRecord struct {
+	url  string
+	auth string
+}
+
+// probeRedirectHarness serves one bounded HTTP response per dialed connection
+// and records every hop's absolute URL and proxy credentials.
+func probeRedirectHarness(
+	t *testing.T, respond func(hop int) string,
+) (*Engine, <-chan probeHopRecord, *atomic.Int32) {
+	t.Helper()
+	engine := policyConfigEngine(t, nil, nil, &engineFakeCore{}, EngineConfig{Slots: 2})
+	hops := make(chan probeHopRecord, probeMaxRedirects+2)
+	var dialed atomic.Int32
+	engine.dialProbe = func(context.Context, *Slot) (net.Conn, error) {
+		client, server := net.Pipe()
+		hop := int(dialed.Add(1) - 1)
+		go func() {
+			defer func() { _ = server.Close() }()
+			request, err := http.ReadRequest(bufio.NewReader(server))
+			if err != nil {
+				return
+			}
+			hops <- probeHopRecord{
+				url:  request.URL.String(),
+				auth: request.Header.Get("Proxy-Authorization"),
+			}
+			_, _ = server.Write([]byte(respond(hop)))
+		}()
+		return client, nil
+	}
+	return engine, hops, &dialed
+}
+
+// TestProbeRedirectFollowedWhenEnabled pins follow_redirects: the first hop's
+// Location is resolved and requested through the same reserved slot, and the
+// final hop's response is the probe observation.
+func TestProbeRedirectFollowedWhenEnabled(t *testing.T) {
+	engine, hops, dialed := probeRedirectHarness(t, func(hop int) string {
+		if hop == 0 {
+			return "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+		}
+		return "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nokay"
+	})
+
+	result, err := engine.doProbe(context.Background(), &Slot{
+		Index: 0, User: "rot-0", Pass: "secret", OutboundTag: "pool-test-01",
+	}, ProbeRequest{
+		URL:             "http://provider.test/start",
+		Timeout:         time.Second,
+		MaxResponseBody: 1024,
+		FollowRedirects: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, result.Status)
+	assert.Equal(t, "okay", string(result.BodyPrefix))
+	assert.EqualValues(t, 2, dialed.Load(), "the redirect is followed once")
+
+	first := <-hops
+	second := <-hops
+	assert.Equal(t, "http://provider.test/start", first.url)
+	assert.Equal(t, "http://provider.test/next", second.url, "the relative Location is resolved")
+	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("rot-0:secret"))
+	assert.Equal(t, expectedAuth, first.auth)
+	assert.Equal(t, expectedAuth, second.auth, "every hop uses the same reserved slot")
+}
+
+// TestProbeRedirectHopCap pins the bounded redirect loop: at most
+// probeMaxRedirects hops, then the probe fails loudly instead of looping.
+func TestProbeRedirectHopCap(t *testing.T) {
+	engine, _, dialed := probeRedirectHarness(t, func(int) string {
+		return "HTTP/1.1 302 Found\r\nLocation: http://provider.test/again\r\nContent-Length: 0\r\n\r\n"
+	})
+
+	_, err := engine.doProbe(context.Background(), &Slot{
+		User: "rot-0", Pass: "secret",
+	}, ProbeRequest{
+		URL:             "http://provider.test/start",
+		Timeout:         time.Second,
+		FollowRedirects: true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeded")
+	assert.EqualValues(t, probeMaxRedirects+1, dialed.Load(),
+		"one initial request plus at most probeMaxRedirects followed hops")
+}
+
+// TestProbeBackoffTable pins §6.5.4 exponential backoff with the cap: 1s, 2s,
+// 4s, backoff_max, backoff_max for attempts 1..5.
+func TestProbeBackoffTable(t *testing.T) {
+	policy := &Policy{Backoff: time.Second, BackoffMax: 8 * time.Second}
+	random := &sequenceRandom{values: []float64{0.5}}
+	cases := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{4, 8 * time.Second},
+		{5, 8 * time.Second},
+	}
+	for _, testCase := range cases {
+		assert.Equal(t, testCase.want, policy.probeBackoff(testCase.attempt, random),
+			"attempt %d", testCase.attempt)
+	}
+}
+
+// TestProbeBackoffJitterBounds pins the ±20% jitter around the exponential
+// delay and the cap that bounds the jittered result.
+func TestProbeBackoffJitterBounds(t *testing.T) {
+	policy := &Policy{Backoff: time.Second, BackoffMax: 8 * time.Second}
+
+	assert.Equal(t, 800*time.Millisecond,
+		policy.probeBackoff(1, &sequenceRandom{values: []float64{0}}),
+		"float 0 samples -20%")
+	assert.Equal(t, 1200*time.Millisecond,
+		policy.probeBackoff(1, &sequenceRandom{values: []float64{1}}),
+		"float 1 samples +20%")
+
+	assert.Equal(t, 6400*time.Millisecond,
+		policy.probeBackoff(4, &sequenceRandom{values: []float64{0}}),
+		"the jittered delay starts from the capped exponential value")
+	assert.Equal(t, 8*time.Second,
+		policy.probeBackoff(4, &sequenceRandom{values: []float64{1}}),
+		"backoff_max bounds the jittered result")
 }

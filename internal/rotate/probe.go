@@ -26,11 +26,13 @@ const (
 	probeReadBufferBytes     = 16 << 10
 	probeQueueFactor         = 2
 	probeRetryDelay          = 250 * time.Millisecond
-	probeBearerTokenPrefix   = "Basic "
+	probeProxyAuthPrefix     = "Basic "
+	probeMaxRedirects        = 5
 )
 
 // ProbeRequest is the bounded HTTP request shared by probes and from=request
-// extracts (§17.5): only http/https, never a redirect followed, size-capped.
+// extracts (§17.5): only http/https, size-capped, redirects off unless the
+// config opts in.
 type ProbeRequest struct {
 	URL             string
 	Method          string
@@ -38,6 +40,7 @@ type ProbeRequest struct {
 	Body            []byte
 	Timeout         time.Duration
 	MaxResponseBody uint64
+	FollowRedirects bool
 }
 
 // ProbeResult is the bounded response observation a probe matcher or extract
@@ -80,6 +83,7 @@ func newProbeRequest(cfg *config.ProbeRequestConfig) (*ProbeRequest, error) {
 		Body:            []byte(cfg.Body),
 		Timeout:         cfg.Timeout.Duration,
 		MaxResponseBody: cfg.MaxResponseBody.Bytes,
+		FollowRedirects: cfg.FollowRedirects,
 	}
 	if request.Timeout <= 0 {
 		request.Timeout = probeDefaultTimeout
@@ -106,14 +110,49 @@ func (r *ProbeRequest) applyDefaults() {
 	}
 }
 
-// doProbe issues one bounded request through the node's exit. The dial seam
-// is the rotation inbound connection (the wiring task supplies it); redirects
-// are never followed because the response is read directly.
+// doProbe issues the bounded request chain through the node's exit. A response
+// is read directly from the proxy connection, so a redirect is followed only
+// when follow_redirects is set: at most probeMaxRedirects hops, http/https
+// targets only, the response body cap re-applied per hop, and the same
+// reserved slot/exit for every hop.
 func (e *Engine) doProbe(ctx context.Context, slot *Slot, request ProbeRequest) (ProbeResult, error) {
+	request.applyDefaults()
+	current := request
+	for followed := 0; ; {
+		result, err := e.probeHop(ctx, slot, current)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		if !request.FollowRedirects || !isRedirectStatus(result.Status) {
+			return result, nil
+		}
+		location := result.Headers.Get("Location")
+		if location == "" {
+			return result, nil
+		}
+		if followed >= probeMaxRedirects {
+			return ProbeResult{}, fmt.Errorf(
+				"rotate: probe exceeded %d redirects", probeMaxRedirects)
+		}
+		target, err := resolveProbeRedirect(current.URL, location)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		followed++
+		// The loop stays GET on every hop, so a redirect target never receives
+		// the configured request body.
+		current.URL = target
+		current.Method = http.MethodGet
+		current.Body = nil
+	}
+}
+
+// probeHop issues one bounded request through the node's exit on its own
+// connection. Redirects are handled by doProbe, never here.
+func (e *Engine) probeHop(ctx context.Context, slot *Slot, request ProbeRequest) (ProbeResult, error) {
 	if e.dialProbe == nil {
 		return ProbeResult{}, errors.New("rotate: probe dialer is not configured")
 	}
-	request.applyDefaults()
 	conn, err := e.dialProbe(ctx, slot)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("rotate: probe dial: %w", err)
@@ -136,7 +175,7 @@ func (e *Engine) doProbe(ctx context.Context, slot *Slot, request ProbeRequest) 
 	for name, value := range request.Headers {
 		httpRequest.Header.Set(name, value)
 	}
-	httpRequest.Header.Set("Proxy-Authorization", probeBearerTokenPrefix+
+	httpRequest.Header.Set("Proxy-Authorization", probeProxyAuthPrefix+
 		base64.StdEncoding.EncodeToString([]byte(slot.User+":"+slot.Pass)))
 
 	start := e.clock.Now()
@@ -163,6 +202,39 @@ func (e *Engine) doProbe(ctx context.Context, slot *Slot, request ProbeRequest) 
 		TTFB:       ttfb,
 		Total:      e.clock.Now().Sub(start),
 	}, nil
+}
+
+// isRedirectStatus reports the statuses follow_redirects understands.
+func isRedirectStatus(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveProbeRedirect resolves one Location against the current hop and
+// applies the same SSRF scheme/host checks as the original request URL.
+func resolveProbeRedirect(base, location string) (string, error) {
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("rotate: probe redirect base %q: %w", base, err)
+	}
+	target, err := baseURL.Parse(location)
+	if err != nil {
+		return "", fmt.Errorf("rotate: probe redirect location %q: %w", location, err)
+	}
+	switch target.Scheme {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("rotate: probe redirect %q must use http or https", location)
+	}
+	if target.Host == "" {
+		return "", fmt.Errorf("rotate: probe redirect %q has no host", location)
+	}
+	return target.String(), nil
 }
 
 // readBoundedBody reads at most limit bytes and never fails on a truncated
@@ -495,23 +567,19 @@ func (e *Engine) probeResultLocked(
 
 // extractResultLocked applies one extract request. A successful parse yields
 // the return instant (clamped and skewed by the spec); a failure follows
-// on_missing, and a chain step failure is terminal for the chain.
+// on_missing and is always counted/logged, and a chain step failure is
+// terminal for the chain.
 func (e *Engine) extractResultLocked(
 	state *nodeState, job probeJob, policy *Policy, result ProbeResult, doErr error, now time.Time,
 ) {
 	var plan ReturnPlan
 	if doErr != nil {
-		e.counters.ExtractFailures.Add(1)
-		e.logf("event=extract_fail node=%s policy=%s reason=request_error",
-			e.tagLocked(job.key), policyLabel(policy))
-		plan = policy.missingPlan(now, "request_error")
+		plan = policy.missingPlan(now, extractReasonRequestError)
 	} else {
 		plan = policy.Plan(PlanContext{Now: now, Probe: &result})
-		if plan.Action == ReturnEvict {
-			e.counters.ExtractFailures.Add(1)
-			e.logf("event=extract_fail node=%s policy=%s reason=%s",
-				e.tagLocked(job.key), policyLabel(policy), plan.Reason)
-		}
+	}
+	if isExtractFailureReason(plan.Reason) {
+		e.recordExtractFailureLocked(job.key, policy, plan.Reason)
 	}
 	if plan.Action == ReturnEvict && job.policy.Kind == PolicyChain {
 		e.chainFailLocked(state, job.key, job.policy, plan.Reason, now)

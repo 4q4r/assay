@@ -80,17 +80,18 @@ type Policy struct {
 // ReturnPlan is the outcome of applying a policy to one release. The zero
 // Action is ReturnCool with a zero Due: the built-in cycle semantics.
 type ReturnPlan struct {
-	Policy     *Policy
-	StepPolicy *Policy
-	Action     ReturnAction
-	Due        time.Time
-	Reason     string
-	Step       int
-	Attempt    int
-	Job        jobKind
-	RunNow     bool
-	GateScope  string
-	GateName   string
+	Policy       *Policy
+	StepPolicy   *Policy
+	ReasonPolicy *Policy
+	Action       ReturnAction
+	Due          time.Time
+	Reason       string
+	Step         int
+	Attempt      int
+	Job          jobKind
+	RunNow       bool
+	GateScope    string
+	GateName     string
 }
 
 // PlanContext carries the observations a plan may consume.
@@ -475,7 +476,7 @@ func (p *Policy) planExtract(context PlanContext) ReturnPlan {
 	if p.From == "request" && context.Probe == nil {
 		return ReturnPlan{
 			Policy: p, Action: ReturnCool, Job: jobExtract, RunNow: true,
-			Reason: "awaiting_response",
+			Reason: extractReasonAwaiting,
 		}
 	}
 	facts := context.TriggerFacts
@@ -500,14 +501,15 @@ func (p *Policy) planExtract(context PlanContext) ReturnPlan {
 func (p *Policy) missingPlan(now time.Time, reason string) ReturnPlan {
 	if p.OnMissing == "fallback" && p.Fallback != nil {
 		return ReturnPlan{
-			Policy:  p.Fallback,
-			Action:  ReturnCool,
-			Due:     p.Fallback.fixedDue(now, p.Fallback.random),
-			Reason:  reason,
-			Attempt: 0,
+			Policy:       p.Fallback,
+			ReasonPolicy: p,
+			Action:       ReturnCool,
+			Due:          p.Fallback.fixedDue(now, p.Fallback.random),
+			Reason:       reason,
+			Attempt:      0,
 		}
 	}
-	return ReturnPlan{Policy: p, Action: ReturnEvict, Reason: reason}
+	return ReturnPlan{Policy: p, ReasonPolicy: p, Action: ReturnEvict, Reason: reason}
 }
 
 func (p *Policy) planChainStart(context PlanContext) ReturnPlan {
@@ -723,7 +725,31 @@ func (e *Engine) applyPlanLocked(key string, plan ReturnPlan) {
 		return
 	}
 	e.counters.ReturnsByPolicy.Add(policyLabel(plan.Policy))
+	if isExtractFailureReason(plan.Reason) {
+		e.recordExtractFailureLocked(key, extractFailurePolicy(plan), plan.Reason)
+	}
 	e.installPlanLocked(state, key, plan)
+}
+
+// recordExtractFailureLocked counts and logs one extraction failure (§6.5.5,
+// §6.5.8). It is independent of the resulting action. The caller holds e.mu.
+func (e *Engine) recordExtractFailureLocked(key string, policy *Policy, reason string) {
+	e.counters.ExtractFailures.Add(1)
+	e.logf("event=extract_fail node=%s policy=%s reason=%s",
+		e.tagLocked(key), policyLabel(policy), reason)
+}
+
+// extractFailurePolicy resolves the extract policy a failed plan belongs to:
+// an on_missing fallback names the fixed policy in Policy, so the extract
+// policy is carried separately.
+func extractFailurePolicy(plan ReturnPlan) *Policy {
+	if plan.ReasonPolicy != nil {
+		return plan.ReasonPolicy
+	}
+	if plan.Policy != nil && plan.Policy.Kind == PolicyExtract {
+		return plan.Policy
+	}
+	return plan.Policy
 }
 
 // installPlanLocked transitions a cooling node per its plan: evict drops it,
@@ -736,6 +762,9 @@ func (e *Engine) installPlanLocked(state *nodeState, key string, plan ReturnPlan
 	if plan.Action == ReturnEvict {
 		e.evictNodeLocked(state, key, plan.Policy, plan.Reason)
 		return
+	}
+	if state.status != nodeCooling || state.coolingAt.IsZero() {
+		state.coolingAt = e.clock.Now()
 	}
 	state.status = nodeCooling
 	state.plan = plan
@@ -775,6 +804,7 @@ func (e *Engine) evictNodeLocked(state *nodeState, key string, policy *Policy, r
 	state.plan = ReturnPlan{}
 	state.attempt = 0
 	state.planGen = 0
+	state.coolingAt = time.Time{}
 	delete(e.persisted, key)
 	e.updateCoolingGaugeLocked()
 	e.markDirtyLocked()
@@ -786,15 +816,21 @@ func (e *Engine) evictNodeLocked(state *nodeState, key string, policy *Policy, r
 // e.mu.
 func (e *Engine) returnNodeLocked(state *nodeState, key string) {
 	policy := state.plan.Policy
+	cooled := int64(0)
+	if !state.coolingAt.IsZero() {
+		cooled = e.clock.Now().Sub(state.coolingAt).Milliseconds()
+	}
 	state.status = nodeAvailable
 	state.plan = ReturnPlan{}
 	state.attempt = 0
 	state.planGen = 0
+	state.coolingAt = time.Time{}
 	delete(e.persisted, key)
 	e.updateCoolingGaugeLocked()
 	e.markDirtyLocked()
 	if policy != nil {
-		e.logf("event=node_returned node=%s policy=%s", e.tagLocked(key), policyLabel(policy))
+		e.logf("event=node_returned node=%s policy=%s cooled_ms=%d",
+			e.tagLocked(key), policyLabel(policy), cooled)
 	}
 }
 
