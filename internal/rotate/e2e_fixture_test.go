@@ -65,8 +65,12 @@ type e2eFixture struct {
 	secret     []byte
 	secretPath string
 	rotPort    int
+	udpPort    int
 	apiPort    int
 	exits      [2]*e2eExit
+	udpExits   [2]*e2eUDPExit
+	echoAddr   *net.UDPAddr
+	echo       *net.UDPConn
 	client     *hotapply.Client
 	core       *exec.Cmd
 	coreDone   chan error
@@ -216,10 +220,17 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 
 	fixture.exits[0] = e2eNewExit(t, "exit-01", "pool-test-01")
 	fixture.exits[1] = e2eNewExit(t, "exit-02", "pool-test-02")
+	fixture.echo, fixture.echoAddr = e2eNewEcho(t)
+	// The two UDP exits bind distinct loopback source addresses, so the echo
+	// observes which exit carried the flow (design §19.4).
+	fixture.udpExits[0] = e2eNewUDPExit(t, "udp-exit-01", "pool-udp-01", net.IPv4(127, 0, 0, 2), fixture.echoAddr)
+	fixture.udpExits[1] = e2eNewUDPExit(t, "udp-exit-02", "pool-udp-02", net.IPv4(127, 0, 0, 3), fixture.echoAddr)
 
 	rotPort, rotListener := e2eReservePort(t)
+	udpPort, udpListener := e2eReservePort(t)
 	apiPort, apiListener := e2eReservePort(t)
 	fixture.rotPort = rotPort
+	fixture.udpPort = udpPort
 	fixture.apiPort = apiPort
 
 	config := e2eConfig(fixture, rotPort, apiPort)
@@ -230,6 +241,7 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 
 	// Release the reservations immediately before the core binds them.
 	require.NoError(t, rotListener.Close())
+	require.NoError(t, udpListener.Close())
 	require.NoError(t, apiListener.Close())
 
 	for _, sub := range []string{"home", "xdg-config", "xdg-cache", "tmp"} {
@@ -272,9 +284,11 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 }
 
 // e2eConfig renders the §19.4 fixture tree: the slot HTTP inbound with array
-// accounts, two http outbounds over the fake exits, two no-match slot
-// balancers with a block fallback, two user-scoped slot rules, the pool
-// observatory (required by leastLoad with fallbackTag) and the API inbound.
+// accounts, two http outbounds over the fake TCP exits, the internal SOCKS UDP
+// relay inbound (in-rot-udp) with the same accounts, two SOCKS outbounds over
+// the fake UDP exits, two no-match slot balancers with a block fallback, two
+// user-scoped slot rules covering both inbounds, the pool observatory (required
+// by leastLoad with fallbackTag) and the API inbound.
 func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 	accounts := make([]any, 0, 2)
 	for index := range 2 {
@@ -293,6 +307,15 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 			"protocol": "http",
 			"settings": map[string]any{
 				"servers": []any{map[string]any{"address": "127.0.0.1", "port": exit.port}},
+			},
+		})
+	}
+	for _, exit := range fixture.udpExits {
+		outbounds = append(outbounds, map[string]any{
+			"tag":      exit.tag,
+			"protocol": "socks",
+			"settings": map[string]any{
+				"servers": []any{map[string]any{"address": "127.0.0.1", "port": exit.port()}},
 			},
 		})
 	}
@@ -320,7 +343,7 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 		})
 		rules = append(rules, map[string]any{
 			"type":        "field",
-			"inboundTag":  []any{"in-rot"},
+			"inboundTag":  []any{"in-rot", "in-rot-udp"},
 			"user":        []any{slotUser(index)},
 			"balancerTag": slotBalancer("rot_", index),
 			"ruleTag":     "rot-slot-" + strconv.Itoa(index),
@@ -340,6 +363,17 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 				"port":     rotPort,
 				"protocol": "http",
 				"settings": map[string]any{"accounts": accounts},
+			},
+			map[string]any{
+				"tag":      "in-rot-udp",
+				"listen":   "127.0.0.1",
+				"port":     fixture.udpPort,
+				"protocol": "socks",
+				"settings": map[string]any{
+					"auth":     "password",
+					"udp":      true,
+					"accounts": accounts,
+				},
 			},
 			map[string]any{
 				"tag":      "api-in",
@@ -375,6 +409,14 @@ func (f *e2eFixture) stop() {
 			if exit != nil {
 				exit.close()
 			}
+		}
+		for _, exit := range f.udpExits {
+			if exit != nil {
+				exit.close()
+			}
+		}
+		if f.echo != nil {
+			_ = f.echo.Close()
 		}
 	})
 }

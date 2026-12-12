@@ -165,13 +165,15 @@ func TestRenderRotateStructure(t *testing.T) {
 	require.True(t, ok, "accounts decode as a JSON array, not a map")
 	require.Len(t, accounts, slots, "exactly one account per slot")
 
-	// Task 11 deferral: no rotation UDP surface is rendered yet.
+	// The UDP seam is off in this fixture: no in-rot-udp inbound is rendered.
+	// The UDP-enabled shape is pinned by the render_rotate_udp_test.go set.
 	rawInbounds, ok := m["inbounds"].([]any)
 	require.True(t, ok, "inbounds array present")
 	for _, raw := range rawInbounds {
 		im, isMap := raw.(map[string]any)
 		require.True(t, isMap, "inbound entry is an object")
-		assert.NotEqual(t, "in-rot-udp", im["tag"], "no rotation UDP inbound (UDP is Task 11)")
+		assert.NotEqual(t, render.RotateUDPInboundTag, im["tag"],
+			"no rotation UDP inbound when UDPEnabled is false")
 	}
 	for i, raw := range accounts {
 		am, isMap := raw.(map[string]any)
@@ -428,6 +430,8 @@ func TestRenderRotatePassesXrayTest(t *testing.T) {
 		"rotation-full-pool": rotateRenderBytes(t, nodes, sel, rotateEnabledInput(),
 			[]render.PoolRoute{{Balancer: "pool_nl", Domains: []string{"domain:example.com"}}}),
 		"rotation-empty-pool": rotateRenderBytes(t, nil, &model.Selection{}, rotateEnabledInput(), nil),
+		"rotation-udp": rotateRenderBytes(t, nodes, sel, rotateUDPInput(),
+			[]render.PoolRoute{{Balancer: "pool_nl", Domains: []string{"domain:example.com"}}}),
 	}
 	for name, cfg := range shapes {
 		t.Run(name, func(t *testing.T) {
