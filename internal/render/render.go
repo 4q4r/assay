@@ -176,13 +176,19 @@ type Config struct {
 }
 
 // RotationRender is the render-local rotation input. Enabled false must render
-// byte-identically to a nil Rotation (§11.3). UDP (in-rot-udp) is a later task
-// and deliberately absent here.
+// byte-identically to a nil Rotation (§11.3). UDPEnabled renders the
+// CONNECT-UDP relay inbound in-rot-udp (design §15.8.9, §18.3).
 type RotationRender struct {
 	Enabled      bool
 	InternalPort int
 	Slots        int
 	Accounts     map[string]string
+	// UDPEnabled renders the internal SOCKS5 UDP relay inbound that the
+	// CONNECT-UDP listener associates through. Disabled leaves the TCP path
+	// byte-identical.
+	UDPEnabled bool
+	// InternalUDPPort is the loopback port of in-rot-udp.
+	InternalUDPPort int
 }
 
 // enabled reports whether the rotation surface renders: nil is the disabled
@@ -204,6 +210,9 @@ func (r *RotationRender) validate() error {
 	if r.InternalPort < 1 || r.InternalPort > 65535 {
 		return fmt.Errorf("render: rotation InternalPort = %d is not a usable TCP port (1-65535)", r.InternalPort)
 	}
+	if r.UDPEnabled && (r.InternalUDPPort < 1 || r.InternalUDPPort > 65535) {
+		return fmt.Errorf("render: rotation InternalUDPPort = %d is not a usable UDP port (1-65535)", r.InternalUDPPort)
+	}
 	for i := range r.Slots {
 		user := rotateUser(i)
 		pass, ok := r.Accounts[user]
@@ -221,6 +230,7 @@ func (r *RotationRender) validate() error {
 // per-slot balancer namespace and the per-slot ruleTag namespace.
 const (
 	RotateInboundTag     = "in-rot"
+	RotateUDPInboundTag  = "in-rot-udp"
 	RotateBalancerPrefix = "rot_"
 	RotateRulePrefix     = "rot-slot-"
 )
@@ -2180,6 +2190,22 @@ func addRotateInbound(m map[string]any, rotation *RotationRender) {
 		keyProtocol: "http",
 		keySettings: map[string]any{"accounts": accounts},
 	})
+	// in-rot-udp is the CONNECT-UDP relay seam (design §15.8.3): loopback
+	// SOCKS5 with the same slot accounts, UDP-enabled, and never a client
+	// surface. It exists only when the QUIC listener is enabled.
+	if rotation.UDPEnabled {
+		inbounds = append(inbounds, map[string]any{
+			keyTag:      RotateUDPInboundTag,
+			"listen":    config.CoreBindAddress,
+			keyPort:     rotation.InternalUDPPort,
+			keyProtocol: "socks",
+			keySettings: map[string]any{
+				"auth":     "password",
+				"udp":      true,
+				"accounts": accounts,
+			},
+		})
+	}
 	m["inbounds"] = inbounds
 }
 
@@ -2230,10 +2256,17 @@ func addRotateRules(m map[string]any, rotation *RotationRender) {
 		}
 	}
 	rotateRules := make([]any, 0, max(rotation.Slots, 0))
+	inboundTag := []any{RotateInboundTag}
+	if rotation.UDPEnabled {
+		// One rule per slot covers both rotation inbounds, so the same
+		// user-scoped rule selects the slot balancer for TCP and UDP alike
+		// (design §18.3).
+		inboundTag = append(inboundTag, RotateUDPInboundTag)
+	}
 	for i := range rotation.Slots {
 		rotateRules = append(rotateRules, map[string]any{
 			keyRuleType:   "field",
-			"inboundTag":  []any{RotateInboundTag},
+			"inboundTag":  inboundTag,
 			"user":        []any{rotateUser(i)},
 			"balancerTag": rotateBalancerTag(i),
 			"ruleTag":     RotateRulePrefix + strconv.Itoa(i),

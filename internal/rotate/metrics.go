@@ -73,4 +73,10 @@ type Counters struct {
 	ProbeFailures   atomic.Uint64 // rotation_probe_failures_total
 	ExtractFailures atomic.Uint64 // rotation_extract_failures_total
 	GateHits        atomic.Uint64 // rotation_gate_hits_total
+
+	// CONNECT-UDP flow counters (§15.8.4). FlowsOpen is the live flow gauge
+	// a UDP flow holds against the shared slot count; FlowsTotal counts every
+	// established flow.
+	FlowsOpen  atomic.Int64  // rotation_quic_flows: live CONNECT-UDP flows (gauge)
+	FlowsTotal atomic.Uint64 // rotation_quic_flows_total: established CONNECT-UDP flows
 }
