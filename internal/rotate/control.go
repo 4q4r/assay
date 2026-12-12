@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"assay/internal/config"
@@ -28,23 +29,24 @@ import (
 // connection, at most 4 KiB, token-gated, loopback Unix stream socket only.
 // There is no TCP listener, no OS signal, and no unbounded read.
 const (
-	controlMaxBody      = 4 << 10
-	controlTimeout      = 2 * time.Second
-	controlReadChunk    = 1024
-	controlTokenBytes   = 32
-	controlTokenHexLen  = controlTokenBytes * 2
-	controlSocketMode   = 0o600
-	controlDirMode      = 0o700
-	controlTokenMode    = 0o600
-	controlTempPattern  = "control-token-*.tmp"
-	controlRotateVerb   = "rotate"
-	controlStatusVerb   = "status"
-	controlReadyState   = "ready"
-	controlDrainState   = "draining"
-	controlErrorUnauth  = "unauthorized"
-	controlErrorBadJSON = "malformed"
-	controlErrorBigBody = "oversized"
-	controlErrorVerb    = "unknown_verb"
+	controlMaxBody          = 4 << 10
+	controlTimeout          = 2 * time.Second
+	controlReadChunk        = 1024
+	controlTokenBytes       = 32
+	controlTokenHexLen      = controlTokenBytes * 2
+	controlSocketMode       = 0o600
+	controlDirMode          = 0o700
+	controlTokenMode        = 0o600
+	controlTempPattern      = "control-token-*.tmp"
+	controlRotateVerb       = "rotate"
+	controlStatusVerb       = "status"
+	controlReadyState       = "ready"
+	controlDrainState       = "draining"
+	controlErrorUnauth      = "unauthorized"
+	controlErrorBadJSON     = "malformed"
+	controlErrorBigBody     = "oversized"
+	controlErrorVerb        = "unknown_verb"
+	controlErrorUnavailable = "unavailable"
 )
 
 // errControlAlreadyLive refuses startup when another daemon owns the socket.
@@ -75,6 +77,10 @@ type ControlServer struct {
 
 	listenMu sync.Mutex
 	listener net.Listener
+	// owned is set only after this instance bound the socket. Close unlinks
+	// the path only when owned: a second daemon that failed Start with
+	// errControlAlreadyLive must never delete the live owner's socket (§12.2).
+	owned bool
 }
 
 // NewControlServer validates the socket contract and loads (or creates) the
@@ -126,6 +132,7 @@ func (c *ControlServer) Start(ctx context.Context) error {
 	}
 	c.listenMu.Lock()
 	c.listener = listener
+	c.owned = true
 	c.listenMu.Unlock()
 	go c.serve(ctx, listener)
 	go func() {
@@ -138,21 +145,28 @@ func (c *ControlServer) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops the listener, unlinks the socket and releases the semaphore.
-// It is idempotent.
+// Close stops the listener, unlinks the socket if this instance bound it, and
+// releases the semaphore. It is idempotent.
 func (c *ControlServer) Close() error {
 	var closeErr error
 	c.once.Do(func() {
 		c.draining.Store(true)
 		c.listenMu.Lock()
 		listener := c.listener
+		owned := c.owned
+		c.owned = false
 		c.listenMu.Unlock()
 		if listener != nil {
 			closeErr = listener.Close()
 		}
-		if err := os.Remove(c.socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			if closeErr == nil {
-				closeErr = err
+		// Only a path this instance bound may be unlinked (§12.2): an
+		// instance that never started, or that lost Start to a live daemon,
+		// leaves whatever sits at the path untouched.
+		if owned {
+			if err := os.Remove(c.socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if closeErr == nil {
+					closeErr = err
+				}
 			}
 		}
 		close(c.closed)
@@ -280,7 +294,9 @@ type rotateReply struct {
 
 // handleRotate bumps the process-wide epoch and answers immediately with the
 // session accounting: every non-opaque registered session is marked, every
-// opaque tunnel is skipped. It never contacts a session.
+// opaque tunnel is skipped. It never contacts a session. A server assembled
+// without an engine cannot bump anything and answers the stable error instead
+// of panicking into a closed connection.
 func (c *ControlServer) handleRotate(conn net.Conn) {
 	var (
 		engine   *Engine
@@ -289,6 +305,11 @@ func (c *ControlServer) handleRotate(conn net.Conn) {
 	if c.server != nil {
 		engine = c.server.engine
 		sessions = c.server.sessions
+	}
+	if engine == nil {
+		c.writeError(conn, controlErrorUnavailable)
+		c.logf("event=rotation_control verb=rotate error=%s\n", controlErrorUnavailable)
+		return
 	}
 	epoch := engine.RequestRotation()
 	active, opaque := 0, 0
@@ -520,6 +541,15 @@ func resolveControlSocket(socket string) (string, error) {
 	return expanded, nil
 }
 
+// isStaleSocketError reports whether a failed control-socket probe means the
+// path was left behind by a dead daemon and may be taken over (§12.2): the
+// connect attempt was refused, or the path vanished between inspection and
+// dial. Timeouts, permission errors and every other failure may belong to a
+// live owner and must never unlink the socket.
+func isStaleSocketError(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
+}
+
 // listenControlSocket binds the socket: a stale socket is unlinked and taken
 // over, a live one refuses startup, and a non-socket path is never deleted.
 func listenControlSocket(ctx context.Context, socket string) (net.Listener, error) {
@@ -540,7 +570,12 @@ func listenControlSocket(ctx context.Context, socket string) (net.Listener, erro
 			_ = probe.Close()
 			return nil, errControlAlreadyLive
 		}
-		if removeErr := os.Remove(socket); removeErr != nil {
+		if !isStaleSocketError(dialErr) {
+			// A timeout or permission failure may belong to a live owner:
+			// refuse loudly and leave the path alone.
+			return nil, fmt.Errorf("rotate: probe control socket %s: %w", socket, dialErr)
+		}
+		if removeErr := os.Remove(socket); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 			return nil, fmt.Errorf("rotate: remove stale control socket %s: %w", socket, removeErr)
 		}
 	case errors.Is(err, fs.ErrNotExist):

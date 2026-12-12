@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -186,21 +189,29 @@ func TestControlMalformedJSON(t *testing.T) {
 }
 
 // TestControlPermissions pins the filesystem contract: socket 0600 with its
-// parent 0700, token file 0600 holding 32 random bytes as lowercase hex.
+// parent 0700, token file 0600 holding 32 random bytes as lowercase hex. POSIX
+// modes do not exist on Windows (it reports 0666/0777), so only the mode
+// assertions are gated; the socket type and token shape hold on every OS.
 func TestControlPermissions(t *testing.T) {
 	fixture := newControlFixture(t)
 	socketInfo, err := os.Stat(fixture.control.SocketPath())
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), socketInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), socketInfo.Mode().Perm())
+	}
 	assert.NotZero(t, socketInfo.Mode()&os.ModeSocket, "the bound path is a unix socket")
 
 	dirInfo, err := os.Stat(filepath.Dir(fixture.control.SocketPath()))
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	}
 
 	tokenInfo, err := os.Stat(fixture.cfg.Control.TokenFile)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), tokenInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), tokenInfo.Mode().Perm())
+	}
 	assert.Len(t, fixture.token, controlTokenHexLen)
 	assert.True(t, validControlToken(fixture.token))
 }
@@ -278,6 +289,63 @@ func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Equal(t, "keep me", string(raw))
 	})
+}
+
+// TestIsStaleSocketError pins the unlink classification (§12.2): only a
+// refused connect or a vanished path marks the socket stale; a timeout or a
+// permission failure may belong to a live owner and must never unlink.
+func TestIsStaleSocketError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "connection refused", err: syscall.ECONNREFUSED, want: true},
+		{name: "wrapped connection refused", err: fmt.Errorf("dial: %w", syscall.ECONNREFUSED), want: true},
+		{name: "path vanished", err: syscall.ENOENT, want: true},
+		{name: "deadline exceeded", err: os.ErrDeadlineExceeded, want: false},
+		{name: "connect timeout", err: syscall.ETIMEDOUT, want: false},
+		{name: "permission denied", err: syscall.EACCES, want: false},
+	}
+	for _, row := range tests {
+		t.Run(row.name, func(t *testing.T) {
+			assert.Equal(t, row.want, isStaleSocketError(row.err))
+		})
+	}
+}
+
+// TestControlCloseDoesNotUnlinkForeignSocket pins Close ownership: an instance
+// that lost Start to a live daemon and then closes must leave the live
+// daemon's socket alone.
+func TestControlCloseDoesNotUnlinkForeignSocket(t *testing.T) {
+	fixture := newControlFixture(t)
+	second, err := NewControlServer(fixture.server, fixture.cfg, nil, nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, second.Start(context.Background()), errControlAlreadyLive)
+	require.NoError(t, second.Close())
+
+	info, err := os.Lstat(fixture.control.SocketPath())
+	require.NoError(t, err, "the live daemon's socket survives the failed instance")
+	assert.NotZero(t, info.Mode()&os.ModeSocket)
+	reply := call(t, fixture.control.SocketPath(), tokenRequest(t, fixture.token, "status"))
+	assert.Equal(t, "ready", reply["readiness"], "the live socket still dials")
+}
+
+// TestControlCloseBeforeStartLeavesPath pins the never-started case: Close has
+// no claim on a path this instance never bound.
+func TestControlCloseBeforeStartLeavesPath(t *testing.T) {
+	cfg := controlTestConfig(t)
+	socket := cfg.Control.Socket
+	require.NoError(t, os.MkdirAll(filepath.Dir(socket), 0o700))
+	require.NoError(t, os.WriteFile(socket, []byte("keep me"), 0o600))
+
+	control, err := NewControlServer(nil, cfg, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, control.Close())
+
+	raw, err := os.ReadFile(socket)
+	require.NoError(t, err)
+	assert.Equal(t, "keep me", string(raw), "Close never unlinks a path it did not bind")
 }
 
 // TestRotateNowNonBlocking pins the rotate contract: a session parked mid
@@ -469,12 +537,17 @@ func TestStatusJSONShape(t *testing.T) {
 	assert.NotContains(t, string(body), slot.Pass)
 }
 
-// TestControlHandlerPanicIsolated pins per-connection panic isolation: a
-// panicking verb closes its own connection, and the next request is served by
-// the same listener.
+// panicConn is a net.Conn whose first read panics: it drives the per-connection
+// recover in ControlServer.handle without a production panic seam.
+type panicConn struct{ net.Conn }
+
+func (panicConn) Read([]byte) (int, error)    { panic("test: control connection read panic") }
+func (panicConn) SetDeadline(time.Time) error { return nil }
+
+// TestControlHandlerPanicIsolated pins per-connection panic isolation: a panic
+// inside one connection's handler is logged and confined, and the next request
+// is served by the same control server.
 func TestControlHandlerPanicIsolated(t *testing.T) {
-	// A control server with no engine makes the rotate verb dereference a nil
-	// engine on purpose; production never reaches this state.
 	logs := &safeLog{}
 	cfg := controlTestConfig(t)
 	control, err := NewControlServer(nil, cfg, nil, logs)
@@ -485,13 +558,32 @@ func TestControlHandlerPanicIsolated(t *testing.T) {
 	require.NoError(t, err)
 	token := strings.TrimSpace(string(rawToken))
 
-	raw, err := exchange(t, control.SocketPath(), tokenRequest(t, token, "rotate"))
-	require.NoError(t, err)
-	require.Empty(t, raw, "the panicking connection is closed without a reply")
-	require.Eventually(t, func() bool {
-		return strings.Contains(logs.String(), "event=rotation_control_panic")
-	}, 2*time.Second, 5*time.Millisecond)
+	control.handle(panicConn{})
+	require.Contains(t, logs.String(), "event=rotation_control_panic")
 
 	reply := call(t, control.SocketPath(), tokenRequest(t, token, "status"))
-	assert.Equal(t, "ready", reply["readiness"], "the listener survived the panic")
+	assert.Equal(t, "ready", reply["readiness"], "the server survived the panicking connection")
+}
+
+// TestControlRotateWithoutEngineRepliesUnavailable pins the stable reply for a
+// server assembled without an engine: rotate answers the documented error
+// instead of panicking into a closed connection, and status keeps working.
+func TestControlRotateWithoutEngineRepliesUnavailable(t *testing.T) {
+	logs := &safeLog{}
+	cfg := controlTestConfig(t)
+	control, err := NewControlServer(nil, cfg, nil, logs)
+	require.NoError(t, err)
+	require.NoError(t, control.Start(context.Background()))
+	t.Cleanup(func() { _ = control.Close() })
+	rawToken, err := os.ReadFile(cfg.Control.TokenFile)
+	require.NoError(t, err)
+	token := strings.TrimSpace(string(rawToken))
+
+	reply := call(t, control.SocketPath(), tokenRequest(t, token, "rotate"))
+	assert.Equal(t, "unavailable", reply["error"])
+	assert.Len(t, reply, 1)
+	assert.NotContains(t, logs.String(), "event=rotation_control_panic")
+
+	status := call(t, control.SocketPath(), tokenRequest(t, token, "status"))
+	assert.Equal(t, "ready", status["readiness"], "status still tolerates a missing engine")
 }
