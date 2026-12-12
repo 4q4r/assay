@@ -751,6 +751,62 @@ func TestMITMH2ReplayUsesRotatedExit(t *testing.T) {
 	assert.NotEqual(t, acquiredTag, rotatedTag)
 }
 
+// TestMITMH2ReplayEstablishmentFailure502FreesSlot pins the h2 per-stream
+// call-site answer of a failed replay establishment: only the triggering
+// stream is answered with the origin-failure status, the connection keeps
+// serving later streams, and the freed slot index is reusable by the next
+// stream's acquisition.
+func TestMITMH2ReplayEstablishmentFailure502FreesSlot(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
+	var attempts atomic.Int64
+	originHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "first")
+			return
+		}
+		_, _ = io.WriteString(w, "b-ok")
+	})
+	up := &fakeUpstream{
+		tunnel: h2Tunnel(originConfig, originHandler),
+		dialErr: func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("replay establishment refused")
+			}
+			return nil
+		},
+	}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// The rotation and its failed establishment cool two nodes; the third
+	// stays selectable for the next stream.
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+	tlsConn := harness.dialMITM(t, []string{"h2"})
+	clientConn := newH2ClientConn(t, tlsConn)
+
+	status, responseBody := h2Request(t, clientConn, "/a")
+	require.Equal(t, http.StatusBadGateway, status,
+		"the triggering stream is answered with the origin-failure status")
+	assert.Empty(t, responseBody)
+
+	status, responseBody = h2Request(t, clientConn, "/b")
+	require.Equal(t, http.StatusOK, status,
+		"the connection keeps serving streams after the failed replay")
+	assert.Equal(t, "b-ok", responseBody)
+
+	dials, connects, _ := up.counters()
+	assert.Equal(t, 3, dials, "one session dial, the failed replay dial, one stream dial")
+	assert.Equal(t, 2, connects, "no request reaches the origin on the failed replay")
+	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
+		"the failed replacement-tunnel establishment is counted")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=rotation_replay transport=h2")
+	assert.Contains(t, logs, "event=intercept_origin_failed")
+	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
+}
+
 // TestMITMH1ReplayUsesRotatedExit pins the §13.2 item 6 exit handoff for the
 // h1.1 replay: the retried request travels over the tunnel the rotation opened
 // while the slot's establishment lock was held, so the retry dial carries the
@@ -776,7 +832,11 @@ func TestMITMH1ReplayUsesRotatedExit(t *testing.T) {
 	// dial runs outside it, the replay's replacement tunnel inside it. TryLock
 	// reports false when the requesting goroutine itself holds the mutex.
 	var enginePtr atomic.Pointer[Engine]
-	slotIndex := len(harness.engine.slots) - 1
+	// cfg.Slots is 1 and the engine has no probe slots, so the session holds
+	// slot index 0. Pin that instead of deriving the index from the slice: a
+	// ProbeMaxParallel shift would silently make the probe watch another slot.
+	require.Zero(t, cfg.ProbeMaxParallel, "no probe entries exist at the session slot index")
+	const slotIndex = 0
 	var dialMu sync.Mutex
 	dialTags := map[int]string{}
 	dialLocked := map[int]bool{}
@@ -835,6 +895,62 @@ func TestMITMH1ReplayUsesRotatedExit(t *testing.T) {
 	assert.Equal(t, rotatedTag, retryTag,
 		"the retried request used the post-rotation exit tag")
 	assert.NotEqual(t, acquiredTag, rotatedTag)
+}
+
+// TestMITMH1ReplayEstablishmentFailure502FreesSlot pins the h1.1 call-site
+// answer of a failed replay establishment (answerH1RotationFailure): the
+// client gets the origin-failure answer, never the rotation 503, the dead slot
+// is not retried, and the engine frees the slot index.
+func TestMITMH1ReplayEstablishmentFailure502FreesSlot(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{
+		tunnel: h1Tunnel(originConfig, nil,
+			func(attempt int, _ *Head, _ []byte) (fakeReply, bool) {
+				if attempt == 0 {
+					return fakeReply{status: http.StatusServiceUnavailable, body: "first"}, true
+				}
+				return fakeReply{status: http.StatusOK, body: "a-ok"}, true
+			}),
+		dialErr: func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("replay establishment refused")
+			}
+			return nil
+		},
+	}
+	cfg := testProxyConfig()
+	cfg.Slots = 1
+	harness := newMITMHarness(t, cfg,
+		[]Trigger{statusTrigger(t, http.StatusServiceUnavailable)}, up, roots)
+	// The rotation and its failed establishment cool two nodes; the third
+	// stays selectable for the free-pool probe.
+	harness.engine.Update(engineSelection(testNodes(3)...), nil, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	_, err := io.WriteString(tlsConn,
+		"GET /replay HTTP/1.1\r\n"+
+			"Host: mitm.test\r\n"+
+			"Connection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(tlsConn)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, http.StatusBadGateway, status,
+		"a failed replay establishment is answered as an origin-connection failure")
+	responseBody, err := io.ReadAll(br)
+	require.NoError(t, err)
+	assert.Equal(t, "origin TLS failed\n", string(responseBody))
+
+	dials, connects, _ := up.counters()
+	assert.Equal(t, 2, dials, "one session dial plus the failed replay dial, no retried dead slot")
+	assert.Equal(t, 1, connects, "no request reaches the origin on the failed replay")
+	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
+		"the failed replacement-tunnel establishment is counted")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=intercept_origin_failed")
+	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
+
+	requireSlotReusable(t, harness.engine)
 }
 
 // TestMITMPinningBreakageDocumented pins the documented pinning failure and
