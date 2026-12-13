@@ -38,9 +38,12 @@ func (s *scriptedDatagramIO) Close() error { return nil }
 // popped, exactly like a flow whose association is blocked.
 func TestReadClientQueueOverflowDropsNewest(t *testing.T) {
 	const (
-		// 256 KiB / 256 = 1024 B per datagram is the largest payload that
-		// keeps the byte ceiling from binding first, so this case isolates
-		// the count ceiling.
+		// 1000 B per datagram: the 257th push would hold 257 000 B, which
+		// leaves 5 144 B of headroom under queueMaxBytes (262 144 B), so the
+		// byte ceiling cannot bind and the count ceiling is what this test
+		// measures. At 1024 B the 257th push would reach 263 168 B, i.e. the
+		// byte ceiling would reject on the same push the count ceiling does
+		// and the case would no longer isolate the count predicate.
 		payloadLen = 1000
 		frames     = queueMaxDatagrams + 2
 	)
