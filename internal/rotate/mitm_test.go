@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -100,9 +101,12 @@ func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
 
 // dialMITMTimed dials the intercepted session and also reports when the proxy
 // acknowledged the CONNECT. The configured max_session_age is absolute from the
-// session start, which sits immediately before that acknowledgement (§12.3), so
-// age assertions anchor there: the leaf minting and the client TLS handshake
-// that follow the acknowledgement both run inside the cap window.
+// session start inside handleIntercept, which precedes the slot acquisition, the
+// upstream tunnel open and that acknowledgement (§12.3). In this harness the
+// upstream is a local fake, so the acknowledgement trails the session start by
+// the measured sub-millisecond of pre-acknowledgement work and is a faithful age
+// anchor; the leaf minting and the client TLS handshake that follow the
+// acknowledgement run inside the cap window.
 func (h *mitmHarness) dialMITMTimed(t *testing.T, next []string) (*tls.Conn, time.Time) {
 	t.Helper()
 	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", h.addr)
@@ -1231,6 +1235,46 @@ func TestMITMOriginHandshakeStallFatal(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "the failed session released its slot")
 }
 
+// Steady-session cap bounds. The assertions are pinned to steadySessionCap
+// rather than to cfg.MaxSessionAge, so a mutant that only moves the
+// configuration value still has to satisfy the same window.
+const (
+	// steadySessionCap is the max_session_age both steady tests configure.
+	steadySessionCap = 400 * time.Millisecond
+	// steadyCutFloor rejects an early abort. The session clock starts in
+	// handleIntercept before the slot acquisition and the tunnel open, so the
+	// CONNECT acknowledgement this test anchors on trails the true start by that
+	// work. Measured here at steadySessionCap over 60 fresh processes (30 more
+	// under -race, 10 with every core saturated): cut - acknowledgement min
+	// 399.1 ms, p99 414.2 ms, max 414.2 ms, with the pre-acknowledgement gap at
+	// most 3.3 ms. 350 ms leaves ~49 ms below the smallest observed cut and
+	// still rejects an enforcement regressed to 300 ms, which lands near
+	// 300-311 ms.
+	steadyCutFloor = 350 * time.Millisecond
+	// steadyCutSlack rejects a late cap. The measured overshoot over
+	// steadySessionCap was at most 14.2 ms, produced by the loop's 10 ms sleep
+	// and the next write/read; 150 ms is an order of magnitude of headroom and
+	// still fails a 900 ms cap by 350 ms.
+	steadyCutSlack = 150 * time.Millisecond
+)
+
+// isPollDeadline reports whether err is the steady loop's own per-iteration
+// deadline. The cap closes the connection, so the client observes EOF, a reset
+// or a closed connection, never the deadline the test installs itself. Without
+// the distinction the H1 steady test passed with the cap raised to 30 s and a
+// 600 ms stalled origin: the 500 ms poll expired and the loop reported that as
+// the cap.
+func isPollDeadline(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // TestMITMSessionMaxAgeH1Steady pins R65/§12.3: max_session_age is absolute
 // for an intercepted h1.1 session even while requests keep flowing.
 func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
@@ -1240,7 +1284,7 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 			return fakeReply{status: http.StatusOK, body: "ok"}, true
 		})}
 	cfg := testProxyConfig()
-	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	cfg.MaxSessionAge = config.Duration{Duration: steadySessionCap}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
 	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"http/1.1"})
 	br := bufio.NewReader(tlsConn)
@@ -1251,22 +1295,31 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 		if _, err := io.WriteString(tlsConn,
 			"GET /steady HTTP/1.1\r\nHost: mitm.test\r\n\r\n"); err != nil {
+			if isPollDeadline(err) {
+				continue
+			}
 			cutAt = time.Now()
 			break
 		}
 		if err := consumeMITMResponse(br); err != nil {
+			if isPollDeadline(err) {
+				continue
+			}
 			cutAt = time.Now()
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	require.False(t, cutAt.IsZero(), "max_session_age never cut the h1.1 session")
+	require.False(t, cutAt.IsZero(),
+		"max_session_age never cut the h1.1 session; a poll deadline is not a cut")
 	assert.Less(t, time.Since(start), 2*time.Second)
-	// The cap is absolute from the session start, so it must be aged from the
-	// CONNECT acknowledgement: the leaf minting and the client TLS handshake
-	// run inside the cap window and would otherwise shrink the measured age by
-	// up to a few hundred milliseconds under load.
-	assert.GreaterOrEqual(t, cutAt.Sub(connectAt), 150*time.Millisecond, "the cap is not an early abort")
+	// The cap is absolute from the session start, and the anchor is the CONNECT
+	// acknowledgement that follows it, so the measured age carries only the
+	// pre-acknowledgement slot and tunnel work.
+	cutAge := cutAt.Sub(connectAt)
+	assert.GreaterOrEqual(t, cutAge, steadyCutFloor, "the cap is not an early abort")
+	assert.LessOrEqual(t, cutAge, steadySessionCap+steadyCutSlack,
+		"the cap fires within one poll window of the absolute deadline")
 }
 
 // TestMITMSessionMaxAgeH2Steady pins R65/§12.3 for h2: the absolute cap ends
@@ -1278,12 +1331,13 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 			_, _ = io.WriteString(w, "ok")
 		}))}
 	cfg := testProxyConfig()
-	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	cfg.MaxSessionAge = config.Duration{Duration: steadySessionCap}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
 	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
 
 	start := time.Now()
+	var cutAt time.Time
 	var cutErr error
 	for time.Since(start) < 3*time.Second {
 		request := &http.Request{
@@ -1295,23 +1349,27 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 		response, err := clientConn.RoundTrip(request)
 		if err != nil {
 			cutErr = err
+			cutAt = time.Now()
 			break
 		}
 		_, readErr := io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 		if readErr != nil {
 			cutErr = readErr
+			cutAt = time.Now()
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	require.Error(t, cutErr, "max_session_age never cut the h2 session")
+	require.False(t, cutAt.IsZero(), "max_session_age never cut the h2 session: %v", cutErr)
 	assert.Less(t, time.Since(start), 2*time.Second)
-	// The cap is absolute from the session start, so it must be aged from the
-	// CONNECT acknowledgement: the leaf minting and the client TLS handshake
-	// run inside the cap window and would otherwise shrink the measured age by
-	// up to a few hundred milliseconds under load.
-	assert.GreaterOrEqual(t, time.Since(connectAt), 150*time.Millisecond, "the cap is not an early abort")
+	// The cap is absolute from the session start, and the anchor is the CONNECT
+	// acknowledgement that follows it, so the measured age carries only the
+	// pre-acknowledgement slot and tunnel work.
+	cutAge := cutAt.Sub(connectAt)
+	assert.GreaterOrEqual(t, cutAge, steadyCutFloor, "the cap is not an early abort")
+	assert.LessOrEqual(t, cutAge, steadySessionCap+steadyCutSlack,
+		"the cap fires within one poll window of the absolute deadline")
 }
 
 // TestMITMSessionMaxAgeUpgradeRelay pins R65/§12.3 for the 101 path: the relay
