@@ -122,6 +122,11 @@ func TestPublicPlaintextRefusal(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "domain ending with a private suffix as a bare string (foo.plan)",
+			link: "vless://u@foo.plan:443?type=tcp#p",
+			want: true,
+		},
+		{
 			name: "public provider domain is not exempt",
 			link: "vless://u@api.vpnprovider.net:443?type=tcp#p",
 			want: true,
