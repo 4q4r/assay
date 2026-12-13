@@ -966,7 +966,7 @@ func TestProxyUpgradeForwardedAnd101Relayed(t *testing.T) {
 	upgrade, ok := headFieldValue(forwarded.Fields, "Upgrade")
 	require.True(t, ok, "Upgrade is forwarded when the request carries it")
 	assert.Equal(t, "websocket", upgrade)
-	connections := fieldValues(forwarded.Fields, "Connection")
+	connections := appendFieldValues(nil, forwarded.Fields, "Connection")
 	require.Len(t, connections, 1, "exactly one synthesized Connection field")
 	assert.Equal(t, "Upgrade", connections[0])
 	_, dropped := headFieldValue(forwarded.Fields, "X-Drop")
@@ -993,7 +993,7 @@ func TestProxyUpgradeSynthesisRequiresConnectionToken(t *testing.T) {
 	forwarded := up.capturedHead(t)
 	_, hasUpgrade := headFieldValue(forwarded.Fields, "Upgrade")
 	assert.False(t, hasUpgrade, "Upgrade without the Connection token is stripped")
-	assert.Empty(t, fieldValues(forwarded.Fields, "Connection"), "no Connection: Upgrade is synthesized")
+	assert.Empty(t, appendFieldValues(nil, forwarded.Fields, "Connection"), "no Connection: Upgrade is synthesized")
 }
 
 // TestProxyEarly101BecomesTunnel pins R42: a 101 that arrives before the
@@ -1034,7 +1034,7 @@ func TestProxyEarly101BecomesTunnel(t *testing.T) {
 	assert.Equal(t, "ping", string(echo))
 
 	forwarded := up.capturedHead(t)
-	connections := fieldValues(forwarded.Fields, "Connection")
+	connections := appendFieldValues(nil, forwarded.Fields, "Connection")
 	require.Len(t, connections, 1)
 	assert.Equal(t, "Upgrade", connections[0])
 }

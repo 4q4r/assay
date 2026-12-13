@@ -464,7 +464,11 @@ func (s *Server) authRequired() bool {
 
 func (s *Server) authorized(fields []HeaderField) bool {
 	expected := []byte(s.cfg.Username + ":" + s.cfg.Password)
-	for _, value := range fieldValues(fields, "Proxy-Authorization") {
+	for _, field := range fields {
+		if !strings.EqualFold(field.Name, "Proxy-Authorization") {
+			continue
+		}
+		value := field.Value
 		scheme, encoded, ok := strings.Cut(value, " ")
 		if !ok || !strings.EqualFold(scheme, "Basic") {
 			continue
@@ -931,7 +935,10 @@ func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (n
 	}
 	tunneled.armHead(s.cfg.HandshakeTimeout.Duration)
 	upstreamBR := upstreamReader(tunneled)
-	_, responseHead, err := readRawHead(upstreamBR)
+	// The CONNECT answer is only inspected, never re-emitted, so the raw copy
+	// readRawHead would return is discarded. readHead runs the same scan with
+	// wantRaw=false: same bytes consumed, same head and error.
+	responseHead, err := readHead(upstreamBR)
 	if err != nil {
 		releaseUpstreamReader(upstreamBR)
 		_ = tunneled.Close()
@@ -1412,8 +1419,11 @@ func (s *Server) clientKeepAlive(requestHead, responseHead *Head, version string
 }
 
 func headHasToken(fields []HeaderField, name, token string) bool {
-	for _, value := range fieldValues(fields, name) {
-		for candidate := range strings.SplitSeq(value, ",") {
+	for _, field := range fields {
+		if !strings.EqualFold(field.Name, name) {
+			continue
+		}
+		for candidate := range strings.SplitSeq(field.Value, ",") {
 			if strings.EqualFold(strings.TrimSpace(candidate), token) {
 				return true
 			}

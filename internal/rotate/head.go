@@ -457,15 +457,17 @@ func hasChunkedToken(value string) bool {
 	return false
 }
 
-// fieldValues returns every value of the named field in arrival order.
-func fieldValues(fields []HeaderField, name string) []string {
-	values := make([]string, 0, 1)
+// fieldValues appends every value of the named field in arrival order to dst.
+// The caller owns the destination, so a stack buffer keeps the scan free of
+// per-request allocations; append grows it when a head repeats a field more
+// than the caller reserved.
+func appendFieldValues(dst []string, fields []HeaderField, name string) []string {
 	for _, field := range fields {
 		if strings.EqualFold(field.Name, name) {
-			values = append(values, field.Value)
+			dst = append(dst, field.Value)
 		}
 	}
-	return values
+	return dst
 }
 
 // firstFieldValue returns the first value of the named field.
@@ -518,7 +520,10 @@ func commonContentLength(values []string) (int64, error) {
 // requestFraming derives the request body framing (§15.4).
 func requestFraming(head *Head) (bodyFraming, error) {
 	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
-	contentLengths := fieldValues(head.Fields, "Content-Length")
+	// Four duplicate Content-Length values cover every legitimate client;
+	// append grows the slice on a crafted head with more.
+	var contentLengthScratch [4]string
+	contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length")
 	if hasTE && len(contentLengths) > 0 {
 		return bodyFraming{}, errHeadFramingConflict
 	}
@@ -556,7 +561,8 @@ func responseFraming(head *Head, status int, requestMethod string) (bodyFraming,
 		}
 		return bodyFraming{mode: framingChunked}, nil
 	}
-	if contentLengths := fieldValues(head.Fields, "Content-Length"); len(contentLengths) > 0 {
+	var contentLengthScratch [4]string
+	if contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length"); len(contentLengths) > 0 {
 		length, err := commonContentLength(contentLengths)
 		if err != nil {
 			return bodyFraming{}, err

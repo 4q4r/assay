@@ -123,10 +123,44 @@ func TestReadRawHeadExactBytes(t *testing.T) {
 	assert.Equal(t, raw, string(got), "raw bytes are re-emitted unchanged")
 	assert.Equal(t, "HTTP/1.1 200 OK", head.Line)
 	assert.Equal(t, []string{"x-LoWeR", "X-Dup", "X-Dup", "X-Empty", "X-Blank"}, headFieldNames(head.Fields))
-	assert.Equal(t, []string{"one", "two"}, fieldValues(head.Fields, "X-Dup"),
+	assert.Equal(t, []string{"one", "two"}, appendFieldValues(nil, head.Fields, "X-Dup"),
 		"duplicate fields stay ordered and every value is readable")
 	assert.Empty(t, head.Fields[3].Value, "an empty value stays empty")
 	assert.Empty(t, head.Fields[4].Value, "optional whitespace around an empty value trims to empty")
+}
+
+// TestReadHeadMatchesRawScan proves the CONNECT handshake may use readHead:
+// both entry points run the same scan, consume the same bytes and return the
+// same head and error; only the raw copy, which the handshake discards, is
+// absent. Any divergence here invalidates that switch.
+func TestReadHeadMatchesRawScan(t *testing.T) {
+	inputs := []string{
+		"HTTP/1.1 200 Connection established\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nX-Dup: one\r\nX-Dup: two\r\nX-Empty:\r\n\r\n",
+		"GET /x HTTP/1.1\r\nHost: example.com\r\n\r\nleftover",
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nBad Fold: x\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nX-NUL: \x00\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"HTTP/1.1 200",
+		"",
+	}
+	for _, input := range inputs {
+		plain, plainErr := readHead(bufio.NewReader(strings.NewReader(input)))
+		raw, rawHead, rawErr := readRawHead(bufio.NewReader(strings.NewReader(input)))
+		if plainErr != nil || rawErr != nil {
+			require.Error(t, plainErr, "input %q: raw scan failed but plain scan did not", input)
+			require.Error(t, rawErr, "input %q: plain scan failed but raw scan did not", input)
+			assert.Equal(t, rawErr.Error(), plainErr.Error(), "input %q", input)
+			continue
+		}
+		require.NotNil(t, plain)
+		assert.Equal(t, rawHead, plain, "input %q", input)
+		require.LessOrEqual(t, len(raw), len(input))
+		assert.Equal(t, input[:len(raw)], string(raw), "raw bytes are the consumed prefix")
+	}
 }
 
 // TestReadHeadKeepsFirstMalformedLine pins today's error precedence: a field
