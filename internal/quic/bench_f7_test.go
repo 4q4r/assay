@@ -67,7 +67,7 @@ func benchTLSConfig(b *testing.B) *tls.Config {
 // accepted server connection plus the dialed client connection. The stack under
 // test is exactly: TLS 1.3 handshake, one QUIC connection, RFC 9221 application
 // datagrams. No HTTP/3, no CONNECT-UDP, no assay package code.
-func startBareQUICPair(b *testing.B) (client, server *quicgo.Conn) {
+func startBareQUICPair(b *testing.B) (*quicgo.Conn, *quicgo.Conn) {
 	b.Helper()
 	listener, err := quicgo.ListenAddr("127.0.0.1:0", benchTLSConfig(b), &quicgo.Config{EnableDatagrams: true})
 	if err != nil {
@@ -86,22 +86,23 @@ func startBareQUICPair(b *testing.B) (client, server *quicgo.Conn) {
 	}()
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelDial()
-	client, err = quicgo.DialAddr(dialCtx, listener.Addr().String(), &tls.Config{
+	client, dialErr := quicgo.DialAddr(dialCtx, listener.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true, // throwaway loopback certificate
 		NextProtos:         []string{benchEchoALPN},
 	}, &quicgo.Config{EnableDatagrams: true})
-	if err != nil {
+	if dialErr != nil {
 		stopAccept()
 		_ = listener.Close()
-		b.Fatalf("bare quic dial: %v", err)
+		b.Fatalf("bare quic dial: %v", dialErr)
 	}
+	var server *quicgo.Conn
 	select {
 	case server = <-accepted:
-	case err := <-acceptErr:
+	case acceptFailure := <-acceptErr:
 		stopAccept()
 		_ = client.CloseWithError(0, "")
 		_ = listener.Close()
-		b.Fatalf("bare quic accept: %v", err)
+		b.Fatalf("bare quic accept: %v", acceptFailure)
 	}
 	b.Cleanup(func() {
 		stopAccept()
