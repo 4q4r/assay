@@ -1751,6 +1751,31 @@ func TestMITMRotateWithoutSlotAcquiresCurrentPool(t *testing.T) {
 	assert.Equal(t, slot.OutboundTag, tag)
 }
 
+// dumpSessionRegistry names every session the server holds when a count
+// assertion is about to fail. The registry is server-wide, so a second handle
+// means the listener accepted a connection this test never opened: the peer
+// address and the goroutine dump are what identify that intruder.
+func dumpSessionRegistry(t *testing.T, registry *sessionRegistry) {
+	t.Helper()
+	registry.mu.Lock()
+	handles := make([]*sessionHandle, 0, len(registry.handles))
+	for handle := range registry.handles {
+		handles = append(handles, handle)
+	}
+	registry.mu.Unlock()
+	t.Logf("session dump: %d registered handle(s)", len(handles))
+	for index, handle := range handles {
+		if handle.conn == nil {
+			t.Logf("session dump: handle[%d] opaque=%t conn=<nil>", index, handle.isOpaque())
+			continue
+		}
+		t.Logf("session dump: handle[%d] opaque=%t conn local=%v remote=%v",
+			index, handle.isOpaque(), handle.conn.LocalAddr(), handle.conn.RemoteAddr())
+	}
+	buf := make([]byte, 1<<20)
+	t.Logf("session dump: goroutines\n%s", buf[:runtime.Stack(buf, true)])
+}
+
 // TestMITMUpgradeMarkedOpaque pins the MITM 101 row: the connection handle is
 // marked opaque before the upgrade relay and stays counted as skipped.
 func TestMITMUpgradeMarkedOpaque(t *testing.T) {
@@ -1781,6 +1806,9 @@ func TestMITMUpgradeMarkedOpaque(t *testing.T) {
 		return strings.Contains(harness.logs.String(), "event=intercept_upgrade_opaque host=mitm.test")
 	}, time.Second, 5*time.Millisecond)
 	active, opaque := harness.server.sessions.Counts()
+	if active != 1 || opaque != 1 {
+		dumpSessionRegistry(t, harness.server.sessions)
+	}
 	require.Equal(t, 1, active)
 	require.Equal(t, 1, opaque, "the MITM 101 session is opaque")
 	assert.Zero(t, active-opaque, "a rotate would count it skipped, never marked")
