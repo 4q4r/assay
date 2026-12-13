@@ -287,6 +287,15 @@ func TestHeadStrictRejects(t *testing.T) {
 		_, err := readHead(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\nHost: a\r\n\r\n")))
 		require.ErrorIs(t, err, errHeadBadLineEnding)
 	})
+	t.Run("embedded-cr", func(t *testing.T) {
+		// The line does end in CRLF, but a CR also sits inside the value. The
+		// line-by-line parser rejected that with errHeadBadLineEnding (it was
+		// not "terminated by exactly one CRLF"), and the byte scanner keeps the
+		// same sentinel rather than inventing a new error type.
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
 	t.Run("malformed-field", func(t *testing.T) {
 		_, err := readHead(bufio.NewReader(strings.NewReader(
 			"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n")))

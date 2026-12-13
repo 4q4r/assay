@@ -347,6 +347,20 @@ func headFieldValue(fields []HeaderField, name string) (string, bool) {
 	return "", false
 }
 
+// TestHeadFieldValueFirstDuplicateWins pins the pair of guarantees around
+// duplicate fields: the parser keeps every value in wire order, while
+// headFieldValue deliberately answers with the first one. The two values differ
+// so a swapped or reordered result cannot pass.
+func TestHeadFieldValueFirstDuplicateWins(t *testing.T) {
+	head := mustReadHead(t, "GET / HTTP/1.1\r\nHost: first.example\r\nHost: second.example\r\n\r\n")
+	require.Len(t, head.Fields, 2, "the parser retains every duplicate")
+	assert.Equal(t, HeaderField{Name: "Host", Value: "first.example"}, head.Fields[0], "wire order is preserved")
+	assert.Equal(t, HeaderField{Name: "Host", Value: "second.example"}, head.Fields[1], "wire order is preserved")
+	value, ok := headFieldValue(head.Fields, "host")
+	require.True(t, ok)
+	assert.Equal(t, "first.example", value, "the consumer answers with the first value in wire order")
+}
+
 func basicProxyAuth(t *testing.T, user, pass string) string {
 	t.Helper()
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
