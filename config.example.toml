@@ -433,8 +433,9 @@ enabled = true
 #    config-complete here: the §11.1 worked example (return policies, triggers,
 #    MITM, QUIC) is the commented block at the end of this section.
 #    MITM material: the CA is generated on first use at <data_dir>/rotate/
-#    ca.pem + ca-key.pem (0600). `assay rotate ca path|export` prints the
-#    certificate and trust instructions (the private key is never printed);
+#    ca.pem (public, 0644) + ca-key.pem (0600). `assay rotate ca path|export`
+#    prints the certificate and trust instructions (the private key is never
+#    printed);
 #    `assay rotate status|policies` answer offline from config + state, and
 #    `assay rotate status --json` adds the live daemon view when it is up.
 [rotate]
