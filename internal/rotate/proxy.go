@@ -828,6 +828,14 @@ func (s *Server) silentSwapEffective(trigger *Trigger) bool {
 // the client. Chunked keeps the configured budget because its bounded walk is
 // also the pre-commit framing validation (R40), and h2 passes bodyFraming{}
 // because it carries no chunk framing.
+//
+// A zero budget also moves where an under-delivered Content-Length is noticed:
+// the head is committed before the body is read, so a body shorter than its
+// declared length surfaces as a short body followed by a connection close
+// rather than as a pre-commit 502. That is the intended consequence of the
+// commit-before-body ordering — bytes already on the wire are never retracted
+// by injecting an error into a valid response — and the old 502 was a buffering
+// artifact of the window, which only ever covered bodies below its limit.
 func (s *Server) inspectLimit(framing bodyFraming) int {
 	if !s.inspectBody && framing.mode != framingChunked {
 		return 0
