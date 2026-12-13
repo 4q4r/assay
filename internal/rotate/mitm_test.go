@@ -1255,16 +1255,27 @@ const (
 	// and the next write/read; 150 ms is an order of magnitude of headroom and
 	// still fails a 900 ms cap by 350 ms.
 	steadyCutSlack = 150 * time.Millisecond
-	// Accepted blind bands, valid only at steadySessionCap = 400ms: a late cut
-	// in (400, 550) ms passes, and so does an early one at or above the floor —
-	// mechanically [350, 400) ms, i.e. an enforcement firing at ~397 ms. Move
-	// the cap and both bands move with it.
+	// Accepted blind bands at steadySessionCap = 400ms: a late cut in
+	// (400, 550] ms passes — assert.LessOrEqual accepts the bound itself — and
+	// so does an early one in [350, 400) ms, i.e. an enforcement firing at
+	// ~397 ms. Raising the cap pushes the top of both bands up with it but
+	// leaves the floor where it is, so the accepted-early band grows with every
+	// cap increase; requireSteadyBounds below bounds that growth instead of
+	// trusting the constant.
 )
 
 // requireSteadyBounds fails when the three steady constants stop being
 // mutually consistent, so lowering the cap cannot turn the shared assertions
-// into a deterministic false failure and raising it cannot silently weaken
-// them.
+// into a deterministic false failure and raising it cannot silently widen the
+// accepted-early band. The last assertion is the one that ties the floor to the
+// cap: the early band [steadyCutFloor, steadySessionCap) may not be wider than
+// the late band's tolerance, steadyCutSlack. Without it a cap of 1000ms left
+// the guard silent and both steady tests passed at 1.01s, i.e. a cap firing
+// 650ms early was accepted. With it the shipped 350/400/150 triple satisfies
+// 350 >= 400-150, a 1000ms cap fails 350 >= 850, and a 501ms cap fails
+// 350 >= 351 — raising the cap past steadyCutFloor+steadyCutSlack, 500ms on the
+// shipped constants, forces the floor to be re-derived from a fresh
+// measurement.
 func requireSteadyBounds(t *testing.T) {
 	t.Helper()
 	require.Positive(t, steadyCutFloor,
@@ -1275,6 +1286,8 @@ func requireSteadyBounds(t *testing.T) {
 		"steadyCutSlack must be positive, or an exact-deadline assertion cannot survive overshoot")
 	require.Less(t, steadyCutSlack, steadySessionCap,
 		"steadyCutSlack must stay under one steadySessionCap, or a cut two caps late passes as on time")
+	require.GreaterOrEqual(t, steadyCutFloor, steadySessionCap-steadyCutSlack,
+		"steadyCutFloor must stay within one steadyCutSlack of steadySessionCap, or the accepted-early band outgrows the late band")
 }
 
 // TestMITMSessionMaxAgeH1Steady pins R65/§12.3: max_session_age is absolute
@@ -1293,14 +1306,19 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	br := bufio.NewReader(tlsConn)
 
 	// This loop classifies its own per-iteration deadline with the production
-	// isTimeoutError: the cap closes the connection, so the client sees EOF, a
-	// reset or a closed connection, never the deadline the test installs.
-	// Without that distinction the test passed with the cap raised to 30 s and
-	// a 600 ms stalled origin, because the 500 ms poll expired and was read as
-	// the cap. Only the read can expire: the deadline is re-armed immediately
-	// before a ~45-byte loopback write (max 1.9 ms over 40 runs), and a write
-	// that did time out would duplicate an idempotent GET whose extra response
-	// is drained on a later iteration.
+	// isTimeoutError: the cap closes the connection, so the client normally sees
+	// EOF, a reset or a closed connection. It sees the 500 ms poll deadline the
+	// test installs only rarely — only when that poll races the close — and the
+	// classifier is what keeps the two apart. Without it the test passed with the
+	// cap raised to 30 s and a 600 ms stalled origin, because the 500 ms poll
+	// expired and was read as the cap. Only the read can expire: the deadline is
+	// re-armed immediately before a ~45-byte loopback write (max 1.9 ms over 40
+	// runs). A write timeout has two branches. Below the TLS record boundary no
+	// byte of the request reaches the origin, and the retry only duplicates an
+	// idempotent GET whose extra response is drained on a later iteration.
+	// Mid-record, the partial TLS record is completed by the next write with
+	// different bytes, so the origin rejects it and the client reads an early EOF
+	// — a loud failure of this test, never a silent desync.
 	start := time.Now()
 	var cutAt time.Time
 	for time.Since(start) < 3*time.Second {
