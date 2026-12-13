@@ -269,7 +269,9 @@ func newProxyHarness(
 
 	logs := &safeLog{}
 	opts.LogOut = logs
-	opts.Dial = up.dial
+	if opts.Dial == nil {
+		opts.Dial = up.dial
+	}
 	server := NewServer(engine, cfg, triggers, opts)
 
 	serverConn, clientConn := net.Pipe()

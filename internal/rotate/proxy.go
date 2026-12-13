@@ -584,6 +584,7 @@ func (s *Server) forwardPlain(
 				method, logHost(hostport), retries+2)
 			s.engine.counters.Retries.Add(1)
 			_ = outcome.upstream.Close()
+			releaseUpstreamReader(outcome.upstreamBR)
 			retries++
 			opened, ok, openErr := s.rotateSlot(ctx, client, slotPtr, trigger.Name, hostport)
 			if !ok {
@@ -618,6 +619,7 @@ func (s *Server) finishPlain(
 ) (bool, error) {
 	if deliverErr := s.deliverResponse(client, outcome.upstreamBR, outcome.attempt, outcome.prefix); deliverErr != nil {
 		_ = outcome.upstream.Close()
+		releaseUpstreamReader(outcome.upstreamBR)
 		return false, deliverErr
 	}
 	if trigger == nil {
@@ -632,6 +634,7 @@ func (s *Server) finishPlain(
 	}
 	keepAlive := s.clientKeepAlive(head, outcome.attempt.head, version)
 	_ = outcome.upstream.Close()
+	releaseUpstreamReader(outcome.upstreamBR)
 	if trigger != nil {
 		*slotPtr = s.rotateForNextRequest(ctx, *slotPtr)
 	}
@@ -687,6 +690,7 @@ func (s *Server) runAttempt(
 	attemptStart := s.clock.Now()
 	if writeErr := writeHead(upstream, forwarded); writeErr != nil {
 		_ = upstream.Close()
+		releaseUpstreamReader(upstreamBR)
 		s.logTransportError(hostport)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream write failed\n")
 		return nil, writeErr
@@ -702,11 +706,13 @@ func (s *Server) runAttempt(
 		}
 		if finished {
 			_ = upstream.Close()
+			releaseUpstreamReader(upstreamBR)
 			return nil, errSessionFinished
 		}
 	}
 	if bodyErr := s.sendBody(upstream, clientBR, framing, bodySent, bodyBuffer); bodyErr != nil {
 		_ = upstream.Close()
+		releaseUpstreamReader(upstreamBR)
 		if isFramingProtocolError(bodyErr) {
 			// The same framing sentinels identify a malformed client body: on
 			// the request leg that is a 400, not an origin failure (R40).
@@ -720,6 +726,7 @@ func (s *Server) runAttempt(
 	attempt, readErr := s.readFinalResponse(client, upstreamBR, method)
 	if readErr != nil {
 		_ = upstream.Close()
+		releaseUpstreamReader(upstreamBR)
 		if errors.Is(readErr, errHeadTooLarge) {
 			s.logf("event=rotation_head_overflow\n")
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream head too large\n")
@@ -742,6 +749,7 @@ func (s *Server) runAttempt(
 	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit(attempt.framing))
 	if prefixErr != nil {
 		_ = upstream.Close()
+		releaseUpstreamReader(upstreamBR)
 		if isFramingProtocolError(prefixErr) {
 			s.logUpstreamProtocol(hostport)
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
@@ -850,6 +858,52 @@ func clampBytes(value uint64) int {
 	return int(bounded)
 }
 
+// proxyUpstreamReaderCapacity bounds the free list of upstream CONNECT readers.
+// The readers stay reachable, so unlike sync.Pool they are not cleared by the
+// garbage collector and the 16 KiB buffer stays deterministic.
+const proxyUpstreamReaderCapacity = 64
+
+// proxyUpstreamReaders is the free list of upstream CONNECT readers. Every
+// forwarded request opens a fresh tunnel and reads its CONNECT answer through a
+// reader that then carries the whole response, so the 16 KiB buffer is per
+// request, not per session. Borrowing keeps it off the per-request allocation
+// path. The tunnel that owns a borrow releases it only at the point where no
+// goroutine can read it again: a relay that hands the reader to a pump
+// goroutine (upgrade, opaque CONNECT, MITM retry) never releases it.
+var proxyUpstreamReaders = make(chan *bufio.Reader, proxyUpstreamReaderCapacity)
+
+// upstreamReader borrows the buffered reader for one upstream tunnel and points
+// it at conn. Being reused, it starts with an empty buffer: bytes buffered for
+// a tunnel that already ended are discarded exactly as they were when the
+// reader itself was dropped.
+func upstreamReader(conn net.Conn) *bufio.Reader {
+	select {
+	case reader := <-proxyUpstreamReaders:
+		reader.Reset(conn)
+		return reader
+	default:
+		return bufio.NewReaderSize(conn, proxyReadBuffer)
+	}
+}
+
+// parkedReader is the source a released reader is reset onto: a read at the
+// parked state returns io.EOF, so a stale pointer can never block on a closed
+// connection. io.Discard is a writer, so the reader needs this one method.
+type parkedReader struct{}
+
+func (parkedReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+// releaseUpstreamReader returns a reader whose tunnel is finished to the free
+// list, dropping it when the list is full. The reader is reset onto a parked
+// source so it never keeps a closed connection reachable.
+func releaseUpstreamReader(reader *bufio.Reader) {
+	reader.Reset(parkedReader{})
+	select {
+	case proxyUpstreamReaders <- reader:
+	default:
+	}
+}
+
 // openTunnel dials the internal listener and completes the upstream CONNECT
 // with the slot credentials (§7.3). Every call is one fresh tunnel.
 func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (net.Conn, *bufio.Reader, error) {
@@ -875,18 +929,21 @@ func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (n
 		return nil, nil, err
 	}
 	tunneled.armHead(s.cfg.HandshakeTimeout.Duration)
-	upstreamBR := bufio.NewReaderSize(tunneled, proxyReadBuffer)
+	upstreamBR := upstreamReader(tunneled)
 	_, responseHead, err := readRawHead(upstreamBR)
 	if err != nil {
+		releaseUpstreamReader(upstreamBR)
 		_ = tunneled.Close()
 		return nil, nil, err
 	}
 	status, err := headStatus(responseHead.Line)
 	if err != nil {
+		releaseUpstreamReader(upstreamBR)
 		_ = tunneled.Close()
 		return nil, nil, err
 	}
 	if status != http.StatusOK {
+		releaseUpstreamReader(upstreamBR)
 		_ = tunneled.Close()
 		return nil, nil, fmt.Errorf("rotate: upstream CONNECT answered %d", status)
 	}
