@@ -868,8 +868,9 @@ const proxyUpstreamReaderCapacity = 64
 // reader that then carries the whole response, so the 16 KiB buffer is per
 // request, not per session. Borrowing keeps it off the per-request allocation
 // path. The tunnel that owns a borrow releases it only at the point where no
-// goroutine can read it again: a relay that hands the reader to a pump
-// goroutine (upgrade, opaque CONNECT, MITM retry) never releases it.
+// goroutine can read it again: synchronously wherever the CONNECT handshake was
+// the last read, and in the opaque tunnel once its upstream pump has returned. A
+// relay whose pump may still be reading (the 101 upgrade) never releases it.
 var proxyUpstreamReaders = make(chan *bufio.Reader, proxyUpstreamReaderCapacity)
 
 // upstreamReader borrows the buffered reader for one upstream tunnel and points
@@ -1675,7 +1676,10 @@ func (s *Server) handleConnect(
 		return
 	}
 	if _, writeErr := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); writeErr != nil {
+		// No relay was started, so this goroutine is the only reader the
+		// borrowed reader ever had: it goes back to the free list.
 		_ = upstream.Close()
+		releaseUpstreamReader(upstreamBR)
 		return
 	}
 	// The opaque tunnel runs to session end: mark before the relay so a rotate
@@ -1913,9 +1917,16 @@ func (s *Server) relayTunnel(
 		}
 		attachMeter(fresh, meter)
 		if reattachErr := relay.reattach(fresh); reattachErr != nil {
+			// The fresh tunnel never got an upstream pump, so its reader is
+			// dead here and goes back to the free list.
 			_ = fresh.Close()
+			releaseUpstreamReader(freshBR)
 			return
 		}
+		// The loop only proceeds on the upstream pump's own result, so the pump
+		// that read the previous reader has already returned; the fresh tunnel
+		// owns freshBR from here.
+		releaseUpstreamReader(upstreamBR)
 		upstreamBR = freshBR
 		if !clientRunning {
 			clientDone = make(chan tunnelResult, 1)

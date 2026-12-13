@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -121,6 +122,10 @@ func TestUpstreamReaderReturnedOnEveryPath(t *testing.T) {
 	cases := []struct {
 		name string
 		dial func(context.Context, string, string) (net.Conn, error)
+		// request overrides the plain GET the case sends.
+		request string
+		// afterSend runs once the proxy has read the request.
+		afterSend func(t *testing.T, h *proxyHarness)
 		// abortClient closes the client connection after the response head.
 		abortClient bool
 	}{
@@ -145,6 +150,18 @@ func TestUpstreamReaderReturnedOnEveryPath(t *testing.T) {
 			}}).dial,
 		},
 		{
+			name:    "client gone before the tunnel reply",
+			dial:    scriptedUpstreamDial("HTTP/1.1 200 Connection established\r\n\r\n"),
+			request: "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+			afterSend: func(t *testing.T, h *proxyHarness) {
+				t.Helper()
+				// net.Pipe is unbuffered and nothing reads the client side, so
+				// the proxy's own 200 is still pending when the close lands and
+				// fails it.
+				require.NoError(t, h.client.Close())
+			},
+		},
+		{
 			name: "client aborts mid-body",
 			dial: (&fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 				return fakeReply{status: 200, body: strings.Repeat("x", 64<<10)}
@@ -159,12 +176,19 @@ func TestUpstreamReaderReturnedOnEveryPath(t *testing.T) {
 
 			harness := newProxyHarness(t, testProxyConfig(), nil, nil, &fakeUpstream{},
 				ServerOptions{Dial: tc.dial})
-			harness.send(t, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
-			if tc.abortClient {
+			request := tc.request
+			if request == "" {
+				request = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			}
+			harness.send(t, request)
+			switch {
+			case tc.afterSend != nil:
+				tc.afterSend(t, harness)
+			case tc.abortClient:
 				_, status := readResponseHeadOnly(t, harness.clientBR)
 				require.Equal(t, 200, status)
 				require.NoError(t, harness.client.Close())
-			} else {
+			default:
 				_, status, _ := readResponse(t, harness.clientBR)
 				assert.GreaterOrEqual(t, status, 200)
 			}
@@ -366,6 +390,133 @@ func TestUpstreamReaderConcurrentTunnelsStayIsolated(t *testing.T) {
 			"each held tunnel reads its own reader")
 	}
 	assert.Len(t, seen, heldTunnels, "every held tunnel answered with a distinct token")
+}
+
+// TestUpstreamReaderReleaseDoesNotBlockOnFullFreeList pins that a release never
+// waits for room: the release runs on the request path, so a blocking send would
+// park a request forever once the free list is full — a deadlock, not a dropped
+// reader — and the list would stay pinned at capacity. The test fills the list
+// past its capacity, requires the overflow release to return while the list is
+// still full, then borrows every reader back and releases each one.
+func TestUpstreamReaderReleaseDoesNotBlockOnFullFreeList(t *testing.T) {
+	saved := drainUpstreamReaders()
+	t.Cleanup(func() { restoreUpstreamReaders(saved) })
+
+	for range proxyUpstreamReaderCapacity {
+		releaseUpstreamReader(bufio.NewReaderSize(parkedReader{}, proxyReadBuffer))
+	}
+	require.Len(t, proxyUpstreamReaders, proxyUpstreamReaderCapacity)
+
+	released := make(chan struct{})
+	go func() {
+		releaseUpstreamReader(bufio.NewReaderSize(parkedReader{}, proxyReadBuffer))
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseUpstreamReader blocked on a full free list: a request path would deadlock")
+	}
+	require.Len(t, proxyUpstreamReaders, proxyUpstreamReaderCapacity,
+		"a full free list drops the overflow reader instead of waiting")
+
+	borrowConn, borrowPeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = borrowConn.Close()
+		_ = borrowPeer.Close()
+	})
+	borrowed := make([]*bufio.Reader, 0, proxyUpstreamReaderCapacity)
+	for range proxyUpstreamReaderCapacity {
+		borrowed = append(borrowed, upstreamReader(borrowConn))
+	}
+	require.Empty(t, proxyUpstreamReaders, "every queued reader is handed out")
+	for _, reader := range borrowed {
+		releaseUpstreamReader(reader)
+	}
+	require.Len(t, proxyUpstreamReaders, proxyUpstreamReaderCapacity,
+		"every release returned its reader")
+}
+
+// TestUpstreamReaderReturnedWhenTunnelReattachFails pins the relay's release on a
+// failed reattach: the retry tunnel answers its CONNECT but can never receive the
+// retained chunk, so the fresh tunnel's reader returns to the free list exactly
+// once even though no pump ever reads it.
+func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
+	saved := drainUpstreamReaders()
+	t.Cleanup(func() { restoreUpstreamReaders(saved) })
+
+	up := &fakeUpstream{}
+	up.tunnel = func(attempt int, _ net.Conn, br *bufio.Reader, _ string) {
+		if attempt == 0 {
+			// One client chunk is retained, then the tunnel fails before a
+			// single server byte.
+			buf := make([]byte, len("hello"))
+			_, _ = io.ReadFull(br, buf)
+		}
+		// The retry tunnel closes without reading, so reattach's replay write
+		// fails and the relay never starts a pump on it.
+	}
+	cfg := testProxyConfig()
+	cfg.MaxRetries = 2
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	_, err := io.WriteString(harness.client, "hello")
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return len(proxyUpstreamReaders) == 1
+	}, 2*time.Second, 5*time.Millisecond,
+		"the fresh tunnel's reader returns to the free list after the failed reattach")
+	attempts, _, _ := up.counters()
+	require.Equal(t, 2, attempts, "the relay retried and failed to reattach")
+}
+
+// TestUpstreamReaderSupersededOnTunnelRetry pins the relay's supersession
+// release: once the retry tunnel is installed, the previous reader — whose
+// upstream pump returned before the retry — goes back to the free list, while the
+// live retry tunnel keeps its own reader out of it.
+func TestUpstreamReaderSupersededOnTunnelRetry(t *testing.T) {
+	saved := drainUpstreamReaders()
+	t.Cleanup(func() { restoreUpstreamReaders(saved) })
+
+	hold := make(chan struct{})
+	up := &fakeUpstream{}
+	up.tunnel = func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		buf := make([]byte, len("hello"))
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return
+		}
+		if attempt == 0 {
+			// Transport failure before a single server byte.
+			return
+		}
+		if _, err := conn.Write([]byte("world")); err != nil {
+			return
+		}
+		<-hold
+	}
+	cfg := testProxyConfig()
+	cfg.MaxRetries = 2
+	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	t.Cleanup(func() { close(hold) })
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	_, err := io.WriteString(harness.client, "hello")
+	require.NoError(t, err)
+	reply := make([]byte, len("world"))
+	_, err = io.ReadFull(harness.clientBR, reply)
+	require.NoError(t, err)
+	assert.Equal(t, "world", string(reply))
+
+	require.Eventually(t, func() bool {
+		return len(proxyUpstreamReaders) == 1
+	}, 2*time.Second, 5*time.Millisecond,
+		"the superseded reader is back; the live retry tunnel still owns its own")
 }
 
 // TestUpstreamReaderReusedAfterConcurrentTunnels pins the reuse path once the
