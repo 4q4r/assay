@@ -251,7 +251,11 @@ func (m *mitmSession) rotateEstablished(
 		if openErr != nil {
 			return fmt.Errorf("%w: %w", errEstablishTunnel, openErr)
 		}
-		tunnel = &establishedTunnel{conn: conn, br: br}
+		// The intercepted leg keeps the connection only: the CONNECT handshake is
+		// the last read through the reader, and the origin leg is TLS over the
+		// raw connection, so the borrow ends here.
+		releaseUpstreamReader(br)
+		tunnel = &establishedTunnel{conn: conn}
 		return nil
 	})
 	if err != nil {
@@ -398,12 +402,15 @@ func (s *Server) handleIntercept(
 		s.writeAcquireFailure(client, err)
 		return
 	}
-	tunnel, _, err := s.openTunnel(ctx, slot, hostport)
+	tunnel, tunnelBR, err := s.openTunnel(ctx, slot, hostport)
 	if err != nil {
 		s.logTransportError(hostport)
 		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream tunnel failed\n")
 		return
 	}
+	// The client leg is TLS over the raw connection: the CONNECT handshake is
+	// the last read through the buffered reader.
+	releaseUpstreamReader(tunnelBR)
 	if _, err = io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		_ = tunnel.Close()
 		return
@@ -1015,10 +1022,13 @@ func (s *Server) openOriginAttempt(
 	captured []string,
 	replay *sessionReplay,
 ) (*mitmAttempt, error) {
-	tunnel, _, err := s.openTunnel(ctx, slot, hostport)
+	tunnel, tunnelBR, err := s.openTunnel(ctx, slot, hostport)
 	if err != nil {
 		return nil, err
 	}
+	// The origin leg is TLS over the raw connection: the CONNECT handshake is the
+	// last read through the buffered reader.
+	releaseUpstreamReader(tunnelBR)
 	return s.originAttemptFromTunnel(ctx, tunnel, hostport, captured, replay)
 }
 
