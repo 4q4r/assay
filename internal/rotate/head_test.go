@@ -271,6 +271,18 @@ func TestHeadStrictRejects(t *testing.T) {
 		_, err := readHead(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\nHost: a\r\n\r\n")))
 		require.ErrorIs(t, err, errHeadBadLineEnding)
 	})
+	t.Run("malformed-field", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadMalformedField)
+	})
+	t.Run("content-length-not-a-number", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"POST / HTTP/1.1\r\nContent-Length: 1x\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadMalformedField)
+		require.Contains(t, err.Error(), `Content-Length "1x"`,
+			"the message names the offending value, as before")
+	})
 	t.Run("connect-without-port", func(t *testing.T) {
 		head := &Head{Line: "CONNECT example.com HTTP/1.1"}
 		_, _, err := requestDestination(head, "CONNECT", "example.com")
