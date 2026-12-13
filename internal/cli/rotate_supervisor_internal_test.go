@@ -116,22 +116,19 @@ func rotateTestConfig(t *testing.T) *config.Config {
 	}
 }
 
-// TestWatchReadiness503UntilHealthy pins the readiness gate (design §12.1
-// step 2): a not-ready core answers 503 with Retry-After until the gate opens,
-// then the live connection is handed to the proxy untouched.
+// TestWatchReadiness503UntilHealthy pins the readiness snapshot (design §12.1
+// step 2): a not-ready snapshot answers 503 with Retry-After; once the poller
+// publishes healthy, the next connection is handed to the proxy untouched.
 func TestWatchReadiness503UntilHealthy(t *testing.T) {
-	var healthy atomic.Bool
-	gate := func(context.Context) bool { return healthy.Load() }
-
 	listen := net.ListenConfig{}
 	inner, err := listen.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	listener := newReadinessListener(inner, gate, func(string, ...any) {})
+	listener := newReadinessListener(inner, func(string, ...any) {})
 	t.Cleanup(func() { _ = listener.Close() })
 
-	// One Accept call spans the whole contract: it refuses while the gate is
-	// closed (the refusal happens inside Accept) and returns the connection
-	// once the gate opens.
+	// One Accept call spans the whole contract: the loop refuses while the
+	// snapshot is not ready (the refusal happens inside Accept) and returns the
+	// connection once the snapshot flips.
 	type acceptResult struct {
 		conn net.Conn
 		err  error
@@ -155,13 +152,13 @@ func TestWatchReadiness503UntilHealthy(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	_ = conn.Close()
 
-	healthy.Store(true)
+	listener.SetReady(true)
 	client, err := dialer.DialContext(context.Background(), "tcp", inner.Addr().String())
 	require.NoError(t, err)
 	select {
 	case result := <-results:
 		require.NoError(t, result.err)
-		require.NotNil(t, result.conn, "a healthy core hands the connection to the proxy")
+		require.NotNil(t, result.conn, "a healthy snapshot hands the connection to the proxy")
 		_ = result.conn.Close()
 	case <-time.After(5 * time.Second):
 		t.Fatal("the healthy connection was never handed through")

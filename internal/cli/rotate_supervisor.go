@@ -6,12 +6,13 @@ package cli
 // manager's bootstrap phase and stops it BEFORE the core:
 //
 //	start : engine (+secret/state) → triggers → proxy → control socket →
-//	        readiness listener → optional QUIC → pipeline sink → live line
-//	stop  : root ctx + HTTP listener → control socket → QUIC flows/GOAWAY →
-//	        bounded TCP drain → engine ctx (state flush inside Run) → sink
+//	        readiness listener (+ its poller) → optional QUIC → pipeline sink → live line
+//	stop  : stop accepting → control socket → QUIC flows/GOAWAY → bounded TCP
+//	        session drain → root ctx → engine ctx (state flush inside Run) → sink
 //
-// The readiness gate answers 503 + Retry-After until the core reports healthy,
-// so a rotation listener never proxies into a dead core (design §12.1 step 2).
+// The readiness gate answers 503 + Retry-After from a cached snapshot until the
+// core reports healthy, so a rotation listener never proxies into a dead core
+// and Accept never waits on a health round trip (design §12.1 step 2).
 
 import (
 	"context"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"assay/internal/config"
@@ -39,8 +41,18 @@ const (
 	// rotationRetryAfter is the Retry-After hint on a 503 readiness refusal.
 	rotationRetryAfter = "1"
 	// rotationShutdownGrace bounds every drain step of Stop: a wedged session
-	// or QUIC flow never blocks the daemon's shutdown indefinitely.
+	// or QUIC flow never blocks the daemon's shutdown indefinitely. It must
+	// stay below the unit's TimeoutStopSec (1800s) and WatchdogSec (300s): the
+	// watchdog ping keeps running during Stop, so a step that outlived either
+	// bound would turn a bounded stop into a watchdog restart or a SIGKILL.
 	rotationShutdownGrace = 5 * time.Second
+	// readinessPollInterval is how often the ONE readiness poller refreshes
+	// the cached snapshot. It matches the 503 Retry-After hint.
+	readinessPollInterval = time.Second
+	// readinessPollTimeout bounds one health pull. It matches the core
+	// manager's own healthTimeout (10s), so a manager that honours
+	// cancellation can never wedge the poller behind a dead core.
+	readinessPollTimeout = 10 * time.Second
 	// rotationRefuseDeadline bounds one 503 write.
 	rotationRefuseDeadline = 2 * time.Second
 	// rotateStateFileName is the engine's fixed persistence file name
@@ -90,26 +102,40 @@ type rotationSupervisor struct {
 	state *rotationState
 
 	engine   *rotate.Engine
+	server   *rotate.Server
 	control  *rotate.ControlServer
-	listener net.Listener
+	listener *readinessListener
 	flows    rotate.FlowRegistry
 
 	quicServer *quic.Server
 
-	// The two roots are the supervisor's lifetime: the listener, the control
+	// The roots are the supervisor's lifetime: the listener, the control
 	// surface and the QUIC loop must observe ONE cancel, so they are held for
 	// the struct's whole life by design (not request-scoped).
 	//
 	//nolint:containedctx // the daemon roots ARE the owner's lifetime, not a call scope.
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+	// acceptCtx ends the ACCEPT loop alone. The sessions it already spawned
+	// keep observing rootCtx until the drain has joined them (design §12.1
+	// step 3), so closing the listener never aborts an in-flight request.
+	//
+	//nolint:containedctx // the accept loop's lifetime, not a call scope.
+	acceptCtx    context.Context
+	acceptCancel context.CancelFunc
 	//nolint:containedctx // the engine root outlives every caller and flushes state on cancel.
 	engineCtx  context.Context
 	engineStop context.CancelFunc
-	// serveDone / engineDone stay nil until their goroutine is launched, so a
-	// start failure never makes Stop wait on a channel nobody will close.
+	// serveDone / engineDone / readyDone stay nil until their goroutine is
+	// launched, so a start failure never makes Stop wait on a channel nobody
+	// will close.
 	serveDone  chan struct{}
 	engineDone chan struct{}
+	readyDone  chan struct{}
+
+	// grace overrides rotationShutdownGrace in tests (zero = the constant).
+	// Production never sets it: the documented bound stays the constant.
+	grace time.Duration
 
 	stopOnce sync.Once
 }
@@ -128,6 +154,7 @@ func newRotationSupervisor(
 	}
 	sup := &rotationSupervisor{cfg: cfg, logs: out, gate: deps.gate}
 	sup.rootCtx, sup.rootCancel = context.WithCancel(context.Background())
+	sup.acceptCtx, sup.acceptCancel = context.WithCancel(sup.rootCtx)
 	sup.engineCtx, sup.engineStop = context.WithCancel(context.Background())
 
 	engine, err := sup.newEngine(deps.core)
@@ -143,6 +170,7 @@ func newRotationSupervisor(
 		sup.Stop()
 		return nil, err
 	}
+	sup.server = server
 	if err := sup.startControl(server); err != nil {
 		sup.Stop()
 		return nil, err
@@ -300,7 +328,8 @@ func (s *rotationSupervisor) startControl(server *rotate.Server) error {
 	return nil
 }
 
-// startListener binds the client-facing TCP listener behind the readiness gate.
+// startListener binds the client-facing TCP listener behind the readiness gate
+// and launches the ONE goroutine that refreshes its snapshot.
 func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 	address := net.JoinHostPort(s.cfg.Rotate.Bind, strconv.Itoa(s.cfg.Rotate.HTTPPort))
 	listen := net.ListenConfig{}
@@ -309,18 +338,46 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 		return fmt.Errorf("rotate: listen on %s: %w", address, err)
 	}
 	logf := func(format string, args ...any) { outf(s.logWriter(), format, args...) }
-	gate := func(ctx context.Context) bool { return s.gate.Healthy(ctx) == nil }
-	readiness := newReadinessListener(raw, gate, logf)
-	s.listener = readiness
+	s.listener = newReadinessListener(raw, logf)
+	s.startReadinessPoll()
 	serveDone := make(chan struct{})
 	s.serveDone = serveDone
 	go func() {
 		defer close(serveDone)
-		if serveErr := server.Serve(s.rootCtx, readiness); serveErr != nil && s.rootCtx.Err() == nil {
+		// acceptCtx ends the accept loop alone; sessionCtx (the root) stays
+		// alive until Stop's drain has joined the sessions it accepted.
+		if serveErr := server.Serve(s.acceptCtx, s.rootCtx, s.listener); serveErr != nil && s.acceptCtx.Err() == nil {
 			outf(s.logWriter(), "rotation: listener serve failed: %v\n", serveErr)
 		}
 	}()
 	return nil
+}
+
+// startReadinessPoll launches the single health poller behind the cached
+// readiness snapshot (design §12.1 step 2). Accept never calls the gate: a slow
+// health round trip can only delay the snapshot, never a client. The window is
+// one pollTimeout plus one interval; a stale-healthy handoff is accepted by
+// design §12.1.4 — that session then fails exactly as any core outage does
+// today, while a stale-unready window merely answers 503 for at most one cycle.
+func (s *rotationSupervisor) startReadinessPoll() {
+	done := make(chan struct{})
+	s.readyDone = done
+	go func() {
+		defer close(done)
+		interval := time.NewTicker(readinessPollInterval)
+		defer interval.Stop()
+		for {
+			pollCtx, cancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
+			healthErr := s.gate.Healthy(pollCtx)
+			cancel()
+			s.listener.SetReady(healthErr == nil)
+			select {
+			case <-s.rootCtx.Done():
+				return
+			case <-interval.C:
+			}
+		}
+	}()
 }
 
 // startQUIC wires the opt-in CONNECT-UDP listener when [rotate.quic] is enabled:
@@ -369,48 +426,87 @@ func (s *rotationSupervisor) startQUIC() error {
 	return nil
 }
 
-// Stop unwinds the supervisor in the design's fixed order and is idempotent.
-// It stops the listeners first (no new sessions), then the control socket, then
-// the QUIC flows, waits for the TCP drain, and only then ends the engine — which
-// flushes return-state.json inside Run. The pipeline sink is removed last, so a
-// wave that is still finishing can never write into a stopped engine.
+// Stop unwinds the supervisor in the design's fixed order and is idempotent
+// (§12.1 step 3): stop accepting → close the control socket and unlink it →
+// close the QUIC flows with a bounded drain → drain the active TCP sessions up
+// to the stop bound → flush return-state.json → stop the scheduler (the
+// pipeline sink). The session context stays alive until the drain has joined
+// every accepted session, so closing the listener never aborts an in-flight
+// request.
 func (s *rotationSupervisor) Stop() {
 	s.stopOnce.Do(s.stop)
 }
 
+// shutdownGrace is the stop bound: rotationShutdownGrace unless a test overrides
+// it (production never does).
+func (s *rotationSupervisor) shutdownGrace() time.Duration {
+	if s.grace > 0 {
+		return s.grace
+	}
+	return rotationShutdownGrace
+}
+
+// waitDone awaits one shutdown channel, loudly bounded by the stop grace.
+func (s *rotationSupervisor) waitDone(done chan struct{}, grace time.Duration, what string) {
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		outf(s.logWriter(), "rotation: %s timed out after %s\n", what, grace)
+	}
+}
+
 // stop is the once-only body of Stop.
 func (s *rotationSupervisor) stop() {
-	if s.rootCancel != nil {
-		s.rootCancel()
-	}
+	grace := s.shutdownGrace()
+	// 1. Stop accepting. The listener closes and the accept loop returns; the
+	// session context is deliberately NOT cancelled here, or the drain below
+	// would abort the very sessions it is supposed to let finish.
 	if s.listener != nil {
 		_ = s.listener.Close()
 	}
+	if s.acceptCancel != nil {
+		s.acceptCancel()
+	}
+	s.waitDone(s.serveDone, grace, "TCP accept loop")
+	// 2. Close the control socket and unlink it.
 	if s.control != nil {
 		_ = s.control.Close()
 	}
+	// 3. Close the QUIC flows with a bounded drain.
 	if s.quicServer != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), rotationShutdownGrace)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
 		_ = s.quicServer.Shutdown(shutdownCtx)
 		cancel()
 	}
-	if s.serveDone != nil {
-		select {
-		case <-s.serveDone:
-		case <-time.After(rotationShutdownGrace):
-			outf(s.logWriter(), "rotation: TCP drain timed out after %s\n", rotationShutdownGrace)
+	// 4. Drain the active TCP sessions up to the stop bound. On expiry Drain
+	// closes the connections still registered and reports it, so a wedged
+	// session can never block shutdown forever.
+	if s.server != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), grace)
+		if err := s.server.Drain(drainCtx); err != nil {
+			outf(s.logWriter(), "rotation: TCP drain timed out after %s: %v\n", grace, err)
 		}
+		cancel()
 	}
+	// 5. The root context now ends: the readiness poller and anything else
+	// still observing it stop.
+	if s.rootCancel != nil {
+		s.rootCancel()
+	}
+	s.waitDone(s.readyDone, grace, "readiness poller")
+	// 6. Cancel the engine context and WAIT: Engine.Run flushes
+	// return-state.json inside Run before it returns.
 	if s.engineStop != nil {
 		s.engineStop()
 	}
-	if s.engineDone != nil {
-		select {
-		case <-s.engineDone:
-		case <-time.After(rotationShutdownGrace):
-			outf(s.logWriter(), "rotation: engine shutdown timed out after %s\n", rotationShutdownGrace)
-		}
-	}
+	s.waitDone(s.engineDone, grace, "engine shutdown")
+	// 7. Stop the scheduler's feed last: a wave that is still finishing can
+	// never write into a stopped engine.
 	uninstallRotationState()
 	outf(s.logWriter(), "rotation: supervisor stopped\n")
 }
@@ -452,24 +548,29 @@ func clampSpeedFloor(value int64) int {
 	}
 }
 
-// readinessListener is the client-facing listener's readiness gate: every
-// accepted connection re-checks the core health synchronously. A not-ready core
-// gets a self-describing 503 and the accept loop continues; a healthy core gets
-// the untouched connection (design §12.1 step 2).
+// readinessListener is the client-facing listener's readiness gate. The core
+// health is NOT consulted here: one background poller refreshes a cached
+// snapshot, so Accept never blocks on a health round trip and one slow check
+// can never hold every connection in the backlog (design §12.1 step 2). A
+// not-ready snapshot gets the fixed 503 + Retry-After; a ready one hands the
+// untouched connection to the proxy.
 type readinessListener struct {
 	inner net.Listener
-	gate  func(ctx context.Context) bool
+	ready atomic.Bool
 	logf  func(format string, args ...any)
 
 	refused sync.Once
 }
 
-// newReadinessListener wraps a bound TCP listener with the health gate.
-func newReadinessListener(
-	inner net.Listener, gate func(ctx context.Context) bool, logf func(format string, args ...any),
-) *readinessListener {
-	return &readinessListener{inner: inner, gate: gate, logf: logf}
+// newReadinessListener wraps a bound TCP listener with the readiness snapshot.
+// It starts NOT ready: a freshly bound listener refuses until the first healthy
+// poll, never proxying into a core nobody has checked yet.
+func newReadinessListener(inner net.Listener, logf func(format string, args ...any)) *readinessListener {
+	return &readinessListener{inner: inner, logf: logf}
 }
+
+// SetReady publishes the poller's latest snapshot.
+func (l *readinessListener) SetReady(ready bool) { l.ready.Store(ready) }
 
 // Accept hands healthy connections through and refuses the rest with 503.
 func (l *readinessListener) Accept() (net.Conn, error) {
@@ -478,7 +579,7 @@ func (l *readinessListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if l.gate == nil || l.gate(context.Background()) {
+		if l.ready.Load() {
 			return conn, nil
 		}
 		go l.refuse(conn)
