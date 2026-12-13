@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -1256,28 +1255,48 @@ const (
 	// and the next write/read; 150 ms is an order of magnitude of headroom and
 	// still fails a 900 ms cap by 350 ms.
 	steadyCutSlack = 150 * time.Millisecond
+	// Accepted blind bands at steadySessionCap = 400ms: a late cut in
+	// (400, 550] ms passes — assert.LessOrEqual accepts the bound itself — and
+	// so does an early one in [350, 400) ms, i.e. an enforcement firing at
+	// ~397 ms. Raising the cap pushes the top of both bands up with it but
+	// leaves the floor where it is, so the accepted-early band grows with every
+	// cap increase; requireSteadyBounds below bounds that growth instead of
+	// trusting the constant.
 )
 
-// isPollDeadline reports whether err is the steady loop's own per-iteration
-// deadline. The cap closes the connection, so the client observes EOF, a reset
-// or a closed connection, never the deadline the test installs itself. Without
-// the distinction the H1 steady test passed with the cap raised to 30 s and a
-// 600 ms stalled origin: the 500 ms poll expired and the loop reported that as
-// the cap.
-func isPollDeadline(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+// requireSteadyBounds fails when the three steady constants stop being
+// mutually consistent, so lowering the cap cannot turn the shared assertions
+// into a deterministic false failure and raising it cannot silently widen the
+// accepted-early band. The last assertion is the one that ties the floor to the
+// cap: the early band [steadyCutFloor, steadySessionCap) may not be wider than
+// the late band's tolerance, steadyCutSlack. Without it a cap of 1000ms left
+// the guard silent: both steady tests passed at 1.01s, roughly 10ms past that
+// cap, while the accepted-early band had grown to 650ms, [350, 1000). With it
+// the shipped 350/400/150 triple satisfies 350 >= 400-150, a 1000ms cap fails
+// 350 >= 850, and a 501ms cap fails 350 >= 351. The assertion bounds the early
+// band by the slack; it does not by itself force a fresh floor. A cap raised
+// past steadyCutFloor+steadyCutSlack, 500ms on the shipped constants, therefore
+// means re-deriving the floor or the slack — 1000ms passes again once the slack
+// is inflated to 650ms — so a wide early band becomes an explicit choice rather
+// than something a raised cap hands over silently.
+func requireSteadyBounds(t *testing.T) {
+	t.Helper()
+	require.Positive(t, steadyCutFloor,
+		"steadyCutFloor must be positive, or the lower assertion rejects nothing")
+	require.Greater(t, steadySessionCap, steadyCutFloor,
+		"steadyCutFloor must sit strictly inside steadySessionCap, or the floor is unsatisfiable")
+	require.Positive(t, steadyCutSlack,
+		"steadyCutSlack must be positive, or an exact-deadline assertion cannot survive overshoot")
+	require.Less(t, steadyCutSlack, steadySessionCap,
+		"steadyCutSlack must stay under one steadySessionCap, or a cut two caps late passes as on time")
+	require.GreaterOrEqual(t, steadyCutFloor, steadySessionCap-steadyCutSlack,
+		"steadyCutFloor must stay within one steadyCutSlack of steadySessionCap, or the accepted-early band outgrows the late band")
 }
 
 // TestMITMSessionMaxAgeH1Steady pins R65/§12.3: max_session_age is absolute
 // for an intercepted h1.1 session even while requests keep flowing.
 func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
+	requireSteadyBounds(t)
 	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
 	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
 		func(int, *Head, []byte) (fakeReply, bool) {
@@ -1289,20 +1308,35 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"http/1.1"})
 	br := bufio.NewReader(tlsConn)
 
+	// This loop classifies its own per-iteration deadline with the production
+	// isTimeoutError: the cap closes the connection, so the client normally sees
+	// EOF, a reset or a closed connection. It sees the 500 ms poll deadline the
+	// test installs only rarely — only when that poll races the close — and the
+	// classifier is what keeps the two apart. Without it the test passed with the
+	// cap raised to 30 s and a 600 ms stalled origin, because the 500 ms poll
+	// expired and was read as the cap. A write timeout is not a real hazard here:
+	// none occurred in 40 instrumented runs, and the 41-byte loopback write
+	// completed in at most 1.9 ms against its 500 ms deadline. If one did occur,
+	// crypto/tls would poison the sending half — halfConn.setErrorLocked keeps
+	// the first write error and every later Write returns it without emitting a
+	// byte — so no request reaches the origin and no retry duplicates one. The
+	// read half is separate and still reports its own deadline; this loop,
+	// though, continues on the classified timeout and never reads again, so such
+	// a run fails at the 3 s bound instead of passing.
 	start := time.Now()
 	var cutAt time.Time
 	for time.Since(start) < 3*time.Second {
 		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 		if _, err := io.WriteString(tlsConn,
 			"GET /steady HTTP/1.1\r\nHost: mitm.test\r\n\r\n"); err != nil {
-			if isPollDeadline(err) {
+			if isTimeoutError(err) {
 				continue
 			}
 			cutAt = time.Now()
 			break
 		}
 		if err := consumeMITMResponse(br); err != nil {
-			if isPollDeadline(err) {
+			if isTimeoutError(err) {
 				continue
 			}
 			cutAt = time.Now()
@@ -1325,6 +1359,7 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 // TestMITMSessionMaxAgeH2Steady pins R65/§12.3 for h2: the absolute cap ends
 // the client connection while streams keep completing.
 func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
+	requireSteadyBounds(t)
 	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
 	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, http.HandlerFunc(
 		func(w http.ResponseWriter, _ *http.Request) {
@@ -1336,6 +1371,9 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
 
+	// Unlike the h1 loop there is no poll-deadline classifier here: this test
+	// installs no client deadline, so every RoundTrip or body error is the cap
+	// itself, and filtering timeouts could only mask a real cut.
 	start := time.Now()
 	var cutAt time.Time
 	var cutErr error
