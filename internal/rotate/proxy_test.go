@@ -249,6 +249,34 @@ func testProxyConfig() config.RotateConfig {
 	}
 }
 
+// startProxyHandler runs one ServeHTTP session and reports when it returns.
+// Every upstream-reader acquire and release runs on the handler goroutine: the
+// CONNECT paths borrow in openTunnel and release in relayTunnel, the forward
+// paths release before they return, and the rotation callback runs synchronously
+// inside the handler. The free list is process-wide, so a handler that outlives
+// its test can release a reader into the list while the next test measures it.
+// Test cleanups therefore join their handlers before the test returns.
+func startProxyHandler(server *Server, conn net.Conn) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.ServeHTTP(context.Background(), conn)
+	}()
+	return done
+}
+
+// joinProxyHandler fails the test when a proxy handler outlives its connection:
+// the handler must be gone before the test stops being the only owner of the
+// process-wide upstream reader free list.
+func joinProxyHandler(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Errorf("the proxy handler did not return after its connection closed")
+	}
+}
+
 func newProxyHarness(
 	t *testing.T,
 	cfg config.RotateConfig,
@@ -286,10 +314,11 @@ func newProxyHarness(
 		logs:     logs,
 		server:   server,
 	}
-	go server.ServeHTTP(context.Background(), serverConn)
+	handlerDone := startProxyHandler(server, serverConn)
 	t.Cleanup(func() {
 		_ = clientConn.Close()
 		_ = serverConn.Close()
+		joinProxyHandler(t, handlerDone)
 	})
 	return harness
 }
@@ -504,11 +533,12 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 	}
 	server := NewServer(engine, cfg, nil, opts)
 	serverConn, clientConn := net.Pipe()
+	handlerDone := startProxyHandler(server, serverConn)
 	defer func() {
 		_ = clientConn.Close()
 		_ = serverConn.Close()
+		joinProxyHandler(t, handlerDone)
 	}()
-	go server.ServeHTTP(context.Background(), serverConn)
 
 	_, err = io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	require.NoError(t, err)

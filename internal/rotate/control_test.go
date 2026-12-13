@@ -539,10 +539,11 @@ func TestRotateNowCountsMarkedAndOpaque(t *testing.T) {
 	tunnelUp.tunnel = up.tunnel
 	harness.server.dial = tunnelUp.dial
 	serverConn, clientConn := net.Pipe()
-	go harness.server.ServeHTTP(context.Background(), serverConn)
+	handlerDone := startProxyHandler(harness.server, serverConn)
 	t.Cleanup(func() {
 		_ = clientConn.Close()
 		_ = serverConn.Close()
+		joinProxyHandler(t, handlerDone)
 	})
 	clientBR := bufio.NewReader(clientConn)
 	_, err = io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
