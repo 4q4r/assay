@@ -72,37 +72,35 @@ func (d *countingDialer) calls() []string {
 	return append([]string(nil), d.dialed...)
 }
 
-// refusedEndpoint hands out a loopback host:port that deterministically
-// refuses connections (bound, then closed — nothing listens).
-// refusedEndpoint returns a loopback endpoint that REFUSES connections: a
-// kernel-ephemeral port is bound, closed, and then VERIFIED to refuse. The
-// verification is the hermeticity (run 5a5d69b local -race flakes): long-
-// lived local services (dev-harness listeners, the live assay daemon's own
-// churn) allocate kernel-ephemeral ports through the same bind-:0 window,
-// the kernel favors just-freed ports, and an unverified freed port can be
-// re-bound by a foreign listener before the pre-filter's dial — which then
-// honestly reports the endpoint alive and the fixture's drop expectation
-// breaks. A candidate that fails verification (dials connect or time out)
-// is discarded and the next one is tried; the product's pre-filter is not
-// involved in the choice.
+// refusedEndpoint returns a loopback endpoint that refuses connections for
+// the REST OF THE TEST: a kernel port is bound to 127.0.0.1 and KEPT bound
+// without ever listening, so every connect gets a real ECONNREFUSED while
+// every other bind of the address gets EADDRINUSE — in this process or any
+// other. A freed-but-unheld port is not a refusal (the CI run of PR #101):
+// the wave's own fixtures (healthySite, newSocksServer, exitIPEcho each bind
+// :0) draw from the same ephemeral pool the fixture just released into, the
+// kernel re-hands a just-freed port readily, and a listener that takes it
+// answers the pre-filter's dial honestly — the node then probes alive and the
+// fixture's drop expectation breaks. Holding the bind closes that window on
+// the kernel side. Both halves are verified here, so a platform where the
+// holder does not behave fails loudly at the fixture instead of as a mystery
+// assertion later.
 func refusedEndpoint(t *testing.T) (string, int) {
 	t.Helper()
-	var lc net.ListenConfig
-	const maxCandidates = 32
-	for range maxCandidates {
-		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		host, portStr, err := net.SplitHostPort(ln.Addr().String())
-		require.NoError(t, err)
-		require.NoError(t, ln.Close())
-		port, err := strconv.Atoi(portStr)
-		require.NoError(t, err)
-		if dialRefused(host, port) {
-			return host, port
-		}
+	port, release, err := holdRefusedPort()
+	require.NoError(t, err, "bind a held loopback port for the refused endpoint")
+	t.Cleanup(release)
+	host := "127.0.0.1"
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	if !dialRefused(host, port) {
+		t.Fatalf("held endpoint %s did not refuse a connect — the kernel holder is not behaving on this platform", addr)
 	}
-	t.Fatalf("no verifiably refused loopback endpoint after %d candidates — local port churn is hostile", maxCandidates)
-	return "", 0
+	var lc net.ListenConfig
+	if ln, lerr := lc.Listen(context.Background(), "tcp", addr); lerr == nil {
+		_ = ln.Close()
+		t.Fatalf("held endpoint %s accepted a second bind — the port is not exclusive", addr)
+	}
+	return host, port
 }
 
 // dialRefused reports whether dialing host:port reliably refuses: three
