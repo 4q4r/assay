@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -231,6 +232,21 @@ func TestHeadByteCapBoundary(t *testing.T) {
 
 	_, err = readHead(bufio.NewReader(strings.NewReader(headOfSize(t, headMaxBytes+1))))
 	require.ErrorIs(t, err, errHeadTooLarge, "one byte over 64 KiB is rejected")
+}
+
+// TestHeadFieldCountBoundary pins that the field cap is "more than 128", not
+// "128 or more": a head carrying exactly headMaxFields fields is accepted, and
+// the strict table already rejects one field more.
+func TestHeadFieldCountBoundary(t *testing.T) {
+	var head strings.Builder
+	head.WriteString("GET / HTTP/1.1\r\n")
+	for index := range headMaxFields {
+		fmt.Fprintf(&head, "X-F%d: v\r\n", index)
+	}
+	head.WriteString("\r\n")
+	parsed, err := readHead(bufio.NewReader(strings.NewReader(head.String())))
+	require.NoError(t, err)
+	require.Len(t, parsed.Fields, headMaxFields)
 }
 
 // TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
