@@ -3,6 +3,7 @@ package rotate
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -104,6 +105,88 @@ func TestHeadFramingPreserved(t *testing.T) {
 	framing, err = requestFraming(bodyless)
 	require.NoError(t, err)
 	assert.Equal(t, framingNone, framing.mode)
+}
+
+// TestReadRawHeadExactBytes pins that the response path receives the origin's
+// head byte for byte, including the origin's casing, duplicate fields, empty
+// values and the final CRLF (§4.2).
+func TestReadRawHeadExactBytes(t *testing.T) {
+	const raw = "HTTP/1.1 200 OK\r\n" +
+		"x-LoWeR: v\r\n" +
+		"X-Dup: one\r\n" +
+		"X-Dup: two\r\n" +
+		"X-Empty:\r\n" +
+		"X-Blank:   \r\n\r\n"
+	got, head, err := readRawHead(bufio.NewReader(strings.NewReader(raw)))
+	require.NoError(t, err)
+	assert.Equal(t, raw, string(got), "raw bytes are re-emitted unchanged")
+	assert.Equal(t, "HTTP/1.1 200 OK", head.Line)
+	assert.Equal(t, []string{"x-LoWeR", "X-Dup", "X-Dup", "X-Empty", "X-Blank"}, headFieldNames(head.Fields))
+	assert.Equal(t, []string{"one", "two"}, fieldValues(head.Fields, "X-Dup"),
+		"duplicate fields stay ordered and every value is readable")
+	assert.Empty(t, head.Fields[3].Value, "an empty value stays empty")
+	assert.Empty(t, head.Fields[4].Value, "optional whitespace around an empty value trims to empty")
+}
+
+// TestReadHeadKeepsFirstMalformedLine pins today's error precedence: a field
+// line is validated the moment it completes, so an earlier obs-fold still
+// decides the error before a NUL byte in a later line.
+func TestReadHeadKeepsFirstMalformedLine(t *testing.T) {
+	_, err := readHead(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: a\r\n\tfolded\r\nX-Nul: \x00\r\n\r\n")))
+	require.ErrorIs(t, err, errHeadObsFold)
+}
+
+// TestCheckHeadFieldMatchesParser pins that the allocation-free pre-check and
+// the materializer agree on every field line, so the scanner cannot drift from
+// the parser it guards.
+func TestCheckHeadFieldMatchesParser(t *testing.T) {
+	lines := []string{
+		" fold",
+		"\tfold",
+		"no-colon",
+		":empty-name",
+		"Bad Name: v",
+		"Bad\tName: v",
+		"Bad\x01Name: v",
+		"Bad\x7fName: v",
+		"X-Nul: a\x00b",
+		"Content-Length:",
+		"Content-Length:  ",
+		"Content-Length: 1x",
+		"Content-Length: -1",
+		"Content-Length: +1",
+		"Content-Length: 9223372036854775808",
+		"Content-Length: 9223372036854775807",
+		"Content-Length: 018",
+		"X-Ok: v",
+		"X-Ok:",
+		"X-Ok:   spaced   ",
+	}
+	sentinels := []error{errHeadObsFold, errHeadMalformedField, errHeadNUL}
+	for _, line := range lines {
+		_, parserErr := parseHeadField(line)
+		checkErr := checkHeadField(line)
+		if parserErr == nil {
+			require.NoError(t, checkErr, "line %q", line)
+			continue
+		}
+		require.Error(t, checkErr, "line %q", line)
+		require.Equal(t, parserErr.Error(), checkErr.Error(), "line %q keeps the same error text", line)
+		for _, sentinel := range sentinels {
+			require.Equal(t, errors.Is(parserErr, sentinel), errors.Is(checkErr, sentinel), "line %q", line)
+		}
+	}
+}
+
+// TestHeadLineLengthBoundary pins the 16 KiB per-line cap: the longest line the
+// parser accepts is headMaxLineBytes-1 content bytes plus its CRLF.
+func TestHeadLineLengthBoundary(t *testing.T) {
+	const prefix = "X-Big: "
+	value := strings.Repeat("a", headMaxLineBytes-1-len(prefix))
+	head := mustReadHead(t, "GET / HTTP/1.1\r\n"+prefix+value+"\r\n\r\n")
+	require.Len(t, head.Fields, 1)
+	assert.Equal(t, value, head.Fields[0].Value)
 }
 
 // TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
