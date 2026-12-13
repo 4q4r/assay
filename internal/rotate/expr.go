@@ -63,6 +63,26 @@ func (e *Expr) Eval(f Facts) bool {
 	return e.root.eval(&f)
 }
 
+// InspectsBody reports whether any node of the expression reads the response
+// body prefix. The compiled shape is immutable, so the server answers this once
+// per trigger at construction instead of walking the tree per request.
+func (e *Expr) InspectsBody() bool {
+	return e.root.inspectsBody()
+}
+
+// inspectsBody reports whether this node or any descendant is a body predicate.
+func (n *exprNode) inspectsBody() bool {
+	if n.kind == exprBodyContains || n.kind == exprBodyMatches {
+		return true
+	}
+	for i := range n.children {
+		if n.children[i].inspectsBody() {
+			return true
+		}
+	}
+	return false
+}
+
 type exprKind uint8
 
 const (
