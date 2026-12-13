@@ -1338,7 +1338,12 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 	const (
 		sessionCap  = 1500 * time.Millisecond
 		upgradeWait = 900 * time.Millisecond
-		capSlack    = 400 * time.Millisecond
+		// The cut is observed through the relay poll below, and a process
+		// starved across the deadline reports it only when that poll expires,
+		// so the slack must exceed one poll period. It also has to stay under
+		// the 900 ms that separates the absolute deadline from an
+		// upgrade-relative one, or M13 would fit the window too.
+		capSlack = 700 * time.Millisecond
 	)
 	cfg := testProxyConfig()
 	cfg.MaxSessionAge = config.Duration{Duration: sessionCap}
