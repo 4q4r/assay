@@ -191,6 +191,14 @@ func (r *flowRunner) run(ctx context.Context) string {
 func (r *flowRunner) watch(ctx context.Context, reasons <-chan string) string {
 	deadline := time.Now().Add(r.idleTimeout)
 
+	// One idle timer for the whole watch. touch() fires on every relayed
+	// datagram, so a timer per loop iteration is an allocation per datagram on
+	// the §14.1 hot path. Reset is stale-value safe as of Go 1.23: the runtime
+	// bumps the timer sequence and drains the channel, so a value left over
+	// from an earlier deadline can never be received here (time.Timer.Reset).
+	idle := time.NewTimer(r.idleTimeout)
+	defer idle.Stop()
+
 	var maxAge <-chan time.Time
 	if r.maxAge > 0 {
 		age := time.NewTimer(r.maxAge)
@@ -203,24 +211,19 @@ func (r *flowRunner) watch(ctx context.Context, reasons <-chan string) string {
 		if remaining <= 0 {
 			return closeReasonIdle
 		}
-		timer := time.NewTimer(remaining)
+		idle.Reset(remaining)
 		select {
 		case reason := <-reasons:
-			timer.Stop()
 			return reason
 		case <-r.activity:
-			timer.Stop()
 			deadline = time.Now().Add(r.idleTimeout)
-		case <-timer.C:
+		case <-idle.C:
 			return closeReasonIdle
 		case <-maxAge:
-			timer.Stop()
 			return closeReasonMaxAge
 		case <-r.flow.Done():
-			timer.Stop()
 			return r.flow.CloseReason()
 		case <-ctx.Done():
-			timer.Stop()
 			return closeReasonClientClose
 		}
 	}
