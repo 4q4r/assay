@@ -293,11 +293,12 @@ func TestOversizeCapsuleDroppedAndCounted(t *testing.T) {
 
 // TestDatagramIntegrityUnderScratchReuse answers the corruption attack on the
 // per-datagram buffers: a burst overwrites the encode scratch while earlier
-// frames are still queued, the client→relay queue overflows its byte ceiling,
-// and every delivered datagram must still be byte-exact. It pins the ownership
-// contract that makes the scratch safe: the media copies the payload before
-// SendDatagram returns, and the queue owns the fresh slice ReceiveDatagram
-// hands out.
+// frames are still queued, and every delivered datagram must still be
+// byte-exact. It pins the ownership contract that makes the scratch safe: the
+// media copies the payload before SendDatagram returns, and the queue owns the
+// fresh slice ReceiveDatagram hands out. The queue's own bounds are pinned
+// deterministically at their seams (TestDatagramQueueByteCeilingRejects and
+// TestReadClientQueueOverflowDropsNewest); this test covers media integrity.
 func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	const maxUDPPayload = 1200
 	relay := newFakeRelay()
@@ -320,18 +321,35 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 		return payload
 	}
 
-	// client → relay: fill the queue to its byte ceiling with self-describing
-	// datagrams until one push is rejected, then drain and check every payload.
-	sent := 0
-	for ; sent < 4*queueMaxDatagrams && server.Stats().DroppedQueue == 0; sent++ {
-		require.NoError(t, client.stream.SendDatagram(encodeDatagramPayload(nil, seqPayload(sent))))
+	// client → relay: a burst no larger than the smallest transport buffer
+	// (quic-go's 32-datagram HTTP/3 per-stream queue) must arrive byte-exact
+	// and in order, even when the flow reader is scheduled late. Larger bursts
+	// lose datagrams silently in that queue — on one machine, 48 delivered 46
+	// in four of five runs and 96 delivered 64 to 94 — because that 32-frame
+	// queue is the structural bound.
+	//
+	// This test no longer reaches a queue ceiling, and that is a real loss.
+	// At 1200-byte payloads the count ceiling cannot bind first (256 × 1200 =
+	// 307 200 B exceeds queueMaxBytes = 262 144 B), so every DroppedQueue
+	// increment the old loop could produce was a byte rejection: the assertion
+	// removed here was a working end-to-end byte-ceiling test. The review
+	// measured it firing in 199 of 200 base runs at -race -cpu=1 on its
+	// machine (this machine: 198 of 200; the delta review: 99 of 100), so what
+	// was removed is a timing flake failing ~0.5–1% of runs on each machine
+	// measured, not an unreachable assertion. Those rates are one-machine
+	// measurements and vary by host; the invariant is the race between the
+	// client's paced burst and the reader, not the percentage. The consequence
+	// is that the end-to-end path through the transport no longer covers the
+	// byte ceiling; the byte predicate stays pinned at the reader seam
+	// (TestReadClientQueueByteCeilingDrops) and at queue.push
+	// (TestDatagramQueueByteCeilingRejects).
+	const clientBurst = 32
+	for seq := range clientBurst {
+		require.NoError(t, client.stream.SendDatagram(encodeDatagramPayload(nil, seqPayload(seq))))
 	}
-	require.Eventually(t, func() bool { return server.Stats().DroppedQueue > 0 },
-		5*time.Second, 10*time.Millisecond, "the byte ceiling must reject a datagram")
-
 	received := 0
 	last := -1
-	for idle := false; !idle; {
+	for range clientBurst {
 		select {
 		case payload := <-relay.sent:
 			require.GreaterOrEqual(t, len(payload), 2)
@@ -340,22 +358,20 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 			require.Greater(t, seq, last, "the queue is FIFO across compaction")
 			last = seq
 			received++
-		case <-time.After(300 * time.Millisecond):
-			idle = true
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d burst datagrams reached the relay", received, clientBurst)
 		}
 	}
-	require.GreaterOrEqual(t, received, queueMaxBytes/maxUDPPayload,
-		"the queue must have reached its byte ceiling before the first rejection")
 
-	// One datagram sent after the rejection must still be relayed intact: the
-	// queue recovers once the association drains.
+	// A datagram sent after the burst must still be relayed intact: the queue
+	// accepts again once the association has drained it.
 	after := seqPayload(60000)
 	require.NoError(t, client.stream.SendDatagram(encodeDatagramPayload(nil, after)))
 	select {
 	case payload := <-relay.sent:
-		assert.Equal(t, after, payload, "the datagram after an overflow drop is byte-exact")
+		assert.Equal(t, after, payload, "the datagram after the burst is byte-exact")
 	case <-time.After(3 * time.Second):
-		t.Fatal("the flow never delivered the datagram sent after an overflow drop")
+		t.Fatal("the flow never delivered the datagram sent after the burst")
 	}
 	require.Eventually(t, func() bool { return server.Stats().DatagramsIn == uint64(received+1) },
 		3*time.Second, 10*time.Millisecond, "every delivered datagram is counted exactly once")
