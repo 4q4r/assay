@@ -1,7 +1,6 @@
 package geo
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -158,6 +157,28 @@ func (r *budgetRelay) handle(conn net.Conn) {
 	_, _ = io.Copy(conn, up)
 }
 
+// budgetLog is a mutex-guarded Progress capture, the internal-package twin of
+// unlock_test.go's syncLog (that one lives in package geo_test and cannot be
+// referenced here). ClassifyNode's budget watchdog returns while the abandoned
+// battery goroutine may still write progress lines, so a bare bytes.Buffer
+// written by the worker and read by the test is a data race under -race.
+type budgetLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *budgetLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *budgetLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
 // TestClassifyNodeReturnsBoundedUnderBlackholedBatteryChannel pins the
 // merged flow's stall-safety: a battery channel that silently blackholes
 // (accepts the tunnel dial, answers nothing — the deadline-less framed DNS
@@ -179,7 +200,7 @@ func TestClassifyNodeReturnsBoundedUnderBlackholedBatteryChannel(t *testing.T) {
 	}))
 	t.Cleanup(site.Close)
 
-	var progress bytes.Buffer
+	var progress budgetLog
 	in := ClassifyInput{
 		DataDir: t.TempDir(),
 		Cfg: config.GeoConfig{
@@ -233,7 +254,13 @@ func TestClassifyNodeReturnsBoundedUnderBlackholedBatteryChannel(t *testing.T) {
 	case <-time.After(45 * time.Second):
 		t.Fatalf("ClassifyNode hung past the %s node budget — the merged batch lifecycle would stall on this node", classifyNodeBudget)
 	}
-	require.Contains(t, progress.String(),
-		"battery exceeded the 2s node budget — skipping (wedged channel; node stays unknown this wave)",
+	// The budget line is emitted by ClassifyNode's watchdog while the
+	// abandoned battery goroutine may still be writing other progress lines,
+	// so read through the mutex-guarded sink and wait for the line instead of
+	// racing one one-shot read against the worker.
+	require.Eventually(t, func() bool {
+		return strings.Contains(progress.String(),
+			"battery exceeded the 2s node budget — skipping (wedged channel; node stays unknown this wave)")
+	}, 10*time.Second, 10*time.Millisecond,
 		"the budget burn is a loud journal line, never a silent skip")
 }
