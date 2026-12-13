@@ -734,11 +734,15 @@ func (e *Engine) applyPlanLocked(key string, plan ReturnPlan) {
 // recordExtractFailureLocked counts and logs one extraction failure (§6.5.5,
 // §6.5.8). It is independent of the resulting action. The caller holds e.mu.
 //
-// The counter is incremented before the line is written, and a test reads them
-// under different locks (the counter is atomic; the log writer has its own
-// mutex). Gate on the LINE and then read the counter — never the reverse: the
-// line proves the increment already happened, while an observed counter does
-// not yet prove the line was written.
+// The counter is incremented before the line is written, and e.logf takes no
+// lock of its own: it writes straight to e.logOut (os.Stderr unless a sink is
+// injected; the log tests inject lockedBuffer, whose mutex guards its own
+// writes). The caller's e.mu is the only lock across both statements, held at
+// both call sites of this function. A test that reads the counter and the
+// sink without e.mu must gate on the LINE and then read the counter — never
+// the reverse: a visible line proves the increment already happened, while an
+// observed counter does not yet prove the line was written. Do not swap these
+// two statements: their order is the invariant this comment states.
 func (e *Engine) recordExtractFailureLocked(key string, policy *Policy, reason string) {
 	e.counters.ExtractFailures.Add(1)
 	e.logf("event=extract_fail node=%s policy=%s reason=%s",
