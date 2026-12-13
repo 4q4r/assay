@@ -63,14 +63,18 @@ func decodeDatagramPayload(data []byte, maxPayload int) ([]byte, error) {
 	return payload, nil
 }
 
-// encodeDatagramPayload prefixes one UDP payload with the zero Context ID.
-func encodeDatagramPayload(payload []byte) []byte {
-	wire := quicvarint.Append(nil, 0)
-	return append(wire, payload...)
+// encodeDatagramPayload appends one UDP payload behind the zero Context ID to
+// dst and returns the extended slice. dst is the caller's per-flow scratch:
+// its previous contents are discarded and it is reused for every datagram.
+func encodeDatagramPayload(dst, payload []byte) []byte {
+	dst = quicvarint.Append(dst[:0], 0)
+	return append(dst, payload...)
 }
 
 // datagramIO is the flow's client media: HTTP Datagrams or the capsule
-// fallback. ReceiveDatagram returns the raw Context-ID-prefixed datagram.
+// fallback. SendDatagram copies the payload before returning, so the caller
+// may reuse it immediately; ReceiveDatagram returns a fresh slice that the
+// caller owns.
 type datagramIO interface {
 	SendDatagram(payload []byte) error
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
@@ -92,12 +96,16 @@ func newClientIO(stream *http3.Stream, datagrams bool, maxPayload int) datagramI
 }
 
 // datagramStreamIO carries datagrams as HTTP Datagrams (the primary path).
+// scratch is the per-flow encode buffer: SendDatagram is driven only by the
+// flow's single relay reader, and http3 copies the payload before returning.
 type datagramStreamIO struct {
-	stream *http3.Stream
+	stream  *http3.Stream
+	scratch []byte
 }
 
 func (d *datagramStreamIO) SendDatagram(payload []byte) error {
-	return d.stream.SendDatagram(encodeDatagramPayload(payload))
+	d.scratch = encodeDatagramPayload(d.scratch, payload)
+	return d.stream.SendDatagram(d.scratch)
 }
 
 func (d *datagramStreamIO) ReceiveDatagram(ctx context.Context) ([]byte, error) {
@@ -121,16 +129,20 @@ type capsuleStream interface {
 }
 
 // capsuleStreamIO carries datagrams as DATAGRAM capsules over the request
-// stream for clients that did not negotiate HTTP Datagrams.
+// stream for clients that did not negotiate HTTP Datagrams. scratch is the
+// per-flow encode buffer, reused like datagramStreamIO's: WriteCapsule writes
+// the body synchronously before returning.
 type capsuleStreamIO struct {
 	stream     capsuleStream
 	parser     *http3.CapsuleParser
 	maxPayload int
+	scratch    []byte
 }
 
 // SendDatagram writes one DATAGRAM capsule to the request stream.
 func (c *capsuleStreamIO) SendDatagram(payload []byte) error {
-	return http3.WriteCapsule(capsuleWriter{w: c.stream}, datagramCapsuleType, encodeDatagramPayload(payload))
+	c.scratch = encodeDatagramPayload(c.scratch, payload)
+	return http3.WriteCapsule(capsuleWriter{w: c.stream}, datagramCapsuleType, c.scratch)
 }
 
 // capsuleWriter adapts the response stream to the quicvarint.Writer the
