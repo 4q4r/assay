@@ -129,6 +129,19 @@ func TestRefusedDrainDeadlineNeverOutlivesTheRefusal(t *testing.T) {
 	}
 }
 
+// TestRefusedDrainDeadlineBoundsAZeroDeadline pins the unbounded input: a zero
+// refuseDeadline carries no bound of its own, and a zero time.Time handed to
+// SetReadDeadline DISABLES the deadline instead of shortening it, so the drain
+// would wait out a silent peer at the byte cap. The helper must always answer
+// with a bounded instant, never the zero one.
+func TestRefusedDrainDeadlineBoundsAZeroDeadline(t *testing.T) {
+	now := time.Unix(0, 0)
+	got := refusedDrainDeadline(now, time.Time{})
+	assert.False(t, got.IsZero(), "a zero refusal deadline must not disable the drain deadline")
+	assert.False(t, got.After(now.Add(readinessDrainBudget)),
+		"the drain deadline must stay inside readinessDrainBudget: got now%+s", got.Sub(now))
+}
+
 // TestReadinessRefusalDrainIsBounded pins both escape hatches of the drain: a
 // silent client ends at readinessDrainBudget, and a stream longer than
 // readinessDrainLimit is abandoned at the cap. Neither may stretch the refusal
@@ -149,7 +162,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 
 		assert.GreaterOrEqual(t, elapsed, readinessDrainBudget*9/10,
 			"the drain must run for its own budget instead of being skipped")
-		assert.Less(t, elapsed, readinessDrainBudget+refusalTestSlack,
+		assert.Less(t, elapsed, readinessDrainBudget+readinessDrainBudget/2,
 			"a silent client must not hold the refusal past the drain budget")
 		assert.Less(t, elapsed, rotationRefuseDeadline,
 			"the whole refusal stays inside rotationRefuseDeadline")

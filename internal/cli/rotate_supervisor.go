@@ -383,10 +383,11 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 // slot index goes straight back. Only an empty or exhausted pool reaches that
 // helper's 503 + Retry-After: 1, the answer the strict reading promises
 // unconditionally. The slot is not the whole price: Acquire's override failure
-// calls markRemovedLocked (internal/rotate/engine.go:617-629), so every admitted
-// client inside the window EVICTS one node — a burst can drain the ring, and
-// recovery waits for the next wave's Update because Reconcile early-returns on
-// an unchanged tag set (engine.go:389-391). When the core itself returns,
+// takes a node out of the ring — a cancelled acquire only cools it until the
+// next lap (markCoolingLocked, engine.go:616-626), any other failure drops it
+// until a later snapshot re-admits it, so a burst can drain the ring and
+// recovery waits for the next wave's Update: Reconcile early-returns on an
+// unchanged tag set (engine.go:389-391). When the core itself returns,
 // rotation can therefore answer 503 "rotation pool exhausted" until that wave,
 // whereas under the strict gate no client ever reaches Acquire and recovery is
 // instant. Usually sub-second, because a dead core fails the health dial fast
@@ -679,9 +680,13 @@ func drainRefusedConn(conn net.Conn, refuseDeadline time.Time) {
 // refusedDrainDeadline clamps the drain window to what is left of the refusal
 // deadline. The drain may never extend a refusal past rotationRefuseDeadline,
 // and a refusal whose write already consumed that deadline gets no drain at
-// all: the read returns immediately instead of earning a second budget.
+// all: the read returns immediately instead of earning a second budget. A zero
+// refusal deadline carries no bound of its own, so the budget alone applies:
+// returning the zero time would DISABLE the read deadline (SetReadDeadline
+// treats it as "no deadline") and leave the drain open-ended.
 func refusedDrainDeadline(now, refuseDeadline time.Time) time.Time {
-	if drainBy := now.Add(readinessDrainBudget); drainBy.Before(refuseDeadline) {
+	drainBy := now.Add(readinessDrainBudget)
+	if refuseDeadline.IsZero() || drainBy.Before(refuseDeadline) {
 		return drainBy
 	}
 	return refuseDeadline
