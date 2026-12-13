@@ -325,11 +325,20 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	// (quic-go's 32-datagram HTTP/3 per-stream queue) must arrive byte-exact
 	// and in order, even when the flow reader is scheduled late. Larger bursts
 	// lose datagrams silently in that queue — 48 delivered 46 in four of five
-	// runs, 96 delivered 64 to 94 — which is also why the queue's count and
-	// byte ceilings cannot be reached through a burst: the flow queue stops
-	// just short of the 274 reads a rejection needs (256-258 measured). Both
-	// bounds stay exact in TestDatagramQueueByteCeilingRejects and
-	// TestReadClientQueueOverflowDropsNewest.
+	// runs, 96 delivered 64 to 94 on one machine — because that 32-frame queue
+	// is the structural bound.
+	//
+	// This test no longer reaches a queue ceiling, and that is a real loss.
+	// At 1200-byte payloads the count ceiling cannot bind first (256 × 1200 =
+	// 307 200 B exceeds queueMaxBytes = 262 144 B), so every DroppedQueue
+	// increment the old loop could produce was a byte rejection: the assertion
+	// removed here was a working end-to-end byte-ceiling test. The review
+	// measured it firing in 199 of 200 base runs at -race -cpu=1 on its
+	// machine (this machine: 198 of 200), so what was removed is a ~0.5%
+	// timing flake, not an unreachable assertion. The consequence is that the
+	// end-to-end byte-ceiling path through readClient is no longer covered by
+	// this test; the byte predicate now survives only at queue.push
+	// (TestDatagramQueueByteCeilingRejects).
 	const clientBurst = 32
 	for seq := range clientBurst {
 		require.NoError(t, client.stream.SendDatagram(encodeDatagramPayload(nil, seqPayload(seq))))
