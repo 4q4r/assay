@@ -89,11 +89,11 @@ func newControlFixture(t *testing.T) *controlFixture {
 	}
 }
 
-// controlTestTimeout bounds client-side waits in these tests. The Windows
-// -race leg runs the whole suite on a 2-vCPU runner, where a race-instrumented
-// daemon goroutine can be scheduled seconds after the client writes its body;
-// a 5s deadline turned that scheduling delay into i/o timeouts on correct
-// code. The wait stays bounded: the CI job timeout still catches a real hang.
+// controlTestTimeout bounds client-side waits in these tests. It is a safety
+// net, not the remedy for a slow daemon: every reply is read as one frame, so
+// a correct exchange never waits for the peer's close, which Windows AF_UNIX
+// can lose entirely (golang/go#83125). The wait stays bounded so a real hang
+// fails the test instead of stalling the CI job.
 const controlTestTimeout = 30 * time.Second
 
 // exchange sends one raw control body and returns everything the daemon
@@ -112,7 +112,15 @@ func exchange(t *testing.T, socket, raw string) ([]byte, error) {
 	if _, err := io.WriteString(conn, raw); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(conn)
+	return readControlReply(bufio.NewReader(conn))
+}
+
+// readControlReply reads exactly one newline-terminated reply frame. It never
+// waits for the peer's close: Windows AF_UNIX can lose a close that lands
+// around a pending Read, and io.ReadAll then blocks until its deadline even
+// though the whole reply already arrived (golang/go#83125).
+func readControlReply(reply *bufio.Reader) ([]byte, error) {
+	return reply.ReadBytes('\n')
 }
 
 // callInto sends one JSON request and decodes the single JSON reply into out.
@@ -142,6 +150,27 @@ func tokenRequest(t *testing.T, token, verb string) string {
 	raw, err := json.Marshal(map[string]string{"token": token, "verb": verb})
 	require.NoError(t, err)
 	return string(raw) + "\n"
+}
+
+// TestControlReplyDoesNotWaitForPeerClose pins the harness contract that one
+// reply is read as a frame, never to EOF. Windows AF_UNIX can lose a peer close
+// that lands around a pending Read: io.ReadAll then returns the complete reply
+// together with a deadline timeout (golang/go#83125), which is exactly how the
+// control tests failed on the windows-latest -race leg. The fake peer answers
+// and stays open, modelling that lost close.
+func TestControlReplyDoesNotWaitForPeerClose(t *testing.T) {
+	client, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peer.Close()
+	})
+	go func() {
+		_, _ = io.WriteString(peer, `{"error":"malformed"}`+"\n")
+	}()
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	reply, err := readControlReply(bufio.NewReader(client))
+	require.NoError(t, err, "the reply is complete; the peer's close is not part of it")
+	assert.JSONEq(t, `{"error":"malformed"}`, string(reply))
 }
 
 // TestControlMissingToken pins the token gate: no token field is unauthorized,
