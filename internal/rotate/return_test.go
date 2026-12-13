@@ -1175,17 +1175,20 @@ func TestAwaitingPlanIsNotExtractFailure(t *testing.T) {
 		return ok && state.status == nodeAvailable
 	}, 2*time.Second, 5*time.Millisecond, "the successful extract returns the node")
 
-	// A real extraction failure afterwards is counted exactly once.
+	// A real extraction failure afterwards is counted exactly once. Gate on
+	// the log line, not the counter: recordExtractFailureLocked increments
+	// ExtractFailures before it writes the line under e.mu, so a visible line
+	// proves the increment already happened, while an observed counter alone
+	// can still precede the log write.
 	slot = engineAcquire(t, engine, "session-0")
 	engine.Release(slot)
 	require.Eventually(t, func() bool {
-		return engine.counters.ExtractFailures.Load() == 1
-	}, 2*time.Second, 5*time.Millisecond, "the real failure is counted")
+		return strings.Contains(logs.String(),
+			"event=extract_fail node=pool-test-01 policy=provider reason=missing_header")
+	}, 2*time.Second, 5*time.Millisecond, "the real failure is logged")
 	assert.Equal(t, uint64(1), engine.counters.ExtractFailures.Load())
 	assert.Equal(t, 1, strings.Count(logs.String(), "event=extract_fail"),
 		"one failing attempt yields exactly one failure event")
-	assert.Contains(t, logs.String(),
-		"event=extract_fail node=pool-test-01 policy=provider reason=missing_header")
 }
 
 // TestExtractFailLoggedOnChainStep pins R48 for a chain step: a failed extract
@@ -1221,11 +1224,15 @@ func TestExtractFailLoggedOnChainStep(t *testing.T) {
 	slot := engineAcquire(t, engine, "session-0")
 	engine.Release(slot)
 
+	// Gate on the log line: recordExtractFailureLocked increments the counter
+	// before it writes the line under e.mu, so waiting for the line orders the
+	// counter assertion behind it; waiting on the counter alone races the log.
 	require.Eventually(t, func() bool {
-		return engine.counters.ExtractFailures.Load() == 1
-	}, 2*time.Second, 5*time.Millisecond, "the chain step failure is counted")
-	assert.Contains(t, logs.String(),
-		"event=extract_fail node=pool-test-01 policy=quota reason=missing_header")
+		return strings.Contains(logs.String(),
+			"event=extract_fail node=pool-test-01 policy=quota reason=missing_header")
+	}, 2*time.Second, 5*time.Millisecond, "the chain step failure is logged")
+	assert.Equal(t, uint64(1), engine.counters.ExtractFailures.Load(),
+		"the chain step failure is counted")
 	require.Eventually(t, func() bool {
 		state, ok := stateOf(t, engine, "key-a")
 		return ok && state.status == nodeRemoved
