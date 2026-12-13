@@ -34,6 +34,65 @@ type Slot struct {
 	AcquiredAt  time.Time
 
 	epoch uint64
+	// connectTail is the fixed remainder of the upstream CONNECT head: the
+	// Proxy-Authorization line, whose credentials live for the whole slot, and
+	// the blank line ending the head. Deriving it once per acquisition keeps
+	// the per-request tunnel handshake from re-encoding the same credentials.
+	connectTail []byte
+}
+
+// slotConnectPrefix and slotConnectHost are the literal parts of the upstream
+// CONNECT head around the two host:port occurrences (§7.3).
+const (
+	slotConnectPrefix = "CONNECT "
+	slotConnectHost   = " HTTP/1.1\r\nHost: "
+)
+
+// proxyAuthLine is the credential line inside the tunnel head; only the base64
+// value is slot state.
+const proxyAuthLine = "\r\nProxy-Authorization: Basic "
+
+// newSlot assembles one acquired slot and derives the fixed part of its tunnel
+// head once: the credential pair is constant for the slot's lifetime, so it is
+// base64-encoded here instead of on every request.
+func newSlot(index int, definition slotDef, tag string, acquiredAt time.Time, epoch uint64) *Slot {
+	return &Slot{
+		Index:       index,
+		User:        definition.user,
+		Pass:        definition.pass,
+		OutboundTag: tag,
+		AcquiredAt:  acquiredAt,
+		epoch:       epoch,
+		connectTail: proxyAuthTail(definition.user, definition.pass),
+	}
+}
+
+// proxyAuthTail is the fixed remainder of the tunnel head: the credential line
+// and the terminating CRLF.
+func proxyAuthTail(user, pass string) []byte {
+	encoded := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	tail := make([]byte, 0, len(proxyAuthLine)+len(encoded)+len("\r\n\r\n"))
+	tail = append(tail, proxyAuthLine...)
+	tail = append(tail, encoded...)
+	return append(tail, "\r\n\r\n"...)
+}
+
+// connectHead builds the upstream CONNECT head for one target and reuses the
+// slot's credential tail verbatim. Only the two host:port occurrences are
+// request state, so the head is one exact-size allocation per tunnel.
+func (s *Slot) connectHead(hostport string) []byte {
+	tail := s.connectTail
+	if tail == nil {
+		// A Slot assembled outside newSlot (tests) still produces the same
+		// bytes; production slots always carry the derived tail.
+		tail = proxyAuthTail(s.User, s.Pass)
+	}
+	head := make([]byte, 0, len(slotConnectPrefix)+2*len(hostport)+len(slotConnectHost)+len(tail))
+	head = append(head, slotConnectPrefix...)
+	head = append(head, hostport...)
+	head = append(head, slotConnectHost...)
+	head = append(head, hostport...)
+	return append(head, tail...)
 }
 
 // slotUser is the rendered inbound account name (render.rotateUser, same

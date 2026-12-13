@@ -925,10 +925,7 @@ func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (n
 		return nil, nil, err
 	}
 	tunneled := newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
-	credentials := base64.StdEncoding.EncodeToString([]byte(slot.User + ":" + slot.Pass))
-	connectHead := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n",
-		hostport, hostport, credentials)
-	if _, err = io.WriteString(tunneled, connectHead); err != nil {
+	if _, err = tunneled.Write(slot.connectHead(hostport)); err != nil {
 		_ = tunneled.Close()
 		return nil, nil, err
 	}

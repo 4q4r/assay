@@ -633,14 +633,7 @@ func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
 
 	e.counters.Overrides.Add(1)
 	e.counters.Acquires.Add(1)
-	return &Slot{
-		Index:       index,
-		User:        definition.user,
-		Pass:        definition.pass,
-		OutboundTag: candidate.Tag,
-		AcquiredAt:  e.clock.Now(),
-		epoch:       epoch,
-	}, nil
+	return newSlot(index, definition, candidate.Tag, e.clock.Now(), epoch), nil
 }
 
 // pickWithWaitLocked picks an available node and, on exhaustion, waits once
@@ -923,14 +916,7 @@ func (e *Engine) RotateEstablished(
 	e.mu.Unlock()
 	e.counters.Overrides.Add(1)
 
-	established := &Slot{
-		Index:       slot.Index,
-		User:        definition.user,
-		Pass:        definition.pass,
-		OutboundTag: candidate.Tag,
-		AcquiredAt:  e.clock.Now(),
-		epoch:       epoch,
-	}
+	established := newSlot(slot.Index, definition, candidate.Tag, e.clock.Now(), epoch)
 	if open == nil {
 		return established, nil
 	}
