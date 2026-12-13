@@ -775,14 +775,7 @@ func (e *Engine) probeThrough(
 		return ProbeResult{}, fmt.Errorf("rotate: probe override %s -> %s: %w",
 			definition.balancer, tag, err)
 	}
-	slot := &Slot{
-		Index:       index,
-		User:        definition.user,
-		Pass:        definition.pass,
-		OutboundTag: tag,
-		AcquiredAt:  e.clock.Now(),
-		epoch:       epoch,
-	}
+	slot := newSlot(index, definition, tag, e.clock.Now(), epoch)
 	result, doErr := e.probeDo(ctx, slot, request)
 	e.mu.Lock()
 	e.bindings[index] = slotBinding{}

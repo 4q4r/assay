@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,27 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestSlotConnectHeadMatchesLegacyBytes pins that the precomputed slot head is
+// byte-identical to the per-request format string the tunnel used before the
+// credential tail moved to slot construction (§7.3).
+func TestSlotConnectHeadMatchesLegacyBytes(t *testing.T) {
+	definition := slotDef{user: "rot-0", pass: "s3cret", balancer: "pool-0"}
+	slot := newSlot(0, definition, "node-a", time.Unix(0, 0), 1)
+	for _, hostport := range []string{"example.com:443", "127.0.0.1:80", "[::1]:443", "origin.bench:80"} {
+		legacy := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n",
+			hostport, hostport, base64.StdEncoding.EncodeToString([]byte(definition.user+":"+definition.pass)))
+		assert.Equal(t, legacy, string(slot.connectHead(hostport)), "hostport %q", hostport)
+	}
+	direct := &Slot{User: definition.user, Pass: definition.pass}
+	require.Nil(t, direct.connectTail, "a Slot built without newSlot carries no derived tail")
+	assert.Equal(t, string(slot.connectHead("example.com:443")),
+		string(direct.connectHead("example.com:443")),
+		"a slot assembled outside newSlot derives the same bytes")
+	require.NotNil(t, slot.connectTail, "newSlot derives the credential tail at acquisition")
+	assert.Equal(t, string(proxyAuthTail(definition.user, definition.pass)), string(slot.connectTail),
+		"the tail is the credential line the tunnel writes verbatim")
+}
 
 // TestSlotSecretStable pins the §5.4 derivation: a 32-byte secret persisted at
 // the configured path yields the same 24-character base64url password across

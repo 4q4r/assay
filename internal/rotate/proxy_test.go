@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -345,6 +347,20 @@ func headFieldValue(fields []HeaderField, name string) (string, bool) {
 	return "", false
 }
 
+// TestHeadFieldValueFirstDuplicateWins pins the pair of guarantees around
+// duplicate fields: the parser keeps every value in wire order, while
+// headFieldValue deliberately answers with the first one. The two values differ
+// so a swapped or reordered result cannot pass.
+func TestHeadFieldValueFirstDuplicateWins(t *testing.T) {
+	head := mustReadHead(t, "GET / HTTP/1.1\r\nHost: first.example\r\nHost: second.example\r\n\r\n")
+	require.Len(t, head.Fields, 2, "the parser retains every duplicate")
+	assert.Equal(t, HeaderField{Name: "Host", Value: "first.example"}, head.Fields[0], "wire order is preserved")
+	assert.Equal(t, HeaderField{Name: "Host", Value: "second.example"}, head.Fields[1], "wire order is preserved")
+	value, ok := headFieldValue(head.Fields, "host")
+	require.True(t, ok)
+	assert.Equal(t, "first.example", value, "the consumer answers with the first value in wire order")
+}
+
 func basicProxyAuth(t *testing.T, user, pass string) string {
 	t.Helper()
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
@@ -416,6 +432,98 @@ func TestConnectTunnel(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(auth, "Basic "))
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(string(decoded), "rot-0:"), "slot user is the inbound account")
+}
+
+// wireRecorder tees every byte the proxy writes into the upstream tunnel, so a
+// test can compare the CONNECT head on the wire with the exact bytes the
+// previous per-request formatter produced.
+type wireRecorder struct {
+	net.Conn
+
+	mu     sync.Mutex
+	record bytes.Buffer
+}
+
+func (r *wireRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	_, _ = r.record.Write(p)
+	r.mu.Unlock()
+	return r.Conn.Write(p)
+}
+
+func (r *wireRecorder) written() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.record.String()
+}
+
+// TestConnectHeadOnWireMatchesSlotBytes pins that the tunnel writes the slot's
+// precomputed head verbatim: the bytes on the wire equal the legacy
+// per-request fmt.Sprintf head for the same slot (§7.3). The engine's secret is
+// chosen by the test, so the expected credentials are derived independently of
+// the code under test.
+func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x5a}, slotSecretBytes)
+	secretPath := filepath.Join(t.TempDir(), "rotate", "slot.secret")
+	require.NoError(t, os.MkdirAll(filepath.Dir(secretPath), 0o700))
+	require.NoError(t, os.WriteFile(secretPath, secret, 0o600))
+
+	core := &engineFakeCore{}
+	engine, err := New(EngineConfig{
+		Slots:          1,
+		MaxConns:       4,
+		AcquireTimeout: time.Second,
+		BalancerPrefix: "rot_",
+		SecretFile:     secretPath,
+	}, EngineDeps{Core: core})
+	require.NoError(t, err)
+	engine.Update(engineSelection(engineNode("pool-test-01", "key-0", 10)), nil, nil)
+	slot := engineAcquire(t, engine, "wire-slot")
+	require.Equal(t, "rot-0", slot.User)
+	pass := slot.Pass
+	require.Equal(t, deriveSlotPassword(secret, 0), pass, "the known secret derives the slot password")
+	engine.Release(slot)
+
+	cfg := testProxyConfig()
+	cfg.Slots, cfg.MaxConns = 1, 4
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	dialed := make(chan *wireRecorder, 1)
+	opts := ServerOptions{
+		LogOut: &safeLog{},
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, dialErr := up.dial(ctx, network, address)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			recorder := &wireRecorder{Conn: conn}
+			dialed <- recorder
+			return recorder, nil
+		},
+	}
+	server := NewServer(engine, cfg, nil, opts)
+	serverConn, clientConn := net.Pipe()
+	defer func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}()
+	go server.ServeHTTP(context.Background(), serverConn)
+
+	_, err = io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, bufio.NewReader(clientConn))
+	require.Equal(t, http.StatusOK, status)
+
+	var recorder *wireRecorder
+	select {
+	case recorder = <-dialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tunnel dial never happened")
+	}
+	legacy := fmt.Sprintf("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n",
+		base64.StdEncoding.EncodeToString([]byte("rot-0:"+pass)))
+	assert.Equal(t, legacy, recorder.written(), "the tunnel head on the wire is byte-identical to the legacy formatter")
 }
 
 // TestNoForwardedHeaders pins that no forwarding header is synthesized.

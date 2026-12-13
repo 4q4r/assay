@@ -127,34 +127,176 @@ func parseHeadField(line string) (HeaderField, error) {
 
 func isControlByte(r rune) bool { return r < 0x20 || r == 0x7f }
 
+// headLineSpan marks one line's content inside the head buffer: the bytes
+// between the line start and its CRLF.
+type headLineSpan struct{ start, end int }
+
+// headBytesInitial is the starting capacity of the head buffer when the head is
+// not already buffered: one typical HTTP/1.1 head fits without a growth copy.
+const headBytesInitial = 256
+
 // readHead parses one request/response head from br.
 func readHead(br *bufio.Reader) (*Head, error) {
-	budget := headMaxBytes
-	line, err := readHeadLine(br, &budget)
-	if err != nil {
-		return nil, err
-	}
-	if line == "" {
-		return nil, errHeadEmptyLine
-	}
-	head := &Head{Line: line}
-	sawCL, sawTE := false, false
+	_, head, err := readHeadRaw(br, false)
+	return head, err
+}
+
+// readRawHead parses one head and also returns its exact bytes, so the response
+// path can re-emit the origin's head unchanged (§4.2).
+func readRawHead(br *bufio.Reader) ([]byte, *Head, error) {
+	return readHeadRaw(br, true)
+}
+
+// headScanner accumulates one head byte by byte and validates each line as it
+// completes. Splitting the per-byte and per-line steps keeps every function far
+// below the cognitive-complexity cap and keeps the error order explicit.
+type headScanner struct {
+	builder    strings.Builder
+	spans      [headMaxFields + 2]headLineSpan
+	budget     int
+	lineStart  int
+	lineLen    int
+	fields     int
+	firstLine  bool
+	prev       byte
+	embeddedCR bool
+}
+
+// readHeadRaw scans one head as a byte slice and materializes it from a single
+// buffer: every byte is appended to a strings.Builder whose buffer becomes the
+// head string without a copy, so every Name, Value and the start Line is a
+// substring of that one buffer instead of a separate string per line. Line
+// validation happens as each line completes, exactly where the line-by-line
+// parser validated it, so the first malformed line still decides the error.
+func readHeadRaw(br *bufio.Reader, wantRaw bool) ([]byte, *Head, error) {
+	scanner := headScanner{budget: headMaxBytes, firstLine: true}
+	scanner.builder.Grow(headGrowHint(br))
 	for {
-		line, err = readHeadLine(br, &budget)
+		b, err := br.ReadByte()
 		if err != nil {
-			return nil, err
+			if errors.Is(err, io.EOF) && scanner.lineLen > 0 {
+				return nil, nil, io.ErrUnexpectedEOF
+			}
+			return nil, nil, err
 		}
-		if line == "" {
-			break
+		headDone, stepErr := scanner.step(b)
+		if stepErr != nil {
+			return nil, nil, stepErr
 		}
-		field, err := parseHeadField(line)
+		if !headDone {
+			continue
+		}
+		text := scanner.builder.String()
+		head, headErr := materializeHead(text, scanner.spans[:scanner.fields+1])
+		if headErr != nil {
+			return nil, nil, headErr
+		}
+		if wantRaw {
+			return []byte(text), head, nil
+		}
+		return nil, head, nil
+	}
+}
+
+// step consumes one byte and reports whether it completed the head.
+func (s *headScanner) step(b byte) (bool, error) {
+	s.budget--
+	if s.budget < 0 {
+		return false, errHeadTooLarge
+	}
+	if b == 0 {
+		return false, errHeadNUL
+	}
+	_ = s.builder.WriteByte(b)
+	if b != '\n' {
+		return false, s.appendLineByte(b)
+	}
+	return s.finishLine()
+}
+
+// appendLineByte tracks one non-LF byte: the line length cap, the CR that must
+// directly precede the LF, and any CR that ends up inside the line content.
+func (s *headScanner) appendLineByte(b byte) error {
+	if s.prev == '\r' {
+		s.embeddedCR = true
+	}
+	s.prev = b
+	s.lineLen++
+	if s.lineLen > headMaxLineBytes {
+		return errHeadLineTooLong
+	}
+	return nil
+}
+
+// finishLine validates the CRLF-terminated line that just completed and
+// records it: the start line, one header field, or the blank line that ends the
+// head.
+func (s *headScanner) finishLine() (bool, error) {
+	if s.lineLen == 0 || s.prev != '\r' || s.embeddedCR {
+		return false, errHeadBadLineEnding
+	}
+	start := s.lineStart
+	contentEnd := s.builder.Len() - 2
+	s.lineStart, s.lineLen, s.prev, s.embeddedCR = s.builder.Len(), 0, 0, false
+	if s.firstLine {
+		s.firstLine = false
+		if contentEnd == start {
+			return false, errHeadEmptyLine
+		}
+		s.spans[0] = headLineSpan{start: start, end: contentEnd}
+		return false, nil
+	}
+	if contentEnd == start {
+		return true, nil
+	}
+	if err := checkHeadField(s.builder.String()[start:contentEnd]); err != nil {
+		return false, err
+	}
+	s.fields++
+	if s.fields > headMaxFields {
+		return false, errHeadTooManyFields
+	}
+	s.spans[s.fields] = headLineSpan{start: start, end: contentEnd}
+	return false, nil
+}
+
+// headGrowHint sizes the head buffer from what the reader already holds: when
+// the whole head is buffered its exact length is used, so a typical head costs
+// one allocation and never grows. A partially buffered head starts small.
+func headGrowHint(br *bufio.Reader) int {
+	if br.Buffered() == 0 {
+		if _, err := br.Peek(1); err != nil {
+			return headBytesInitial
+		}
+	}
+	buffered, err := br.Peek(br.Buffered())
+	if err != nil {
+		return headBytesInitial
+	}
+	if index := bytes.Index(buffered, []byte("\r\n\r\n")); index >= 0 {
+		return index + len("\r\n\r\n")
+	}
+	return headBytesInitial
+}
+
+// materializeHead builds the parsed head from the recorded line spans. Every
+// string it returns is a substring of text, so the whole head shares one
+// allocation; the framing-conflict check runs here, after the terminator,
+// exactly where it ran in the line-by-line parser.
+func materializeHead(text string, spans []headLineSpan) (*Head, error) {
+	head := &Head{
+		Line:   text[spans[0].start:spans[0].end],
+		Fields: make([]HeaderField, 0, len(spans)-1),
+	}
+	sawCL, sawTE := false, false
+	for _, span := range spans[1:] {
+		field, err := parseHeadField(text[span.start:span.end])
 		if err != nil {
+			// Unreachable: checkHeadField validated the same line, but the
+			// materializer stays the single owner of field values.
 			return nil, err
 		}
 		head.Fields = append(head.Fields, field)
-		if len(head.Fields) > headMaxFields {
-			return nil, errHeadTooManyFields
-		}
 		switch {
 		case strings.EqualFold(field.Name, "Content-Length"):
 			sawCL = true
@@ -168,54 +310,78 @@ func readHead(br *bufio.Reader) (*Head, error) {
 	return head, nil
 }
 
-// readRawHead parses one head and also returns its exact bytes, so the response
-// path can re-emit the origin's head unchanged (§4.2).
-func readRawHead(br *bufio.Reader) ([]byte, *Head, error) {
-	budget := headMaxBytes
-	var raw []byte
-	line, err := readHeadLine(br, &budget)
-	if err != nil {
-		return nil, nil, err
+// checkHeadField validates one header field line exactly as parseHeadField
+// does, without materializing a HeaderField. The head scanner calls it the
+// moment a line completes so a malformed line keeps deciding the error before a
+// later byte-level failure can.
+func checkHeadField(line string) error {
+	if line[0] == ' ' || line[0] == '\t' {
+		return errHeadObsFold
 	}
-	if line == "" {
-		return nil, nil, errHeadEmptyLine
+	colon := strings.IndexByte(line, ':')
+	if colon < 1 {
+		return errHeadMalformedField
 	}
-	raw = appendRawLine(raw, line)
-	head := &Head{Line: line}
-	sawCL, sawTE := false, false
-	for {
-		line, err = readHeadLine(br, &budget)
-		if err != nil {
-			return nil, nil, err
-		}
-		raw = appendRawLine(raw, line)
-		if line == "" {
-			break
-		}
-		field, err := parseHeadField(line)
-		if err != nil {
-			return nil, nil, err
-		}
-		head.Fields = append(head.Fields, field)
-		if len(head.Fields) > headMaxFields {
-			return nil, nil, errHeadTooManyFields
-		}
-		switch {
-		case strings.EqualFold(field.Name, "Content-Length"):
-			sawCL = true
-		case strings.EqualFold(field.Name, "Transfer-Encoding"):
-			sawTE = true
+	name := line[:colon]
+	for index := range len(name) {
+		c := name[index]
+		if c == ' ' || c == '\t' || c < 0x20 || c == 0x7f {
+			return errHeadMalformedField
 		}
 	}
-	if sawCL && sawTE {
-		return nil, nil, errHeadFramingConflict
+	value := strings.Trim(line[colon+1:], " \t")
+	if strings.IndexByte(value, 0) >= 0 {
+		return errHeadNUL
 	}
-	return raw, head, nil
+	if equalFoldASCII(name, "Content-Length") && !validContentLength(value) {
+		return fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
+	}
+	return nil
 }
 
-func appendRawLine(raw []byte, line string) []byte {
-	raw = append(raw, line...)
-	return append(raw, '\r', '\n')
+// validContentLength reports whether value is the decimal form ParseUint
+// accepts for a 63-bit Content-Length.
+func validContentLength(value string) bool {
+	if value == "" {
+		return false
+	}
+	const limit = uint64(1<<63 - 1)
+	parsed := uint64(0)
+	for index := range len(value) {
+		c := value[index]
+		if c < '0' || c > '9' {
+			return false
+		}
+		digit := uint64(c - '0')
+		if parsed > (limit-digit)/10 {
+			return false
+		}
+		parsed = parsed*10 + digit
+	}
+	return true
+}
+
+// equalFoldASCII compares a header name against an ASCII literal ignoring ASCII
+// case. Every header name compared here is ASCII, so Unicode folding would only
+// add rune decoding.
+func equalFoldASCII(name, literal string) bool {
+	if len(name) != len(literal) {
+		return false
+	}
+	for index := range len(name) {
+		got := name[index]
+		if got >= 'A' && got <= 'Z' {
+			got += 'a' - 'A'
+		}
+		want := literal[index]
+		if want >= 'A' && want <= 'Z' {
+			want += 'a' - 'A'
+		}
+		if got != want {
+			return false
+		}
+	}
+	return true
 }
 
 // writeHead serializes a head in arrival order and casing.

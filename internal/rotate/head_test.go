@@ -3,6 +3,8 @@ package rotate
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -106,6 +108,147 @@ func TestHeadFramingPreserved(t *testing.T) {
 	assert.Equal(t, framingNone, framing.mode)
 }
 
+// TestReadRawHeadExactBytes pins that the response path receives the origin's
+// head byte for byte, including the origin's casing, duplicate fields, empty
+// values and the final CRLF (§4.2).
+func TestReadRawHeadExactBytes(t *testing.T) {
+	const raw = "HTTP/1.1 200 OK\r\n" +
+		"x-LoWeR: v\r\n" +
+		"X-Dup: one\r\n" +
+		"X-Dup: two\r\n" +
+		"X-Empty:\r\n" +
+		"X-Blank:   \r\n\r\n"
+	got, head, err := readRawHead(bufio.NewReader(strings.NewReader(raw)))
+	require.NoError(t, err)
+	assert.Equal(t, raw, string(got), "raw bytes are re-emitted unchanged")
+	assert.Equal(t, "HTTP/1.1 200 OK", head.Line)
+	assert.Equal(t, []string{"x-LoWeR", "X-Dup", "X-Dup", "X-Empty", "X-Blank"}, headFieldNames(head.Fields))
+	assert.Equal(t, []string{"one", "two"}, fieldValues(head.Fields, "X-Dup"),
+		"duplicate fields stay ordered and every value is readable")
+	assert.Empty(t, head.Fields[3].Value, "an empty value stays empty")
+	assert.Empty(t, head.Fields[4].Value, "optional whitespace around an empty value trims to empty")
+}
+
+// TestReadHeadKeepsFirstMalformedLine pins today's error precedence: a field
+// line is validated the moment it completes, so an earlier obs-fold still
+// decides the error before a NUL byte in a later line.
+func TestReadHeadKeepsFirstMalformedLine(t *testing.T) {
+	_, err := readHead(bufio.NewReader(strings.NewReader(
+		"GET / HTTP/1.1\r\nHost: a\r\n\tfolded\r\nX-Nul: \x00\r\n\r\n")))
+	require.ErrorIs(t, err, errHeadObsFold)
+}
+
+// TestCheckHeadFieldMatchesParser pins that the allocation-free pre-check and
+// the materializer agree on every field line, so the scanner cannot drift from
+// the parser it guards.
+func TestCheckHeadFieldMatchesParser(t *testing.T) {
+	lines := []string{
+		" fold",
+		"\tfold",
+		"no-colon",
+		":empty-name",
+		"Bad Name: v",
+		"Bad\tName: v",
+		"Bad\x01Name: v",
+		"Bad\x7fName: v",
+		"X-Nul: a\x00b",
+		"Content-Length:",
+		"Content-Length:  ",
+		"Content-Length: 1x",
+		"Content-Length: -1",
+		"Content-Length: +1",
+		"Content-Length: 9223372036854775808",
+		"Content-Length: 9223372036854775807",
+		"Content-Length: 018",
+		"X-Ok: v",
+		"X-Ok:",
+		"X-Ok:   spaced   ",
+	}
+	sentinels := []error{errHeadObsFold, errHeadMalformedField, errHeadNUL}
+	for _, line := range lines {
+		_, parserErr := parseHeadField(line)
+		checkErr := checkHeadField(line)
+		if parserErr == nil {
+			require.NoError(t, checkErr, "line %q", line)
+			continue
+		}
+		require.Error(t, checkErr, "line %q", line)
+		require.Equal(t, parserErr.Error(), checkErr.Error(), "line %q keeps the same error text", line)
+		for _, sentinel := range sentinels {
+			require.Equal(t, errors.Is(parserErr, sentinel), errors.Is(checkErr, sentinel), "line %q", line)
+		}
+	}
+}
+
+// TestHeadLineLengthBoundary pins the 16 KiB per-line cap: the longest line the
+// parser accepts is headMaxLineBytes-1 content bytes plus its CRLF.
+func TestHeadLineLengthBoundary(t *testing.T) {
+	const prefix = "X-Big: "
+	value := strings.Repeat("a", headMaxLineBytes-1-len(prefix))
+	head := mustReadHead(t, "GET / HTTP/1.1\r\n"+prefix+value+"\r\n\r\n")
+	require.Len(t, head.Fields, 1)
+	assert.Equal(t, value, head.Fields[0].Value)
+}
+
+// TestHeadEmptyStartLine pins that a head opening with the terminator is a
+// protocol error, not an empty head.
+func TestHeadEmptyStartLine(t *testing.T) {
+	_, err := readHead(bufio.NewReader(strings.NewReader("\r\n\r\n")))
+	require.ErrorIs(t, err, errHeadEmptyLine)
+}
+
+// sizedHeadFieldLine builds one legal field line whose content plus CRLF is
+// exactly total bytes.
+func sizedHeadFieldLine(total int) string {
+	const prefix = "X-Fill: "
+	return prefix + strings.Repeat("a", total-2-len(prefix)) + "\r\n"
+}
+
+// headOfSize builds a head of exactly total bytes: a start line, as many
+// maximum-size field lines as needed, one fitted field line and the terminator.
+func headOfSize(t *testing.T, total int) string {
+	t.Helper()
+	const startLine = "GET / HTTP/1.1\r\n"
+	var head strings.Builder
+	head.WriteString(startLine)
+	remaining := total - len(startLine) - len("\r\n")
+	for remaining > 0 {
+		size := min(remaining, headMaxLineBytes+1)
+		head.WriteString(sizedHeadFieldLine(size))
+		remaining -= size
+	}
+	head.WriteString("\r\n")
+	raw := head.String()
+	require.Len(t, raw, total)
+	return raw
+}
+
+// TestHeadByteCapBoundary pins the 64 KiB total cap shared by every line of one
+// head: exactly headMaxBytes is accepted, one more byte is rejected.
+func TestHeadByteCapBoundary(t *testing.T) {
+	head, err := readHead(bufio.NewReader(strings.NewReader(headOfSize(t, headMaxBytes))))
+	require.NoError(t, err, "a head of exactly 64 KiB is accepted")
+	require.Len(t, head.Fields, 4)
+
+	_, err = readHead(bufio.NewReader(strings.NewReader(headOfSize(t, headMaxBytes+1))))
+	require.ErrorIs(t, err, errHeadTooLarge, "one byte over 64 KiB is rejected")
+}
+
+// TestHeadFieldCountBoundary pins that the field cap is "more than 128", not
+// "128 or more": a head carrying exactly headMaxFields fields is accepted, and
+// the strict table already rejects one field more.
+func TestHeadFieldCountBoundary(t *testing.T) {
+	var head strings.Builder
+	head.WriteString("GET / HTTP/1.1\r\n")
+	for index := range headMaxFields {
+		fmt.Fprintf(&head, "X-F%d: v\r\n", index)
+	}
+	head.WriteString("\r\n")
+	parsed, err := readHead(bufio.NewReader(strings.NewReader(head.String())))
+	require.NoError(t, err)
+	require.Len(t, parsed.Fields, headMaxFields)
+}
+
 // TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
 // Content-Length with Transfer-Encoding, an oversized field line, more than
 // 128 fields, and CONNECT without host:port.
@@ -143,6 +286,27 @@ func TestHeadStrictRejects(t *testing.T) {
 	t.Run("bare-lf", func(t *testing.T) {
 		_, err := readHead(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\nHost: a\r\n\r\n")))
 		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
+	t.Run("embedded-cr", func(t *testing.T) {
+		// The line does end in CRLF, but a CR also sits inside the value. The
+		// line-by-line parser rejected that with errHeadBadLineEnding (it was
+		// not "terminated by exactly one CRLF"), and the byte scanner keeps the
+		// same sentinel rather than inventing a new error type.
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadBadLineEnding)
+	})
+	t.Run("malformed-field", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadMalformedField)
+	})
+	t.Run("content-length-not-a-number", func(t *testing.T) {
+		_, err := readHead(bufio.NewReader(strings.NewReader(
+			"POST / HTTP/1.1\r\nContent-Length: 1x\r\n\r\n")))
+		require.ErrorIs(t, err, errHeadMalformedField)
+		require.Contains(t, err.Error(), `Content-Length "1x"`,
+			"the message names the offending value, as before")
 	})
 	t.Run("connect-without-port", func(t *testing.T) {
 		head := &Head{Line: "CONNECT example.com HTTP/1.1"}
