@@ -25,8 +25,9 @@ type rotationEngine interface {
 }
 
 // rotationFlowCloser closes the CONNECT-UDP flows pinned to nodes that left the
-// live pool (design §15.8.4). The concrete owner is the QUIC flow registry; a
-// nil closer is inert (QUIC disabled).
+// live pool (design §15.8.4). The tag slice follows CloseRemoved's contract:
+// nil = no information (nothing closes), an empty non-nil set = nothing is
+// live (every flow closes). A nil closer is inert (QUIC disabled).
 type rotationFlowCloser interface {
 	CloseRemoved(liveTags []string)
 }
@@ -114,6 +115,9 @@ func reconcileRotationAfterApply(applied map[string]bool) {
 	sort.Strings(tags)
 	state.engine.Reconcile(tags)
 	if state.flows != nil {
+		// tags is always non-nil (make with len(applied) capacity): a drained
+		// apply yields the empty set, which CloseRemoved reads as "nothing is
+		// live" and closes every flow. nil is reserved for "no information".
 		state.flows.CloseRemoved(tags)
 	}
 }
