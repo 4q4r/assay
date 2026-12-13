@@ -33,10 +33,12 @@ import (
 // datagram.
 func BenchmarkDatagramEncode(b *testing.B) {
 	payload := make([]byte, 1400)
+	wire := make([]byte, 0, len(payload)+1)
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()
 	for b.Loop() {
-		if len(encodeDatagramPayload(payload)) != len(payload)+1 {
+		wire = encodeDatagramPayload(wire, payload)
+		if len(wire) != len(payload)+1 {
 			b.Fatal("encoded length mismatch")
 		}
 	}
@@ -46,7 +48,7 @@ func BenchmarkDatagramEncode(b *testing.B) {
 // function returns a sub-slice, so a clean implementation is allocation-free.
 func BenchmarkDatagramDecode(b *testing.B) {
 	payload := make([]byte, 1400)
-	wire := encodeDatagramPayload(payload)
+	wire := encodeDatagramPayload(nil, payload)
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()
 	for b.Loop() {
@@ -338,7 +340,7 @@ func BenchmarkQUICDatagramRoundTrip(b *testing.B) {
 	_, addr := startBenchServer(b)
 	stream, _ := dialBenchStream(b, addr)
 	payload := make([]byte, 1024)
-	wire := encodeDatagramPayload(payload)
+	wire := encodeDatagramPayload(nil, payload)
 	samples := make([]time.Duration, 0, 1<<12)
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()

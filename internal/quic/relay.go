@@ -211,6 +211,10 @@ type socksRelay struct {
 	udp       *net.UDPConn
 	relayAddr *net.UDPAddr
 	target    []byte
+	// frame is the per-association send scratch. Send is driven only by the
+	// flow's single association writer, and WriteToUDP copies into the kernel
+	// before returning, so the same frame is reused for every datagram.
+	frame []byte
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -219,10 +223,11 @@ type socksRelay struct {
 // Send encapsulates the payload with the SOCKS5 UDP request header for the
 // flow's target and writes it to the association.
 func (r *socksRelay) Send(payload []byte) error {
-	frame := make([]byte, 0, 3+len(r.target)+len(payload))
+	frame := r.frame[:0]
 	frame = append(frame, 0, 0, 0) // Reserved (two bytes) then FRAG: no fragmentation here
 	frame = append(frame, r.target...)
 	frame = append(frame, payload...)
+	r.frame = frame
 	if _, err := r.udp.WriteToUDP(frame, r.relayAddr); err != nil {
 		return fmt.Errorf("quic: relay udp write: %w", err)
 	}
@@ -232,11 +237,12 @@ func (r *socksRelay) Send(payload []byte) error {
 // Receive reads the next associated datagram. The association is keyed on the
 // control connection, not on the UDP source address, so datagrams from a
 // rebound relay address are accepted (§15.8.4 NAT rebinding). FRAG != 0 is
-// dropped: the proxy never reassembles.
+// dropped: the proxy never reassembles. The returned payload is a fresh copy:
+// it must outlive the 64 KiB stack read buffer and the next Receive.
 func (r *socksRelay) Receive(ctx context.Context) ([]byte, error) {
 	buffer := make([]byte, 65535)
 	for {
-		n, _, err := r.udp.ReadFromUDP(buffer)
+		n, _, err := r.udp.ReadFromUDPAddrPort(buffer)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

@@ -43,6 +43,7 @@ const dropLogInterval = time.Second
 type datagramQueue struct {
 	mu     sync.Mutex
 	items  [][]byte
+	head   int
 	bytes  int
 	notify chan struct{}
 }
@@ -53,10 +54,11 @@ func newDatagramQueue() *datagramQueue {
 }
 
 // push appends a datagram unless the queue already holds the maximum count or
-// the payload would exceed the byte ceiling.
+// the payload would exceed the byte ceiling. The queue keeps payload itself:
+// the caller must not reuse its backing array until the datagram is popped.
 func (q *datagramQueue) push(payload []byte) bool {
 	q.mu.Lock()
-	if len(q.items) >= queueMaxDatagrams || q.bytes+len(payload) > queueMaxBytes {
+	if len(q.items)-q.head >= queueMaxDatagrams || q.bytes+len(payload) > queueMaxBytes {
 		q.mu.Unlock()
 		return false
 	}
@@ -74,11 +76,28 @@ func (q *datagramQueue) push(payload []byte) bool {
 func (q *datagramQueue) pop(ctx context.Context) ([]byte, bool) {
 	for {
 		q.mu.Lock()
-		if len(q.items) > 0 {
-			payload := q.items[0]
-			q.items[0] = nil
-			q.items = q.items[1:]
+		if q.head < len(q.items) {
+			payload := q.items[q.head]
+			q.items[q.head] = nil
+			q.head++
 			q.bytes -= len(payload)
+			// Keep the backing array reusable instead of reslicing it: a
+			// plain q.items = q.items[1:] drops one slot of capacity per
+			// pop, so the first push after a drained burst reallocates. An
+			// empty queue resets to the front; a consumed prefix that
+			// reaches half the array is moved forward once, which bounds the
+			// array at twice the ceiling when the queue never fully drains.
+			switch {
+			case q.head == len(q.items):
+				q.items = q.items[:0]
+				q.head = 0
+			case q.head >= len(q.items)/2:
+				live := q.items[q.head:]
+				copy(q.items, live)
+				clear(q.items[len(live):])
+				q.items = q.items[:len(live)]
+				q.head = 0
+			}
 			q.mu.Unlock()
 			return payload, true
 		}
