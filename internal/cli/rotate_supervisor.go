@@ -53,8 +53,25 @@ const (
 	// manager's own healthTimeout (10s), so a manager that honours
 	// cancellation can never wedge the poller behind a dead core.
 	readinessPollTimeout = 10 * time.Second
-	// rotationRefuseDeadline bounds one 503 write.
+	// rotationRefuseDeadline bounds one 503 refusal: the write plus the bounded
+	// drain that lets the close be graceful. It stays far below the unit's
+	// TimeoutStopSec (1800s), and the 503's Retry-After makes clients retry
+	// long before it matters.
 	rotationRefuseDeadline = 2 * time.Second
+	// readinessDrainBudget bounds how long a refusal reads back the bytes the
+	// client already sent. It exists because closing a socket that still holds
+	// unread inbound data is an ABORTIVE close: Windows answers with RST and
+	// throws the peer's receive buffer away, so the client sees WSAECONNRESET
+	// instead of the documented 503 + Retry-After (the windows-latest -race leg
+	// this pins). The response is written FIRST, so the refusal stays immediate
+	// (design §12.1 step 2) and this budget only bounds the lingering close that
+	// turns the RST into a FIN.
+	readinessDrainBudget = 250 * time.Millisecond
+	// readinessDrainLimit caps the bytes a refusal reads back before giving up
+	// on a graceful close. One request head (or CONNECT preamble) fits; a peer
+	// that streams more is abandoned at the cap, because an oversized request
+	// must not hold the refusal goroutine.
+	readinessDrainLimit = 8 << 10
 	// rotateStateFileName is the engine's fixed persistence file name
 	// (internal/rotate/stateFileName). rotate.state_file carries the DIRECTORY
 	// plus this name; the config default spells exactly this path.
@@ -599,9 +616,10 @@ func (l *readinessListener) Accept() (net.Conn, error) {
 			return conn, nil
 		}
 		// Untracked by design and needs no join: refuse is self-terminating at
-		// rotationRefuseDeadline (2s), it never touches the listener, and the
-		// listener is loopback-only by default (rotate.bind 127.0.0.1) — a wider
-		// bind needs allow_non_loopback plus credentials.
+		// rotationRefuseDeadline (2s) — one write plus a bounded drain that makes
+		// the close graceful — it never touches the listener, and the listener is
+		// loopback-only by default (rotate.bind 127.0.0.1) — a wider bind needs
+		// allow_non_loopback plus credentials.
 		go l.refuse(conn)
 	}
 }
@@ -615,11 +633,49 @@ func (l *readinessListener) refuse(conn net.Conn) {
 				http.StatusText(http.StatusServiceUnavailable))
 		}
 	})
-	_ = conn.SetWriteDeadline(time.Now().Add(rotationRefuseDeadline))
-	// Fixed response: no request is read (the client may be mid-CONNECT) and
-	// the body is empty, so the refusal can never block on a slow client.
+	deadline := time.Now().Add(rotationRefuseDeadline)
+	_ = conn.SetWriteDeadline(deadline)
+	// Fixed response: no request is parsed (the client may be mid-CONNECT) and
+	// the body is empty, so the refusal never waits on the request.
 	_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
 		"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	// The response is on the wire; read the pending request back so the close is
+	// graceful instead of abortive (readinessDrainBudget).
+	drainRefusedConn(conn, deadline)
+}
+
+// drainRefusedConn consumes the peer's pending inbound bytes before the caller
+// closes, so the connection ends with FIN instead of RST: Windows discards the
+// peer's receive buffer on an abortive close and the 503 never arrives
+// (readinessDrainBudget). Both bounds apply: readinessDrainLimit bytes, and the
+// smaller of readinessDrainBudget and whatever is left of rotationRefuseDeadline
+// — a silent, oversized or wedged client cannot hold the refusal past its
+// budget. Half-closing the write side first would add nothing: the response is
+// already complete (Content-Length: 0) and the graceful close comes from
+// consuming the inbound bytes, not from the order of the shutdown.
+func drainRefusedConn(conn net.Conn, refuseDeadline time.Time) {
+	if err := conn.SetReadDeadline(refusedDrainDeadline(time.Now(), refuseDeadline)); err != nil {
+		return
+	}
+	buf := make([]byte, 1024)
+	for drained := 0; drained < readinessDrainLimit; {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		drained += n
+	}
+}
+
+// refusedDrainDeadline clamps the drain window to what is left of the refusal
+// deadline. The drain may never extend a refusal past rotationRefuseDeadline,
+// and a refusal whose write already consumed that deadline gets no drain at
+// all: the read returns immediately instead of earning a second budget.
+func refusedDrainDeadline(now, refuseDeadline time.Time) time.Time {
+	if drainBy := now.Add(readinessDrainBudget); drainBy.Before(refuseDeadline) {
+		return drainBy
+	}
+	return refuseDeadline
 }
 
 // Close closes the wrapped listener.
