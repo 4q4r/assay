@@ -3,6 +3,7 @@ package geo
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -159,9 +160,11 @@ func (r *budgetRelay) handle(conn net.Conn) {
 
 // budgetLog is a mutex-guarded Progress capture, the internal-package twin of
 // unlock_test.go's syncLog (that one lives in package geo_test and cannot be
-// referenced here). ClassifyNode's budget watchdog returns while the abandoned
-// battery goroutine may still write progress lines, so a bare bytes.Buffer
-// written by the worker and read by the test is a data race under -race.
+// referenced here). ClassifyNode returns at the node budget while the
+// abandoned battery goroutine may still be writing its other progress lines,
+// so the sink is mutex-guarded and must be read through String(). The budget
+// line itself is written by the ClassifyNode watchdog before it returns, so
+// it is always present at the test's one-shot read.
 type budgetLog struct {
 	mu  sync.Mutex
 	buf strings.Builder
@@ -254,13 +257,60 @@ func TestClassifyNodeReturnsBoundedUnderBlackholedBatteryChannel(t *testing.T) {
 	case <-time.After(45 * time.Second):
 		t.Fatalf("ClassifyNode hung past the %s node budget — the merged batch lifecycle would stall on this node", classifyNodeBudget)
 	}
-	// The budget line is emitted by ClassifyNode's watchdog while the
-	// abandoned battery goroutine may still be writing other progress lines,
-	// so read through the mutex-guarded sink and wait for the line instead of
-	// racing one one-shot read against the worker.
-	require.Eventually(t, func() bool {
-		return strings.Contains(progress.String(),
-			"battery exceeded the 2s node budget — skipping (wedged channel; node stays unknown this wave)")
-	}, 10*time.Second, 10*time.Millisecond,
+	// The budget line is written by the ClassifyNode watchdog before it
+	// returns; the abandoned battery goroutine may still be writing its other
+	// progress lines, so read the mutex-guarded sink through String().
+	require.Contains(t, progress.String(),
+		"battery exceeded the 2s node budget — skipping (wedged channel; node stays unknown this wave)",
 		"the budget burn is a loud journal line, never a silent skip")
+}
+
+// TestBudgetLogSerializesConcurrentProgressWrites guards the mutex that makes
+// the guarded sink safe: two writers hammer Write with distinguishable lines
+// while the test goroutine keeps calling String(), the exact shape that raced
+// with the bare bytes.Buffer. The oracle is the race detector — without the
+// shared mutex this test fails under -race, exactly as
+// TestProgressWritesSerializeUnderConcurrency relies on it for its own
+// subject. The assertions cover only what that mutex guarantees: both writers'
+// payloads land and every Write call lands as one whole line.
+func TestBudgetLogSerializesConcurrentProgressWrites(t *testing.T) {
+	var log budgetLog
+	const iterations = 20000
+
+	var writers sync.WaitGroup
+	writers.Add(2)
+	for _, marker := range []string{"writer-a", "writer-b"} {
+		go func(marker string) {
+			defer writers.Done()
+			for i := 0; i < iterations; i++ {
+				_, _ = fmt.Fprintf(&log, "%s %05d\n", marker, i)
+			}
+		}(marker)
+	}
+
+	// Read for the whole writing phase: sampling after the writers finish
+	// would let a missing lock pass unnoticed.
+	stop := make(chan struct{})
+	readsDone := make(chan struct{})
+	go func() {
+		defer close(readsDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = log.String()
+			}
+		}
+	}()
+
+	writers.Wait()
+	close(stop)
+	<-readsDone
+
+	out := log.String()
+	require.Contains(t, out, "writer-a 00000\n")
+	require.Contains(t, out, "writer-b 00000\n")
+	require.Equal(t, 2*iterations, strings.Count(out, "\n"),
+		"each Write call lands as one whole line")
 }
