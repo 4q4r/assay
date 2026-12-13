@@ -458,10 +458,11 @@ func TestUpstreamReaderReleaseDoesNotBlockOnFullFreeList(t *testing.T) {
 // returned before the retry and which the loop's single supersession site
 // returns, and the fresh retry reader, which never got a pump of its own. Two
 // seeded readers make the accounting observable: the superseded one comes back
-// first, is then borrowed again by the retry tunnel, and returns a second time
-// when the failed reattach closes it, so a request that exits with two readers
-// seeded ends with both on the free list. Dropping the supersession release
-// leaves only one, because the superseded reader never returns.
+// first and stays on the list, the retry tunnel borrows the second seed, and
+// that seed returns when the failed reattach closes it, so a request that exits
+// with two readers seeded ends with both on the free list. Dropping the
+// supersession release leaves only one, because the superseded reader never
+// returns.
 func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 	saved := drainUpstreamReaders()
 	t.Cleanup(func() {
@@ -551,6 +552,11 @@ func TestUpstreamReaderReturnedOnEveryRelayExit(t *testing.T) {
 		upstream  func() *fakeUpstream
 		prepare   func(*proxyHarness)
 		committed bool
+		// rotationFailed marks the case whose flow reaches the `!ok` arm only
+		// after the relay writes the fallback-acquire failure into the tunnel;
+		// the case body reads that answer so the handler leaves the arm instead
+		// of parking in the write.
+		rotationFailed bool
 	}{
 		{
 			name:      "retry budget exhausted",
@@ -577,6 +583,7 @@ func TestUpstreamReaderReturnedOnEveryRelayExit(t *testing.T) {
 					return nil
 				}
 			},
+			rotationFailed: true,
 		},
 		{
 			name: "retry dial failed",
@@ -636,8 +643,83 @@ func TestUpstreamReaderReturnedOnEveryRelayExit(t *testing.T) {
 			returned := drainUpstreamReaders()
 			require.Len(t, returned, 1)
 			assert.Same(t, seed, returned[0], "the borrowed reader is the one that returns")
+
+			if tc.rotationFailed {
+				// The rotation failure falls back to a fresh acquisition, and the
+				// same injected override failure rejects that too, so the relay
+				// writes the 503 into the tunnel before it returns through the
+				// `!ok` arm. Reading the answer is what lets the handler leave the
+				// arm; the closed session is the evidence that it did.
+				require.NoError(t, harness.client.SetReadDeadline(time.Now().Add(2*time.Second)))
+				_, fallbackStatus := readResponseHeadOnly(t, harness.clientBR)
+				assert.Equal(t, http.StatusBadGateway, fallbackStatus)
+				body, readErr := io.ReadAll(harness.clientBR)
+				require.NoError(t, readErr, "the session ends after the failed fallback acquire")
+				assert.Equal(t, "rotation acquire failed\n", string(body))
+				assert.Contains(t, harness.logs.String(), "event=rotation_failed reason=rotate")
+				require.Eventually(t, func() bool {
+					active, _ := harness.server.sessions.Counts()
+					return active == 0
+				}, 2*time.Second, 5*time.Millisecond, "the session returns through the !ok arm")
+			}
 		})
 	}
+}
+
+// TestUpstreamReaderNotReleasedWhenClientPumpWins pins the negative side of the
+// guard: when the client pump ends the select, the upstream pump may still be
+// reading, so the borrowed reader must stay out of the free list for the rest of
+// the relay. Exactly one reader is seeded, so the check is identity, and an
+// unconditional release is caught here in a plain build: the reader would be
+// back on the free list before the first drain, and the buffered reader would be
+// shared with a pump still inside Read.
+func TestUpstreamReaderNotReleasedWhenClientPumpWins(t *testing.T) {
+	saved := drainUpstreamReaders()
+	t.Cleanup(func() {
+		_ = drainUpstreamReaders()
+		restoreUpstreamReaders(saved)
+	})
+	seed := bufio.NewReaderSize(parkedReader{}, proxyReadBuffer)
+	releaseUpstreamReader(seed)
+
+	tunnelClosed := make(chan struct{})
+	up := &fakeUpstream{}
+	up.tunnel = func(_ int, _ net.Conn, br *bufio.Reader, _ string) {
+		// Park the upstream pump in its first read and report the moment the
+		// relay closes the tunnel. That close is what wakes the pump's own
+		// Read; after it the pump has nothing left to do but return.
+		_, _ = br.Read(make([]byte, 1))
+		close(tunnelClosed)
+	}
+	harness := newProxyHarness(t, testProxyConfig(), nil, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// Closing the client is the only arm that can return first: the upstream
+	// pump is parked in src.Read with no bytes to hand over.
+	require.NoError(t, harness.client.Close())
+	<-tunnelClosed
+
+	// At the client arm the reader is still owned by the relay, so it must not
+	// be on the free list.
+	returned := drainUpstreamReaders()
+	assert.False(t, slices.Contains(returned, seed),
+		"the client arm must not release a reader its upstream pump may still read")
+	restoreUpstreamReaders(returned)
+
+	// The session ends only after the relay returns; the reader must still be
+	// absent once the handler is gone and the pump's read has been unblocked by
+	// the tunnel close above.
+	require.Eventually(t, func() bool {
+		active, _ := harness.server.sessions.Counts()
+		return active == 0
+	}, 2*time.Second, 5*time.Millisecond, "the session returns on the client arm")
+	returned = drainUpstreamReaders()
+	assert.False(t, slices.Contains(returned, seed),
+		"the reader stays out of the free list after the relay has returned")
+	restoreUpstreamReaders(returned)
 }
 
 // TestUpstreamReaderSupersededOnTunnelRetry pins both halves of the retry
@@ -645,8 +727,8 @@ func TestUpstreamReaderReturnedOnEveryRelayExit(t *testing.T) {
 // upstream pump returned before the retry — is on the free list and the retry
 // tunnel's own reader is not, and when the session ends that live reader returns
 // as well. Two seeded readers carry the identity check: the superseded one is
-// borrowed first, the retry tunnel borrows the second, so a bare count can never
-// pass for the wrong reader.
+// borrowed first and stays on the list, the retry tunnel borrows the second, so
+// a bare count can never pass for the wrong reader.
 func TestUpstreamReaderSupersededOnTunnelRetry(t *testing.T) {
 	saved := drainUpstreamReaders()
 	t.Cleanup(func() {

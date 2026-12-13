@@ -871,7 +871,7 @@ const proxyUpstreamReaderCapacity = 64
 // goroutine can read it again: synchronously wherever the CONNECT handshake was
 // the last read; in the opaque tunnel once the reader's upstream pump has
 // returned (the pump's own result is what the relay receives); and, for a retry
-// tunnel that fails before any pump is started on it, before that tunnel is
+// tunnel that fails before any pump is started on it, after that tunnel is
 // closed. A relay whose pump may still be reading (the 101 upgrade, the client
 // arm of the opaque relay) never releases it.
 var proxyUpstreamReaders = make(chan *bufio.Reader, proxyUpstreamReaderCapacity)
