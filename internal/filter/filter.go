@@ -1,6 +1,8 @@
 // Package filter applies the ingest security filter (DESIGN.md §4 step 3):
 // keep security=reality|tls only, drop allowInsecure/insecure variants, drop
-// private/loopback hosts, dedupe by identity key, and cap per-source output.
+// private/loopback hosts, refuse public plaintext VLESS/Trojan outright
+// (Xray-core v26.7.11+ ingest parity — see plaintext.go), dedupe by identity
+// key, and cap per-source output.
 package filter
 
 import (
@@ -28,8 +30,8 @@ type Dropped struct {
 	Key    string
 	Host   string
 	Reason string
-	// Class is the machine-readable drop class for drops that are not a
-	// policy rule ("" = a policy rule). Today only ClassUnrenderable.
+	// Class is the machine-readable drop class ("" = a policy rule without
+	// one). Today: ClassUnrenderable and ClassPublicPlaintext.
 	Class string
 	// Detail is the check's own reason class: for ClassUnrenderable, the
 	// renderer's refusal class (the per-reason breakdown).
@@ -124,8 +126,8 @@ func Run(nodes []*model.Node, opts ...Option) ([]*model.Node, []Dropped) {
 	seen := make(map[string]bool, len(nodes))
 	perSource := make(map[string]int)
 	for _, n := range nodes {
-		if reason := reject(n, o); reason != "" {
-			dropped = append(dropped, Dropped{Key: n.Key, Host: n.Host, Reason: reason})
+		if reason, class := reject(n, o); reason != "" {
+			dropped = append(dropped, Dropped{Key: n.Key, Host: n.Host, Reason: reason, Class: class})
 			continue
 		}
 		if seen[n.Key] {
@@ -164,33 +166,36 @@ func Run(nodes []*model.Node, opts ...Option) ([]*model.Node, []Dropped) {
 	return kept, dropped
 }
 
-func reject(n *model.Node, o Options) string {
+func reject(n *model.Node, o Options) (string, string) {
 	allowed := o.AllowedProtocols
 	if allowed == nil {
 		allowed = defaultProtocols
 	}
 	if !allowed[n.Scheme] {
-		return fmt.Sprintf("scheme %q not in the [filter].protocols allowlist", n.Scheme)
+		return fmt.Sprintf("scheme %q not in the [filter].protocols allowlist", n.Scheme), ""
 	}
 	if n.Host == "" {
-		return "empty host"
+		return "empty host", ""
 	}
 	if n.Port <= 0 || n.Port > 65535 {
-		return fmt.Sprintf("invalid port %d", n.Port)
+		return fmt.Sprintf("invalid port %d", n.Port), ""
 	}
 	switch n.Security {
 	case "reality", "tls":
 	default:
-		return fmt.Sprintf("no reality/tls security (security=%q)", n.Security)
+		if reason := publicPlaintextRefusal(n); reason != "" {
+			return reason, ClassPublicPlaintext
+		}
+		return fmt.Sprintf("no reality/tls security (security=%q)", n.Security), ""
 	}
 	if !o.AllowInsecure && insecure(n.Params) {
 		return "insecure TLS allowed (allowInsecure/insecure=1|true) — " +
-			"rejected by ingest hygiene ([filter].allow_insecure=false)"
+			"rejected by ingest hygiene ([filter].allow_insecure=false)", ""
 	}
 	if parse.IsPrivateHost(n.Host) {
-		return fmt.Sprintf("private/loopback host %q", n.Host)
+		return fmt.Sprintf("private/loopback host %q", n.Host), ""
 	}
-	return ""
+	return "", ""
 }
 
 func insecure(params map[string]string) bool {

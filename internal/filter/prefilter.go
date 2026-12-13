@@ -6,7 +6,11 @@
 // dedup) exactly, so a pre-rejected line is a line the filter stage would
 // have dropped with the same class, and a kept line is one the filter stage
 // still sees (private hosts, vmess payloads, per-source caps and the scheme
-// allowlist attribution stay where they were).
+// allowlist attribution stay where they were). One class attribution is
+// necessarily coarser here: the public-plaintext rule (plaintext.go) needs
+// the parsed host, so a public plaintext line is pre-rejected as
+// no-tls-security while the filter stage, were it to see the node, would
+// class it public-plaintext. Both reject it; only the report bucket differs.
 
 package filter
 
