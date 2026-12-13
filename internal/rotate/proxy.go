@@ -867,10 +867,13 @@ const proxyUpstreamReaderCapacity = 64
 // forwarded request opens a fresh tunnel and reads its CONNECT answer through a
 // reader that then carries the whole response, so the 16 KiB buffer is per
 // request, not per session. Borrowing keeps it off the per-request allocation
-// path. The tunnel that owns a borrow releases it only at the point where no
+// path. The tunnel that owns a borrow releases it only at a point where no
 // goroutine can read it again: synchronously wherever the CONNECT handshake was
-// the last read, and in the opaque tunnel once its upstream pump has returned. A
-// relay whose pump may still be reading (the 101 upgrade) never releases it.
+// the last read; in the opaque tunnel once the reader's upstream pump has
+// returned (the pump's own result is what the relay receives); and, for a retry
+// tunnel that fails before any pump is started on it, before that tunnel is
+// closed. A relay whose pump may still be reading (the 101 upgrade, the client
+// arm of the opaque relay) never releases it.
 var proxyUpstreamReaders = make(chan *bufio.Reader, proxyUpstreamReaderCapacity)
 
 // upstreamReader borrows the buffered reader for one upstream tunnel and points
@@ -1885,6 +1888,13 @@ func (s *Server) relayTunnel(
 		if old := relay.detach(); old != nil {
 			_ = old.Close()
 		}
+		// A result from the upstream pump proves that pump returned; the reader
+		// goes back to the free list here, once, so every exit below is covered:
+		// the committed short-circuit, the retry gate (budget or deadline), a
+		// failed rotation, a failed retry dial and a failed reattach. Nothing
+		// below dereferences upstreamBR before it is reassigned to freshBR, and
+		// the client arm releases nothing because its pump may still be running.
+		releaseSupersededReader(first, upstreamBR)
 		if first.fromClient || state.isCommitted() {
 			return
 		}
@@ -1923,10 +1933,8 @@ func (s *Server) relayTunnel(
 			releaseUpstreamReader(freshBR)
 			return
 		}
-		// The loop only proceeds on the upstream pump's own result, so the pump
-		// that read the previous reader has already returned; the fresh tunnel
-		// owns freshBR from here.
-		releaseUpstreamReader(upstreamBR)
+		// The superseded reader was already released above, on the arm that
+		// proved its pump returned; the fresh tunnel owns freshBR from here.
 		upstreamBR = freshBR
 		if !clientRunning {
 			clientDone = make(chan tunnelResult, 1)
@@ -1936,6 +1944,18 @@ func (s *Server) relayTunnel(
 			}()
 			clientRunning = true
 		}
+	}
+}
+
+// releaseSupersededReader returns the reader of an upstream pump that has
+// provably returned to the free list. Only the upstream arm carries that proof:
+// the pump goroutine sends pumpUpstreamToClient's own return value, and
+// pumpClientToRelay has exactly two returns, both with fromClient=true, so a
+// fromClient=false result can only be that send. On the client arm the upstream
+// pump may still be reading, so that arm releases nothing.
+func releaseSupersededReader(first tunnelResult, reader *bufio.Reader) {
+	if !first.fromClient {
+		releaseUpstreamReader(reader)
 	}
 }
 
