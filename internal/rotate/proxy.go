@@ -579,7 +579,13 @@ func (s *Server) forwardPlain(
 			return false, nil
 		}
 
-		trigger := s.firstTrigger(s.responseFacts(outcome, sessionStart, requestNumber))
+		var trigger *Trigger
+		if len(s.triggers) > 0 {
+			// Facts exist only to feed trigger evaluation. With no compiled
+			// triggers nothing can consume them, and building them costs a
+			// header map plus a cookie parse per response.
+			trigger = s.firstTrigger(s.responseFacts(outcome, sessionStart, requestNumber))
+		}
 		if trigger != nil && s.silentSwapEffective(trigger) &&
 			canReplay(replayDecision{
 				SilentSwap:   true,
@@ -632,7 +638,7 @@ func (s *Server) finishPlain(
 		releaseUpstreamReader(outcome.upstreamBR)
 		return false, deliverErr
 	}
-	if trigger == nil {
+	if trigger == nil && len(s.triggers) > 0 {
 		completion := s.responseFacts(outcome, sessionStart, requestNumber)
 		completion.Total = s.clock.Now().Sub(outcome.start)
 		if fired := s.firstTrigger(completion); fired != nil {
