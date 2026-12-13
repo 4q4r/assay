@@ -93,3 +93,36 @@ func TestReadClientQueueOverflowDropsNewest(t *testing.T) {
 		t.Fatal("readClient must return once its context is cancelled")
 	}
 }
+
+// TestDatagramQueueByteCeilingRejects pins the byte half of §15.8.6 at its
+// exact border: the queue holds all 256 KiB in 219 datagrams — below the 256
+// count ceiling — and a datagram that would push the total one byte past the
+// byte ceiling is rejected, so the count ceiling cannot be the explanation.
+// The exact fit is accepted and one pop reopens exactly the freed room, so an
+// off-by-one in either direction dies here too.
+func TestDatagramQueueByteCeilingRejects(t *testing.T) {
+	queue := newDatagramQueue()
+	full := bytes.Repeat([]byte{0x01}, 1200)
+
+	// 218 × 1200 B = 261 600 B; one 544 B datagram reaches 262 144 B exactly.
+	for range queueMaxBytes / 1200 {
+		require.True(t, queue.push(full), "the fill stays under the byte ceiling")
+	}
+	exact := queueMaxBytes - queue.bytes
+	require.Positive(t, exact)
+	require.True(t, queue.push(bytes.Repeat([]byte{0x02}, exact)),
+		"a datagram that fits exactly is accepted")
+	require.Equal(t, queueMaxBytes, queue.bytes, "the queue is exactly at the byte ceiling")
+
+	live := len(queue.items) - queue.head
+	require.Less(t, live, queueMaxDatagrams, "the count ceiling is not the bind here")
+	require.False(t, queue.push([]byte{0x03}),
+		"one byte past the byte ceiling must be rejected")
+	assert.Equal(t, queueMaxBytes, queue.bytes, "a rejected push never charges the accounting")
+
+	payload, ok := queue.pop(context.Background())
+	require.True(t, ok)
+	require.Len(t, payload, 1200)
+	require.True(t, queue.push([]byte{0x04}), "one pop reopens room for the next datagram")
+	assert.Equal(t, queueMaxBytes-1200+1, queue.bytes, "the accounting follows the pop and push")
+}
