@@ -392,22 +392,52 @@ func writeHead(w io.Writer, head *Head) error {
 	if head == nil {
 		return nil
 	}
-	size := len(head.Line) + len("\r\n") + len("\r\n")
-	for _, field := range head.Fields {
-		size += len(field.Name) + len(": ") + len(field.Value) + len("\r\n")
-	}
-	out := make([]byte, 0, size)
+	out := make([]byte, 0, len(head.Line)+len("\r\n")+fieldsSize(head.Fields)+len("\r\n"))
 	out = append(out, head.Line...)
 	out = append(out, "\r\n"...)
-	for _, field := range head.Fields {
+	out = appendHeadFields(out, head.Fields)
+	out = append(out, "\r\n"...)
+	_, err := w.Write(out)
+	return err
+}
+
+// writeForwardedHead emits a forwarded request head whose start line is still
+// three tokens. Building the bytes from parts keeps the forwarded path free of
+// a per-request Head and of the concatenated start-line string, while emitting
+// exactly what writeHead emits for the equivalent Head.
+func writeForwardedHead(w io.Writer, method, target, version string, fields []HeaderField) error {
+	lineSize := len(method) + len(target) + len(version) + len(" ") + len(" ")
+	out := make([]byte, 0, lineSize+len("\r\n")+fieldsSize(fields)+len("\r\n"))
+	out = append(out, method...)
+	out = append(out, ' ')
+	out = append(out, target...)
+	out = append(out, ' ')
+	out = append(out, version...)
+	out = append(out, "\r\n"...)
+	out = appendHeadFields(out, fields)
+	out = append(out, "\r\n"...)
+	_, err := w.Write(out)
+	return err
+}
+
+// fieldsSize returns the serialized size of every field line.
+func fieldsSize(fields []HeaderField) int {
+	size := 0
+	for _, field := range fields {
+		size += len(field.Name) + len(": ") + len(field.Value) + len("\r\n")
+	}
+	return size
+}
+
+// appendHeadFields appends every field line in arrival order and casing.
+func appendHeadFields(out []byte, fields []HeaderField) []byte {
+	for _, field := range fields {
 		out = append(out, field.Name...)
 		out = append(out, ": "...)
 		out = append(out, field.Value...)
 		out = append(out, "\r\n"...)
 	}
-	out = append(out, "\r\n"...)
-	_, err := w.Write(out)
-	return err
+	return out
 }
 
 // hopByHopNames is the fixed hop-by-hop set (§15.4).
@@ -571,7 +601,8 @@ func responseFraming(head *Head, status int, requestMethod string) (bodyFraming,
 		return bodyFraming{mode: framingChunked}, nil
 	}
 	var contentLengthScratch [4]string
-	if contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length"); len(contentLengths) > 0 {
+	contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length")
+	if len(contentLengths) > 0 {
 		length, err := commonContentLength(contentLengths)
 		if err != nil {
 			return bodyFraming{}, err

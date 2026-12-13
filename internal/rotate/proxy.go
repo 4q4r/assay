@@ -505,11 +505,11 @@ func (s *Server) handleRequest(
 		slotPtr, sessionStart, requestNumber, handle)
 }
 
-// buildForwardedHead strips hop-by-hop fields and, only when the client asked
-// for an upgrade with the Connection: upgrade token (RFC 9110 §7.8), restores
-// exactly one Upgrade field plus a synthesized Connection: Upgrade (§7.1,
-// R41). A bare Upgrade field without the token stays stripped entirely.
-func buildForwardedHead(method, target, version string, fields []HeaderField) *Head {
+// forwardedFields strips hop-by-hop fields and, only when the client asked for
+// an upgrade with the Connection: upgrade token (RFC 9110 §7.8), restores
+// exactly one Upgrade field plus a synthesized Connection: Upgrade (§7.1, R41).
+// A bare Upgrade field without the token stays stripped entirely.
+func forwardedFields(fields []HeaderField) []HeaderField {
 	forwarded := stripHopByHop(fields)
 	upgrade, hasUpgrade := firstFieldValue(fields, "Upgrade")
 	if hasUpgrade && upgrade != "" && headHasToken(fields, "Connection", "upgrade") {
@@ -518,7 +518,14 @@ func buildForwardedHead(method, target, version string, fields []HeaderField) *H
 			HeaderField{Name: "Connection", Value: "Upgrade"},
 		)
 	}
-	return &Head{Line: method + " " + target + " " + version, Fields: forwarded}
+	return forwarded
+}
+
+// buildForwardedHead keeps the Head-shaped view the MITM path consumes; the
+// plain path calls forwardedFields and writeForwardedHead directly, so a plain
+// request allocates no Head and no start-line string.
+func buildForwardedHead(method, target, version string, fields []HeaderField) *Head {
+	return &Head{Line: method + " " + target + " " + version, Fields: forwardedFields(fields)}
 }
 
 // attemptOutcome is one received final response and the tunnel it arrived on.
@@ -556,14 +563,14 @@ func (s *Server) forwardPlain(
 	bodyBuffer := newReplayBuffer(clampBytes(s.cfg.MaxReplayBody.Bytes))
 	bodySent := false
 	expectContinue := !bodyless && headHasToken(head.Fields, "Expect", "100-continue")
-	forwardedHead := buildForwardedHead(method, originTarget, version, head.Fields)
+	forwarded := forwardedFields(head.Fields)
 
 	var pending *establishedTunnel
 	for {
 		if !s.ensureSlot(ctx, client, slotPtr) {
 			return false, nil
 		}
-		outcome, attemptErr := s.runAttempt(ctx, client, clientBR, forwardedHead, method, hostport,
+		outcome, attemptErr := s.runAttempt(ctx, client, clientBR, forwarded, method, originTarget, version, hostport,
 			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer, pending, handle)
 		if attemptErr != nil {
 			return false, attemptErr
@@ -677,8 +684,8 @@ func (s *Server) runAttempt(
 	ctx context.Context,
 	client net.Conn,
 	clientBR *bufio.Reader,
-	forwarded *Head,
-	method, hostport string,
+	forwarded []HeaderField,
+	method, target, version, hostport string,
 	slot *Slot,
 	framing bodyFraming,
 	expectContinue bool,
@@ -692,7 +699,7 @@ func (s *Server) runAttempt(
 		return nil, err
 	}
 	attemptStart := s.clock.Now()
-	if writeErr := writeHead(upstream, forwarded); writeErr != nil {
+	if writeErr := writeForwardedHead(upstream, method, target, version, forwarded); writeErr != nil {
 		_ = upstream.Close()
 		releaseUpstreamReader(upstreamBR)
 		s.logTransportError(hostport)
