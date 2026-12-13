@@ -54,9 +54,12 @@ func BenchmarkOpenTunnel(b *testing.B) {
 // additional loopback hop in front of the origin: the client CONNECTs to a
 // relay that dials the origin and pipes bytes, which is the shape production
 // pays when the proxy dials the in-rot inbound. The fixture parses only the
-// CONNECT line and copies bytes (no TLS, no protocol work), so the measured
-// delta is a lower bound for the in-rot hop; the real core's own share cannot
-// be separated without running xray itself.
+// CONNECT line and copies bytes (no TLS, no protocol work), but it also pays a
+// per-op client dial and close that BenchmarkHTTPProxy does not reuse away, and
+// its measured total exceeds the whole proxy path (295us vs 201us at 2B). Its
+// delta over the floor therefore bounds the hop's order of magnitude; it is not
+// an additive term that can be subtracted from the proxy's residual, and the
+// real core's own share cannot be separated without running xray itself.
 func BenchmarkDirectTunnelHTTPViaInRot(b *testing.B) {
 	for _, size := range []struct {
 		name string
