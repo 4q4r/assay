@@ -213,7 +213,9 @@ func (s *Server) safeServe(serve func()) {
 // ServeHTTP runs one client session on callers that own the connection
 // directly (tests, embedding). Serve registers its sessions before spawning and
 // calls serveSession itself, so Drain covers every accepted connection; both
-// entry points share the same body.
+// entry points share the same body. Drain's precondition therefore binds this
+// entry point too: a caller that registers concurrently must not call Drain.
+// Production has no such caller — tests only.
 func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 	handle := s.sessions.register(conn)
 	defer s.sessions.unregister(handle)

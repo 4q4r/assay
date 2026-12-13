@@ -81,11 +81,14 @@ func (r *sessionRegistry) unregister(handle *sessionHandle) {
 }
 
 // drain waits until every registered session has finished. It is safe only
-// after the accept loop returned (the registry's sole producer), which the
-// caller enforces by closing the listener first. When ctx expires, drain
-// closes the connections of the sessions still registered — a handler blocked
-// on a read unblocks — and reports the expiry; the supervisor treats that as
-// the bounded stop and proceeds.
+// after the accept loop returned AND no ServeHTTP caller can register: Serve is
+// not the registry's sole producer (ServeHTTP feeds it too), so the
+// precondition binds both entry points — an embedder that registers a session
+// concurrently must never call Drain. The supervisor enforces the Serve half by
+// closing the listener and awaiting Serve first. When ctx expires, drain closes
+// the connections of the sessions still registered — a handler blocked on a
+// read unblocks — and reports the expiry; the supervisor treats that as the
+// bounded stop and proceeds.
 func (r *sessionRegistry) drain(ctx context.Context) error {
 	for {
 		r.mu.Lock()

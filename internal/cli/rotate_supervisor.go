@@ -355,10 +355,17 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 
 // startReadinessPoll launches the single health poller behind the cached
 // readiness snapshot (design §12.1 step 2). Accept never calls the gate: a slow
-// health round trip can only delay the snapshot, never a client. The window is
-// one pollTimeout plus one interval; a stale-healthy handoff is accepted by
-// design §12.1.4 — that session then fails exactly as any core outage does
-// today, while a stale-unready window merely answers 503 for at most one cycle.
+// health round trip can only delay the snapshot, never a client, where a
+// synchronous gate would hold every connection in the backlog behind it. The
+// price is a deliberate, justified deviation from the strict reading of design
+// §12.1 step 4 ("new connections get 503 until healthy"): the snapshot can stay
+// healthy for up to readinessPollTimeout (10s) + readinessPollInterval (1s)
+// after the core dies, and a client accepted inside that window is admitted
+// instead of refused — it takes a slot and fails at the upstream dial with 502,
+// where the strict reading promises 503 + Retry-After: 1. Usually sub-second,
+// because a dead core fails the health dial fast (Healthy dials the core's
+// SOCKS port) and only a HUNG core costs the full timeout. A stale-unready
+// window merely answers 503 for at most one cycle.
 func (s *rotationSupervisor) startReadinessPoll() {
 	done := make(chan struct{})
 	s.readyDone = done
@@ -472,6 +479,8 @@ func (s *rotationSupervisor) stop() {
 	if s.acceptCancel != nil {
 		s.acceptCancel()
 	}
+	// Drain (step 4) is safe only if this wait saw the accept loop return; on a
+	// timeout the loop could still register past it (theoretical: Close unblocks Accept).
 	s.waitDone(s.serveDone, grace, "TCP accept loop")
 	// 2. Close the control socket and unlink it.
 	if s.control != nil {
@@ -493,6 +502,13 @@ func (s *rotationSupervisor) stop() {
 		}
 		cancel()
 	}
+	// A forced abort is preferred to blocking shutdown, at a documented price: a
+	// session still unwinding its defers when the drain expires can call
+	// Engine.Release after Engine.Run returned (step 6), so its return deadline
+	// reaches the debounced writer with no flusher left and is lost from
+	// return-state.json. No panic and no deadlock either way — the slot pool is
+	// buffered to its slot count, the dirty signal is a non-blocking cap-1 send,
+	// and the probe queue is never closed — only that one write is missing.
 	// 5. The root context now ends: the readiness poller and anything else
 	// still observing it stop.
 	if s.rootCancel != nil {
@@ -582,6 +598,10 @@ func (l *readinessListener) Accept() (net.Conn, error) {
 		if l.ready.Load() {
 			return conn, nil
 		}
+		// Untracked by design and needs no join: refuse is self-terminating at
+		// rotationRefuseDeadline (2s), it never touches the listener, and the
+		// listener is loopback-only by default (rotate.bind 127.0.0.1) — a wider
+		// bind needs allow_non_loopback plus credentials.
 		go l.refuse(conn)
 	}
 }
