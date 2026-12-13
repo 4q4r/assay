@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -132,6 +131,11 @@ type watchDeps struct {
 	// seam the signals use. Nil on every other path — nil keeps the select
 	// case inert (linux behavior byte-identical).
 	serviceHooks *serviceWiring
+	// startRotation builds and starts the rotation supervisor (design §12.1).
+	// Production is defaultStartRotation; tests inject a recorder so the daemon
+	// lifecycle is asserted without a real engine, listener or socket. Nil on
+	// the zero deps falls back to the production starter.
+	startRotation func(cfg *config.Config, gate rotationCoreGate, out io.Writer) (rotationHandle, error)
 }
 
 func defaultWatchDeps() watchDeps {
@@ -152,9 +156,53 @@ func defaultWatchDeps() watchDeps {
 		sdNotify: func(out io.Writer) func() {
 			return sdnotify.Watch(context.Background(), out)
 		},
-		selfWatch: productionSelfWatch,
-		selfExit:  os.Exit,
+		selfWatch:     productionSelfWatch,
+		selfExit:      os.Exit,
+		startRotation: defaultStartRotation,
 	}
+}
+
+// rotationRunner pairs the supervisor handle with a once-only stop latch: the
+// early-return defer and the graceful path share one Stop, and a disabled
+// config carries a nil runner whose stop is inert.
+type rotationRunner struct {
+	handle rotationHandle
+	once   sync.Once
+}
+
+// stop stops the supervisor exactly once. A nil runner (rotation disabled) and
+// a nil handle are both inert.
+func (r *rotationRunner) stop() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() {
+		if r.handle != nil {
+			r.handle.Stop()
+		}
+	})
+}
+
+// startRotationForWatch starts the rotation supervisor when [rotate].enabled.
+// It runs after the core manager's bootstrap phase: the readiness gate polls
+// the core and the engine intersects its ring with the running core's live
+// outbound tags. A start failure is FATAL — an operator who enabled rotation
+// must never get a silently unrotated proxy path.
+func startRotationForWatch(
+	cfg *config.Config, deps watchDeps, gate rotationCoreGate, out io.Writer,
+) (*rotationRunner, error) {
+	if !cfg.Rotate.Enabled {
+		return nil, nil //nolint:nilnil // "rotation disabled" is the nil runner, not an error.
+	}
+	starter := deps.startRotation
+	if starter == nil {
+		starter = defaultStartRotation
+	}
+	handle, err := starter(cfg, gate, out)
+	if err != nil {
+		return nil, fmt.Errorf("watch: rotation supervisor: %w", err)
+	}
+	return &rotationRunner{handle: handle}, nil
 }
 
 // The self-watchdog transport pacing constants (code-owned, not knobs — the
@@ -472,14 +520,6 @@ func resolveWatchExecutable() (string, string, string, error) {
 // the SIGTERM shutdown (A2: a daemon restart never leaves the core dead —
 // the pidfile lets the next daemon adopt it).
 func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
-	// Rotation is config-complete but the supervisor is not wired yet
-	// (implementation task 12). Fail loud before any dependency is touched
-	// rather than silently running without the proxy the operator enabled.
-	if cfg.Rotate.Enabled {
-		return errors.New("rotate.enabled = true: the rotation supervisor is not wired in this build " +
-			"(implementation task 12)")
-	}
-
 	// The daemon's lifetime channel: the crash supervisor and the scheduler
 	// both watch it; SIGTERM closes it after the current stage finishes.
 	stop := make(chan struct{})
@@ -510,6 +550,18 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 	// daemon's stop channel; the child itself is stopped only by the
 	// explicit Stop on the shutdown path below.
 	mgr.Supervise(stop)
+
+	// The rotation supervisor (design §12.1) starts here — after the core
+	// manager's bootstrap phase, because the readiness gate polls the core and
+	// the engine intersects its ring with the running core's live outbound
+	// tags. Every early return below (exe resolution, service wiring) unwinds
+	// it; finishGraceful stops it BEFORE the core and this defer is the
+	// once-guarded backstop.
+	rotation, err := startRotationForWatch(cfg, deps, mgr, out)
+	if err != nil {
+		return err
+	}
+	defer rotation.stop()
 
 	stopSdNotify := deps.sdNotify(out)
 	defer stopSdNotify()
@@ -679,13 +731,16 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 	// finishGraceful is the shared shutdown sequence (§2.2.3 — ONE seam,
 	// three feeds land here with the same unwinding): reason line →
 	// requestStop → armed second-signal force exit (P3-11) → scheduler
-	// unwind → explicit core stop → clean shutdown.
+	// unwind → rotation supervisor stop → explicit core stop → clean
+	// shutdown. Rotation stops BEFORE the core: its slots pin balancers in
+	// the running core and its engine flush writes return-state.json.
 	finishGraceful := func(reason string) error {
 		outln(out, reason)
 		requestStop()
 		releaseForceExit := armSecondSignalForceExit(out, deps.signals, deps.selfExit)
 		defer releaseForceExit()
 		<-schedDone
+		rotation.stop()
 		stopCore()
 		outln(out, "watch: clean shutdown")
 		return nil

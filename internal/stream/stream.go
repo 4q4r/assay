@@ -113,6 +113,13 @@ type Config struct {
 	// Now is the wave clock threaded into BuildRecord (the same value the
 	// probe engine uses); zero = time.Now().UTC().
 	Now time.Time
+	// OnApply is the successful-apply hook (design §13.3/§18.5): it receives
+	// the pool tag set the running core now holds — keyed by tag, a fresh copy
+	// — after every successful apply cycle, including a cycle whose delta is
+	// empty. The rotation engine reconciles its ring from it and closes the
+	// QUIC flows pinned to removed tags. A nil hook is inert; the callback runs
+	// on the applier goroutine and must not block.
+	OnApply func(applied map[string]bool)
 }
 
 // eventKind is the applier queue vocabulary. evBarrier exists only for the

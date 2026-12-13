@@ -117,10 +117,30 @@ func (s *Session) applyCycle() error {
 			s.printf("WARNING: streaming: clearing the core-unpersisted marker failed: %v (the next activation reconciles)", err)
 		}
 	}
+	// The rotation hook runs only after the transaction is durable: live.json,
+	// selection.json and the core already agree on this tag set (design §18.5).
+	s.notifyApply(desiredPool)
 	s.added += len(plan.add)
 	s.removed += len(plan.remove)
 	s.cycles++
 	return nil
+}
+
+// notifyApply is the optional successful-apply hook (design §13.3/§18.5): it
+// hands the rotation engine the pool tag set the running core now holds. A nil
+// hook is inert — the dependency is optional by construction — and a drained
+// pool arrives as an empty (never nil) set so "nothing live" stays
+// distinguishable from "no hook installed".
+func (s *Session) notifyApply(desired map[string]map[string]any) {
+	hook := s.cfg.OnApply
+	if hook == nil {
+		return
+	}
+	applied := make(map[string]bool, len(desired))
+	for tag := range desired {
+		applied[tag] = true
+	}
+	hook(applied)
 }
 
 // runningTags reads lso and keeps the pool outbound tags (the only tags this

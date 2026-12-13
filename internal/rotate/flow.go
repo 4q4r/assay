@@ -53,6 +53,26 @@ func newFlowSet(engine *Engine, maxFlows int, logs io.Writer) *flowSet {
 	}
 }
 
+// FlowRegistry is the CONNECT-UDP flow surface the daemon's supervisor owns:
+// the QUIC listener's flow starter plus the rotate/shutdown/node-removal
+// fan-outs (design §15.8.4). The concrete registry stays package-private so the
+// engine remains the only slot owner; the daemon holds the narrow surface.
+type FlowRegistry interface {
+	quic.FlowStarter
+	Count() int
+	CloseAll(reason string)
+	CloseRemoved(liveTags []string)
+}
+
+// NewFlowRegistry builds the rotation-side flow registry the QUIC listener and
+// the daemon's pipeline hooks share. maxFlows is the validated
+// [rotate.quic].max_flows ceiling.
+//
+//nolint:ireturn // the daemon consumes the narrow surface; the registry stays package-private.
+func NewFlowRegistry(engine *Engine, maxFlows int, logs io.Writer) FlowRegistry {
+	return newFlowSet(engine, maxFlows, logs)
+}
+
 // StartFlow reserves one capacity unit, acquires exactly one rotation slot and
 // registers the flow. A pending reservation counts against max_flows, so a
 // second request is refused immediately while the first is still establishing
