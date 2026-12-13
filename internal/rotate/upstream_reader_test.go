@@ -311,10 +311,11 @@ func TestUpstreamReaderConcurrentTunnelsStayIsolated(t *testing.T) {
 
 	newSession := func() (net.Conn, *bufio.Reader) {
 		serverConn, clientConn := net.Pipe()
-		go server.ServeHTTP(context.Background(), serverConn)
+		handlerDone := startProxyHandler(server, serverConn)
 		t.Cleanup(func() {
 			_ = clientConn.Close()
 			_ = serverConn.Close()
+			joinProxyHandler(t, handlerDone)
 		})
 		return clientConn, bufio.NewReader(clientConn)
 	}
