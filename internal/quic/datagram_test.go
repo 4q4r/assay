@@ -391,6 +391,91 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	}
 }
 
+// TestCapsuleFallbackIntegrityUnderBurst pins the capsule half of the §15.8.6
+// ownership contract. With HTTP Datagrams not negotiated, newClientIO selects
+// capsuleStreamIO: a burst exercises the shared encode scratch on the
+// relay→client path and the bounded client→relay queue at the same time, and
+// every delivered datagram must stay byte-exact in both directions. It is the
+// fallback twin of TestDatagramIntegrityUnderScratchReuse, which covers only
+// the HTTP-datagram media.
+func TestCapsuleFallbackIntegrityUnderBurst(t *testing.T) {
+	const (
+		maxUDPPayload = 1200
+		// clientBurst outruns the fake relay's 16-datagram buffer, so the
+		// excess waits in the bounded queue while sendRelay is blocked.
+		clientBurst = 24
+		relayBurst  = 20
+	)
+
+	relay := newFakeRelay()
+	server, flows := startDatagramServer(t, &fakeDialer{relay: relay}, maxUDPPayload, nil)
+	client, response := dialTestStreamWith(t, listenAddr(server), http.MethodConnect, "connect-udp",
+		"/udp/echo.test/7000/", nil, false)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, "?1", response.Header.Get(http3.CapsuleProtocolHeader),
+		"the fallback negotiates the Capsule Protocol")
+	require.Eventually(t, func() bool { return flows.count() == 1 }, time.Second, 10*time.Millisecond)
+	defer func() { _ = client.stream.Close() }()
+
+	// Each payload names its own sequence and is otherwise sequence-derived,
+	// so corruption is detectable independently of delivery order.
+	seqPayload := func(seq, size int) []byte {
+		payload := make([]byte, size)
+		binary.BigEndian.PutUint16(payload, uint16(seq))
+		for i := 2; i < len(payload); i++ {
+			payload[i] = byte(seq*31 + i)
+		}
+		return payload
+	}
+
+	// client → relay: write the whole burst before reading any of it, so the
+	// queue holds the frames the blocked relay has not accepted yet.
+	for seq := range clientBurst {
+		wire := encodeDatagramPayload(nil, seqPayload(seq, 512))
+		require.NoError(t, http3.WriteCapsule(capsuleWriter{w: client.stream}, datagramCapsuleType, wire))
+	}
+	for seq := range clientBurst {
+		select {
+		case got := <-relay.sent:
+			require.Equal(t, seqPayload(seq, 512), got, "capsule datagram %d must arrive byte-exact", seq)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("capsule datagram %d never reached the relay", seq)
+		}
+	}
+	require.Eventually(t, func() bool { return server.Stats().DatagramsIn == clientBurst },
+		3*time.Second, 10*time.Millisecond, "every capsule is relayed exactly once")
+
+	// relay → client: write the burst through the per-flow scratch before the
+	// client reads any capsule; a retained scratch would deliver an earlier
+	// frame's bytes.
+	relayPayload := func(index int) []byte {
+		size := 8 + (index*97)%(maxUDPPayload-7)
+		if index == 1 {
+			size = maxUDPPayload
+		}
+		payload := make([]byte, size)
+		binary.BigEndian.PutUint32(payload, uint32(index))
+		for i := 4; i < len(payload); i++ {
+			payload[i] = byte(index*17 + i)
+		}
+		return payload
+	}
+	for index := range relayBurst {
+		relay.recv <- relayPayload(index)
+	}
+	parser := http3.NewCapsuleParser(response.Body)
+	for index := range relayBurst {
+		contents := readCapsuleWithTimeout(t, parser, 3*time.Second)
+		contextID, n, err := quicvarint.Parse(contents)
+		require.NoError(t, err)
+		assert.EqualValues(t, 0, contextID)
+		assert.Equal(t, relayPayload(index), contents[n:],
+			"reusing the capsule scratch must not corrupt datagram %d", index)
+	}
+	require.Eventually(t, func() bool { return server.Stats().DatagramsOut == relayBurst },
+		3*time.Second, 10*time.Millisecond, "every capsule reaches the client exactly once")
+}
+
 // FuzzDatagramBounds pins the codec contract: arbitrary bytes never panic, a
 // decoded payload is always bounded by the configured cap, and a malformed
 // Context ID is rejected instead of guessed.
