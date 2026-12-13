@@ -88,6 +88,19 @@ func transportVariants() []variant {
 	}
 }
 
+// variantHost is the endpoint a variant renders. xray v26.7.11+ refuses an
+// unencrypted VLESS/Trojan outbound to a public address ("vless without TLS
+// or other encryption is prohibited unless the server address is a private IP
+// or domain"; infra/conf/xray.go requiresTransportSecurity). kcp-plain is the
+// only variant without TLS, so it renders a loopback endpoint: the plaintext
+// path stays covered and the golden stays loadable by the real binary.
+func variantHost(v variant, fallback string) string {
+	if v.params["security"] == "none" {
+		return "127.0.0.1"
+	}
+	return fallback
+}
+
 // TestTransportGoldenVariants materializes (first run) and byte-pins one
 // golden render per transport; unexpected diffs are failures (regression
 // contract, same as golden-render.json).
@@ -95,7 +108,7 @@ func TestTransportGoldenVariants(t *testing.T) {
 	for _, v := range transportVariants() {
 		t.Run(v.name, func(t *testing.T) {
 			tag := "pool-nl-01"
-			n, sn := mkTransportNode(tag, v.scheme, "node1.example.com", 443, v.params)
+			n, sn := mkTransportNode(tag, v.scheme, variantHost(v, "node1.example.com"), 443, v.params)
 			m, dropped := renderOne(t, n, sn)
 			assert.Empty(t, dropped, "variant %s must consume every param", v.name)
 			ob := poolOutbound(t, m, tag)
@@ -127,8 +140,8 @@ func TestTransportGoldenVariants(t *testing.T) {
 }
 
 // TestTransportGoldenVariantsPassXrayTest validates every per-transport
-// golden against the REAL 26.3.27 binary in the default suite (skips when the
-// binary is absent).
+// golden against the REAL installed xray binary in the default suite (skips
+// when the binary is absent).
 func TestTransportGoldenVariantsPassXrayTest(t *testing.T) {
 	bin := "/usr/bin/xray"
 	if _, err := os.Stat(bin); err != nil {
@@ -160,7 +173,7 @@ func TestMultiTransportCombinedRenderPassesXrayTest(t *testing.T) {
 	selected := make([]model.SelectedNode, 0, len(variants))
 	for i, v := range variants {
 		tag := model.PoolTag("nl", i+1)
-		n, sn := mkTransportNode(tag, v.scheme, "node"+strconv.Itoa(i+1)+".example.com", 443, v.params)
+		n, sn := mkTransportNode(tag, v.scheme, variantHost(v, "node"+strconv.Itoa(i+1)+".example.com"), 443, v.params)
 		nodes = append(nodes, n)
 		selected = append(selected, sn)
 	}

@@ -3,7 +3,7 @@
   "settings": {
     "vnext": [
       {
-        "address": "node1.example.com",
+        "address": "127.0.0.1",
         "port": 443,
         "users": [
           {
