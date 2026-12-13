@@ -29,9 +29,13 @@ func TestSlotConnectHeadMatchesLegacyBytes(t *testing.T) {
 		assert.Equal(t, legacy, string(slot.connectHead(hostport)), "hostport %q", hostport)
 	}
 	direct := &Slot{User: definition.user, Pass: definition.pass}
+	require.Nil(t, direct.connectTail, "a Slot built without newSlot carries no derived tail")
 	assert.Equal(t, string(slot.connectHead("example.com:443")),
 		string(direct.connectHead("example.com:443")),
 		"a slot assembled outside newSlot derives the same bytes")
+	require.NotNil(t, slot.connectTail, "newSlot derives the credential tail at acquisition")
+	assert.Equal(t, string(proxyAuthTail(definition.user, definition.pass)), string(slot.connectTail),
+		"the tail is the credential line the tunnel writes verbatim")
 }
 
 // TestSlotSecretStable pins the §5.4 derivation: a 32-byte secret persisted at
