@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -268,6 +270,71 @@ func TestHeadStatusVerdicts(t *testing.T) {
 	}
 }
 
+// TestValidContentLengthMatchesParseUint pins the equivalence that lets the
+// scanner and the materializer share one value validator: for every value,
+// validContentLength accepts exactly what strconv.ParseUint(value, 10, 63)
+// accepts.
+func TestValidContentLengthMatchesParseUint(t *testing.T) {
+	values := []string{
+		"",
+		"0",
+		"00",
+		"0000000000000000000000000",
+		"1",
+		"007",
+		"42",
+		"9223372036854775806",
+		"9223372036854775807",
+		"9223372036854775808",
+		"18446744073709551615",
+		"18446744073709551616",
+		strings.Repeat("9", 100),
+		"0000000000000000000000009223372036854775807",
+		"-1",
+		"+1",
+		" 1",
+		"1 ",
+		"1\t",
+		"1_0",
+		"0x10",
+		"1e3",
+		"5.0",
+		"abc",
+		"\u0661\u0662\u0663",
+		string([]byte{'1', 0}),
+		string([]byte{0xff, '1'}),
+	}
+	for _, value := range values {
+		_, parseErr := strconv.ParseUint(value, 10, 63)
+		assert.Equal(t, parseErr == nil, validContentLength(value), "value %q", value)
+	}
+}
+
+// TestContentLengthNameFoldingMatchesEqualFold proves the shared name test is
+// not weaker than strings.EqualFold for this literal. Unicode comparison folds
+// one rune to one rune, so a non-ASCII name could only match a letter of
+// "Content-Length" through that letter's simple-fold orbit. Every rune in every
+// such orbit is checked here: each one must be an ASCII case variant that
+// equalFoldASCII also accepts, and with that no non-ASCII name can be a
+// Content-Length for one validation point and not the other.
+func TestContentLengthNameFoldingMatchesEqualFold(t *testing.T) {
+	const literal = "Content-Length"
+	for _, letter := range literal {
+		lower := unicode.ToLower(letter)
+		for r := unicode.SimpleFold(lower); r != lower; r = unicode.SimpleFold(r) {
+			name := string(r)
+			if !equalFoldASCII(name, string(letter)) {
+				t.Fatalf("rune U+%04X folds equal to %q under Unicode simple folding, "+
+					"but equalFoldASCII rejects it", r, letter)
+			}
+		}
+	}
+	for _, name := range []string{"\xffontent-Length", "Content-Length\xff"} {
+		assert.False(t, strings.EqualFold(name, literal), "invalid UTF-8 never folds to a letter")
+		assert.False(t, equalFoldASCII(name, literal))
+	}
+}
+
 // TestReadHeadKeepsFirstMalformedLine pins today's error precedence: a field
 // line is validated the moment it completes, so an earlier obs-fold still
 // decides the error before a NUL byte in a later line.
@@ -298,7 +365,16 @@ func TestCheckHeadFieldMatchesParser(t *testing.T) {
 		"Content-Length: +1",
 		"Content-Length: 9223372036854775808",
 		"Content-Length: 9223372036854775807",
+		"Content-Length: 18446744073709551615",
 		"Content-Length: 018",
+		"Content-Length: 007",
+		"Content-Length: 1_0",
+		"Content-Length: 0x10",
+		"Content-Length: 5.0",
+		"Content-Length: \u0661",
+		"Content-Length:\t1",
+		"\u216Dontent-Length: nope",
+		"\xffontent-Length: nope",
 		"X-Ok: v",
 		"X-Ok:",
 		"X-Ok:   spaced   ",

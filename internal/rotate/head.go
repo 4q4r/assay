@@ -117,10 +117,8 @@ func parseHeadField(line string) (HeaderField, error) {
 	if strings.ContainsFunc(value, func(r rune) bool { return r == 0 }) {
 		return HeaderField{}, errHeadNUL
 	}
-	if strings.EqualFold(name, "Content-Length") {
-		if _, err := strconv.ParseUint(value, 10, 63); err != nil {
-			return HeaderField{}, fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
-		}
+	if !validContentLengthField(name, value) {
+		return HeaderField{}, fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
 	}
 	return HeaderField{Name: name, Value: value}, nil
 }
@@ -249,6 +247,7 @@ func (s *headScanner) finishLine() (bool, error) {
 	if contentEnd == start {
 		return true, nil
 	}
+	// String() aliases the builder mid-write; checkHeadField reads it synchronously and never retains it.
 	if err := checkHeadField(s.builder.String()[start:contentEnd]); err != nil {
 		return false, err
 	}
@@ -292,8 +291,9 @@ func materializeHead(text string, spans []headLineSpan) (*Head, error) {
 	for _, span := range spans[1:] {
 		field, err := parseHeadField(text[span.start:span.end])
 		if err != nil {
-			// Unreachable: checkHeadField validated the same line, but the
-			// materializer stays the single owner of field values.
+			// Unreachable: checkHeadField validated the same line with the same
+			// helpers, but the materializer stays the single owner of field
+			// values.
 			return nil, err
 		}
 		head.Fields = append(head.Fields, field)
@@ -333,14 +333,15 @@ func checkHeadField(line string) error {
 	if strings.IndexByte(value, 0) >= 0 {
 		return errHeadNUL
 	}
-	if equalFoldASCII(name, "Content-Length") && !validContentLength(value) {
+	if !validContentLengthField(name, value) {
 		return fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
 	}
 	return nil
 }
 
 // validContentLength reports whether value is the decimal form ParseUint
-// accepts for a 63-bit Content-Length.
+// accepts for a 63-bit Content-Length: base 10 rejects signs and underscores,
+// leading zeros are accepted, and the bound is 1<<63-1 (the limit below).
 func validContentLength(value string) bool {
 	if value == "" {
 		return false
@@ -382,6 +383,21 @@ func equalFoldASCII(name, literal string) bool {
 		}
 	}
 	return true
+}
+
+// validContentLengthField reports whether a field that may be a Content-Length
+// carries an acceptable value. It is the single validator behind both the
+// scanner (checkHeadField) and the materializer (parseHeadField), so the two
+// validation points cannot drift.
+//
+// The name test is equalFoldASCII, which for this literal accepts exactly the
+// names strings.EqualFold accepts: Unicode simple folding compares one rune to
+// one rune, and no non-ASCII rune folds to any letter of "Content-Length"
+// (TestContentLengthNameFoldingMatchesEqualFold scans the whole rune space and
+// pins that). A name that merely looks like the header, such as a Roman-numeral
+// lookalike, is not a Content-Length for either parser.
+func validContentLengthField(name, value string) bool {
+	return !equalFoldASCII(name, "Content-Length") || validContentLength(value)
 }
 
 // writeHead serializes a head in arrival order and casing. The whole head is
