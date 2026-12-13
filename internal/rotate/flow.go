@@ -53,6 +53,28 @@ func newFlowSet(engine *Engine, maxFlows int, logs io.Writer) *flowSet {
 	}
 }
 
+// FlowRegistry is the CONNECT-UDP flow surface the daemon's supervisor owns:
+// the QUIC listener's flow starter plus the rotate/shutdown/node-removal
+// fan-outs (design §15.8.4). CloseRemoved distinguishes nil ("no information")
+// from an empty non-nil set ("nothing is live"): the concrete registry stays
+// package-private so the engine remains the only slot owner; the daemon holds
+// the narrow surface.
+type FlowRegistry interface {
+	quic.FlowStarter
+	Count() int
+	CloseAll(reason string)
+	CloseRemoved(liveTags []string)
+}
+
+// NewFlowRegistry builds the rotation-side flow registry the QUIC listener and
+// the daemon's pipeline hooks share. maxFlows is the validated
+// [rotate.quic].max_flows ceiling.
+//
+//nolint:ireturn // the daemon consumes the narrow surface; the registry stays package-private.
+func NewFlowRegistry(engine *Engine, maxFlows int, logs io.Writer) FlowRegistry {
+	return newFlowSet(engine, maxFlows, logs)
+}
+
 // StartFlow reserves one capacity unit, acquires exactly one rotation slot and
 // registers the flow. A pending reservation counts against max_flows, so a
 // second request is refused immediately while the first is still establishing
@@ -104,11 +126,13 @@ func (f *flowSet) CloseAll(reason string) {
 }
 
 // CloseRemoved closes the flows pinned to a node that is absent from liveTags
-// (design §15.8.4, node-removal row). A nil/empty liveTags list closes nothing:
-// the caller owns the live set, and an empty list would otherwise be read as
-// "every node is gone".
+// (design §15.8.4, node-removal row). A nil liveTags list means "no
+// information": nothing is closed. A non-nil EMPTY list means "nothing is
+// live" — a stream apply that drained the pool passes exactly that — and every
+// flow is closed with reason=node_removed. The caller owns the live set; it
+// must pass nil, never an empty slice, when it does not know.
 func (f *flowSet) CloseRemoved(liveTags []string) {
-	if len(liveTags) == 0 {
+	if liveTags == nil {
 		return
 	}
 	live := make(map[string]struct{}, len(liveTags))

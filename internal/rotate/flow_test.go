@@ -237,6 +237,36 @@ func TestNodeRemovalClosesFlow(t *testing.T) {
 	assert.Zero(t, engine.counters.FlowsOpen.Load())
 }
 
+// TestFlowCloseRemovedEmptySetClosesAll pins the nil-versus-empty contract of
+// CloseRemoved (design §15.8.4): nil means "no information, no action", while a
+// non-nil EMPTY live set means "nothing is live" and closes every flow — a
+// drained stream apply passes exactly that set, and leaving the flows pinned to
+// removed tags alive. The pre-fix code treated both as a no-op.
+func TestFlowCloseRemovedEmptySetClosesAll(t *testing.T) {
+	engine, flows := newFlowFixture(t, 2)
+	first, err := flows.StartFlow(context.Background(), "echo.test:7000")
+	require.NoError(t, err)
+	second, err := flows.StartFlow(context.Background(), "echo2.test:7001")
+	require.NoError(t, err)
+	require.Equal(t, 2, flows.Count())
+
+	flows.CloseRemoved(nil)
+	assert.Equal(t, 2, flows.Count(), "nil carries no information: no flow is closed")
+	select {
+	case <-first.Done():
+		t.Fatal("a nil live set closed a flow")
+	default:
+	}
+
+	flows.CloseRemoved([]string{})
+	assert.Zero(t, flows.Count(), "an empty non-nil live set means nothing is live")
+	assert.Equal(t, nodeRemovedReason, first.CloseReason())
+	assert.Equal(t, nodeRemovedReason, second.CloseReason())
+	assert.Zero(t, engine.counters.FlowsOpen.Load(), "every closed flow released its slot")
+	_, inUse, _, _ := engine.PoolCounts() //nolint:dogsled // only the in-use field is under test
+	assert.Zero(t, inUse)
+}
+
 // TestEstablishRacingCloseSweepIsRefused pins the §15.8.4 fan-out race: a flow
 // that was still acquiring its slot when a close sweep snapshotted the registry
 // must not register afterwards. Its reservation and slot are released exactly

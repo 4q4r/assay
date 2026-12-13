@@ -21,7 +21,7 @@ func TestSessionRegistryCounts(t *testing.T) {
 	var wg sync.WaitGroup
 	for index := range sessions {
 		wg.Go(func() {
-			handles[index] = registry.register()
+			handles[index] = registry.register(nil)
 		})
 	}
 	wg.Wait()
@@ -49,7 +49,7 @@ func TestSessionRegistryCounts(t *testing.T) {
 // stays opaque for its lifetime, and unregistering a nil handle is a no-op.
 func TestSessionHandleOpaqueIsOneWay(t *testing.T) {
 	registry := newSessionRegistry(nil)
-	handle := registry.register()
+	handle := registry.register(nil)
 	require.False(t, handle.isOpaque())
 	handle.markOpaque()
 	handle.markOpaque()
@@ -65,7 +65,7 @@ func TestRotationEpochStartsAtCurrent(t *testing.T) {
 	engine := engineNew(t, &engineFakeCore{}, 1, time.Second)
 	engine.RequestRotation()
 	registry := newSessionRegistry(engine)
-	handle := registry.register()
+	handle := registry.register(nil)
 	require.False(t, handle.epochStale(), "registration captures the current epoch")
 
 	engine.RequestRotation()
@@ -81,7 +81,7 @@ func TestRotationEpochStartsAtCurrent(t *testing.T) {
 func TestEpochStaleClaimsExactlyOnceUnderContention(t *testing.T) {
 	engine := engineNew(t, &engineFakeCore{}, 1, time.Second)
 	registry := newSessionRegistry(engine)
-	handle := registry.register()
+	handle := registry.register(nil)
 	t.Cleanup(func() { registry.unregister(handle) })
 
 	const (

@@ -148,19 +148,26 @@ func (s *Server) upstreamAddr() string {
 // Serve accepts client connections up to max_conns and hands each to a session
 // goroutine. A permit is taken on accept, so the limit is a connection limit,
 // not a request limit.
-func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+//
+// acceptCtx ends the accept loop (the listener is normally closed first);
+// sessionCtx is the lifetime every spawned session observes and must stay alive
+// until Drain returns — closing the listener never aborts the sessions it
+// already accepted (design §12.1 step 3). Each session is registered BEFORE its
+// goroutine starts, so a Drain that begins after this loop returns cannot miss
+// a just-accepted connection.
+func (s *Server) Serve(acceptCtx, sessionCtx context.Context, listener net.Listener) error {
 	maxConns := s.cfg.MaxConns
 	if maxConns <= 0 {
 		maxConns = 256
 	}
 	permits := make(chan struct{}, maxConns)
 	for {
-		if ctx.Err() != nil {
+		if acceptCtx.Err() != nil {
 			return nil //nolint:nilerr // loop guard: ctx cancellation ends the accept loop.
 		}
 		conn, err := listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if acceptCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil //nolint:nilerr // listener shutdown is not a failure.
 			}
 			var netErr net.Error
@@ -171,16 +178,25 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		}
 		select {
 		case permits <- struct{}{}:
-		case <-ctx.Done():
+		case <-acceptCtx.Done():
 			_ = conn.Close()
 			return nil
 		}
+		handle := s.sessions.register(conn)
 		go func() {
 			defer func() { <-permits }()
-			s.safeServe(func() { s.ServeHTTP(ctx, conn) })
+			defer s.sessions.unregister(handle)
+			s.safeServe(func() { s.serveSession(sessionCtx, conn, handle) })
 		}()
 	}
 }
+
+// Drain waits until every session the accept loop registered has finished. The
+// caller closes the listener and awaits Serve first, so no new registration can
+// race the wait. When ctx expires the connections still registered are closed
+// and ctx.Err() is returned (design §12.1 step 3: a wedged session is aborted at
+// the stop bound, never waited on forever).
+func (s *Server) Drain(ctx context.Context) error { return s.sessions.drain(ctx) }
 
 // safeServe confines a handler panic to its connection: the stack is logged and
 // the daemon keeps serving (§12.3). The caller's deferred conn.Close still runs
@@ -194,12 +210,23 @@ func (s *Server) safeServe(serve func()) {
 	serve()
 }
 
-// ServeHTTP runs one client session: keep-alive head loop, lazy slot
-// acquisition, CONNECT tunnels and the plain replay pipeline.
+// ServeHTTP runs one client session on callers that own the connection
+// directly (tests, embedding). Serve registers its sessions before spawning and
+// calls serveSession itself, so Drain covers every accepted connection; both
+// entry points share the same body. Drain's precondition therefore binds this
+// entry point too: a caller that registers concurrently must not call Drain.
+// Production has no such caller — tests only.
 func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	handle := s.sessions.register()
+	handle := s.sessions.register(conn)
 	defer s.sessions.unregister(handle)
+	s.serveSession(ctx, conn, handle)
+}
+
+// serveSession runs one client session: keep-alive head loop, lazy slot
+// acquisition, CONNECT tunnels and the plain replay pipeline. The caller owns
+// registration and the connection close.
+func (s *Server) serveSession(ctx context.Context, conn net.Conn, handle *sessionHandle) {
+	defer func() { _ = conn.Close() }()
 	conn = newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
 	clientBR := bufio.NewReaderSize(conn, proxyReadBuffer)
 	sessionStart := s.clock.Now()

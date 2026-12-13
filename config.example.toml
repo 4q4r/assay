@@ -418,3 +418,192 @@ memory_gate_max_wait = "30m"     # per-stage wait budget; budget expired under t
 # and, on a confirmed change, restarts via systemd at the next wave boundary.
 enabled = true
 # check_interval = "30s"
+
+# ── Rotation proxy ([rotate], design §11/§18.2): the client-facing rotating
+#    HTTP CONNECT proxy that runs INSIDE `assay watch`. Disabled is the shipped
+#    default and the type's zero value: no listener, no control socket, no CA,
+#    no engine — every other stage stays byte-identical to a build without
+#    rotation. With enabled = true the daemon starts the supervisor after the
+#    core's bootstrap phase and stops it BEFORE the core. A client connection
+#    arriving before the core health check passes is answered
+#    `503 Service Unavailable` with `Retry-After: 1`, so a rotation client never
+#    proxies into a dead core; every shutdown flushes
+#    <data_dir>/rotate/return-state.json and unlinks the control socket.
+#    The engine, the loopback control surface and the CONNECT-UDP listener are
+#    config-complete here: the §11.1 worked example (return policies, triggers,
+#    MITM, QUIC) is the commented block at the end of this section.
+#    MITM material: the CA is generated on first use at <data_dir>/rotate/
+#    ca.pem + ca-key.pem (0600). `assay rotate ca path|export` prints the
+#    certificate and trust instructions (the private key is never printed);
+#    `assay rotate status|policies` answer offline from config + state, and
+#    `assay rotate status --json` adds the live daemon view when it is up.
+[rotate]
+enabled = false             # true = start the rotation proxy inside `assay watch`
+bind = "127.0.0.1"          # client-facing bind; loopback unless allow_non_loopback
+http_port = 0               # 1..65535; REQUIRED when enabled (§11.1 example: 18080)
+slots = 8                   # 1..64 rotation slots; probe_max_parallel are reserved inside
+max_conns = 256             # accepted client connections; >= slots, <= 4096
+internal_port = 10812       # loopback-only Xray inbound `in-rot`; never exposed
+internal_udp_port = 10813   # loopback-only `in-rot-udp`; used only with [rotate.quic].enabled
+acquire_timeout = "5s"      # wait for a free slot
+dial_timeout = "10s"        # TCP + CONNECT to in-rot
+handshake_timeout = "10s"   # client headers / CONNECT / MITM TLS
+idle_timeout = "2m"         # no bytes in either direction
+max_session_age = "0s"      # 0 = off; hard session lifetime
+max_session_requests = 0    # 0 = off; requests allowed per session
+exhaustion_wait = "0s"      # <= acquire_timeout; wait for a cooling node first
+silent_swap = true          # rotate the exit without the client noticing (per-trigger override below)
+max_retries = 3             # 0..10; per request / per h2 stream
+retry_deadline = "45s"      # per client request (floor 1s)
+max_replay_body = "1MiB"    # <= 16MiB; 0 = replay bodyless requests only
+inspect_body = "64KiB"      # <= max_replay_body
+opaque_retry_buffer = "16KiB"  # CONNECT retry before the first server byte; <= 64KiB
+intercept = false           # MITM opt-in; REQUIRED by the HTTP-layer triggers in the example
+intercept_ports = [443]     # destination ports intercepted when intercept = true
+intercept_bypass = []       # host globs that stay opaque
+allow_non_loopback = false  # a non-loopback bind needs this AND username/password
+username = ""               # listener Basic auth; both or neither
+password = ""
+probe_max_parallel = 2      # reserved probe/extract slots; client capacity = slots - this
+state_file = ""             # default <data_dir>/rotate/return-state.json. The FILE NAME is
+                            # fixed (the engine writes return-state.json inside this directory);
+                            # `assay rotate status` reads exactly this path.
+
+[rotate.mimicry]
+# Browser-faithful TLS/h2 on assay-originated flows (D20/D21). There is no UA
+# binding and no UA fallback: the client's captured ClientHello binds the
+# session and a User-Agent is only a consistency check.
+enabled = false             # requires intercept = true AND a build WITHOUT `-tags nomimicry`
+profile = ""                # "" = capture-only; chrome | firefox | safari | edge.
+                            # REQUIRED (no default) once a probe/extract return policy exists
+                            # or on_replay_failure = "profile"
+h2 = false                  # capture-shaped h2 when the origin selects it; requires enabled = true
+on_replay_failure = "passthrough"  # passthrough | profile | fail
+origin_affinity = false     # bind concurrent sessions of one origin to one exit (D23)
+affinity_window = "0s"      # 0 = while any session to that origin is active
+blunt_mimicry = false       # pass unknown ClientHello extensions through (uTLS warns)
+
+[rotate.quic]
+# Opt-in CONNECT-UDP / MASQUE listener (D22/D24). TCP clients never need it.
+enabled = false             # requires [rotate].enabled = true
+bind = ""                   # default [rotate].bind; a non-loopback value needs the same auth
+port = 0                    # UDP 1..65535; REQUIRED when enabled (§11.1 example: 18443)
+host = ""                   # certificate name the MASQUE client verifies; REQUIRED when enabled
+max_flows = 8               # 1..slots; one CONNECT-UDP flow holds one slot
+max_udp_payload = 1400      # 1200..1452 bytes; larger datagrams are dropped and counted
+
+[rotate.control]
+# Loopback control surface (D14): a Unix socket + a bearer token file, both
+# under the data dir and both 0600 (parent 0700).
+socket = ""                 # default <data_dir>/rotate/control.sock (must end in .sock)
+token_file = ""             # default <data_dir>/rotate/control.token (32 random bytes)
+
+[rotate.pool]
+# The selector is the same predicate set the render uses.
+service = "all"             # all | clean | chatgpt | netflix | youtube
+services = []               # combinations; ANDed unless service_mode = "any"
+service_mode = "all"        # all | any
+return = "cycle"            # named [[rotate.return_policy]], or the built-in "cycle"
+countries = []              # ISO-3166 alpha-2 (or "unknown"); [] = any
+exclude_countries = []
+cities = []                 # [] = any
+exclude_cities = []
+order = "rtt"               # rtt | speed | stable
+limit = 0                   # 0 = no cap
+min_speed_bps = 0           # 0 = unset
+max_rtt_ms = 0              # 0 = unset
+
+# ── §11.1 worked example (inert while enabled = false; uncomment and adapt).
+#    It declares a fixed default, an extract policy fed by a triggering header
+#    with a fixed fallback, a probe matcher, a chain, and two triggers (one
+#    overriding the return policy). Uncommenting a probe or extract policy also
+#    requires [rotate.mimicry].profile; body_* predicates require
+#    intercept = true (and therefore a non-zero http_port).
+#
+# [[rotate.return_policy]]
+# name = "short"
+# kind = "fixed"                # available again after cooldown ± jitter
+# cooldown = "90s"
+# jitter = "15s"
+# min = "30s"
+# max = "10m"
+#
+# [[rotate.return_policy]]
+# name = "provider"
+# kind = "extract"              # read the deadline out of the triggering response
+# from = "trigger"              # trigger | request (request needs the block below)
+# on_missing = "fallback"       # fallback | evict
+# fallback = "short"            # must name a fixed policy
+#
+# [rotate.return_policy.extract]
+# source = "header"             # header | body
+# name = "Retry-After"          # header selector; body uses json_path or regex (exactly one)
+# format = "retry_after"        # retry_after | http_date | rfc3339 | unix | duration
+# scope = "pool"                # node | pool | global — REQUIRED, no default
+# gate = "provider-a"           # required for scope = pool|global
+# min = "1m"
+# max = "24h"
+# clock_skew = "5s"
+# max_clock_skew = "24h"        # must exceed clock_skew
+#
+# [[rotate.return_policy]]
+# name = "health"
+# kind = "probe"
+# initial_delay = "0s"
+# attempts = 3
+# backoff = "30s"
+# backoff_max = "5m"
+# concurrency = 2               # 1..rotate.probe_max_parallel
+# rate_per_sec = 1
+# on_exhausted = "evict"        # evict | cool
+#
+# [rotate.return_policy.request]  # bounded request; same caps as a probe
+# url = "https://example.com/health"
+# method = "GET"
+# headers = { Accept = "application/json" }   # never logged
+# body = ""
+# timeout = "10s"
+# max_response_body = "64KiB"
+# follow_redirects = false
+#
+# [rotate.return_policy.match]
+# all = [
+#   { status_in = [200] },
+#   { body_contains = "ok" },
+# ]
+#
+# [[rotate.return_policy]]
+# name = "verified"
+# kind = "chain"
+# steps = ["short", "health"]   # AND, in order; no chain-in-chain
+# on_failure = "evict"          # evict | named fixed policy
+#
+# [[rotate.trigger]]
+# name = "provider_limit"
+# return = "provider"           # override for this trigger only
+# # silent_swap = true          # optional tri-state; omit to inherit [rotate].silent_swap
+#
+# [rotate.trigger.when]
+# any = [
+#   { status_in = [429] },
+#   { all = [
+#       { header = { name = "X-Rate-Limited", value_equals = "1" } },
+#       { ttfb_ms_gt = 3000 },
+#   ]},
+# ]
+#
+# [[rotate.trigger]]
+# name = "captcha"
+# # return omitted => the pool policy
+#
+# [rotate.trigger.when]
+# all = [
+#   { status_in = [403, 503] },
+#   { body_matches = "(?i)captcha|challenge" },
+# ]
+#
+# Expression leaves: status_in, header/cookie = { name, value_equals |
+# value_matches | present } (exactly one of the three), body_contains,
+# body_matches (RE2), ttfb_ms_gt, total_ms_gt, session_age_gt, requests_gt,
+# transport_error_in; combinators all/any/not. Exactly one operator or
+# predicate per node; limits 64 nodes, depth 8, 1..16 children.

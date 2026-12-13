@@ -195,6 +195,21 @@ func TestStreamingWiring(t *testing.T) {
 	assert.Equal(t, uint64(1), gotCfg.WaveSeq,
 		"the fresh wave-state read is shared with flushClassifier (increment = 1)")
 
+	// Behavioural call-site pin (no source-text scan): the production
+	// stream.Config carries the rotation apply hook, and invoking the captured
+	// callback reconciles the engine ring and the QUIC flow sweep exactly like
+	// the applier goroutine will after a successful apply.
+	require.NotNil(t, gotCfg.OnApply, "stream.Config must wire the rotation apply hook")
+	engine := &fakeRotationEngine{}
+	flows := &fakeRotationFlows{}
+	installFakeRotation(t, engine, flows)
+	gotCfg.OnApply(map[string]bool{"pool-us-02": true, "pool-de-01": true})
+	_, reconciles := engine.recorded()
+	assert.Equal(t, [][]string{{"pool-de-01", "pool-us-02"}}, reconciles,
+		"the applied tag set becomes the engine ring")
+	assert.Equal(t, [][]string{{"pool-de-01", "pool-us-02"}}, flows.recorded(),
+		"flows pinned to removed tags are closed by the same hook")
+
 	// The settle seam is wired to the session and fires from the probe stage.
 	assert.True(t, settleSeen, "opts.Settle must be the session's OnSettle")
 	require.Len(t, sess.settles, 1)

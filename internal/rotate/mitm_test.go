@@ -74,7 +74,7 @@ func newMITMHarness(
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = server.Serve(ctx, listener) }()
+	go func() { _ = server.Serve(ctx, ctx, listener) }()
 	t.Cleanup(func() {
 		cancel()
 		_ = listener.Close()
@@ -1691,7 +1691,7 @@ func TestMITMRotateWithoutSlotAcquiresCurrentPool(t *testing.T) {
 	cfg := testProxyConfig()
 	cfg.Slots = 1
 	harness := newMITMHarness(t, cfg, nil, up, nil)
-	session := &mitmSession{handle: harness.server.sessions.register()}
+	session := &mitmSession{handle: harness.server.sessions.register(nil)}
 	t.Cleanup(func() {
 		session.release(harness.server)
 		harness.server.sessions.unregister(session.handle)

@@ -1,0 +1,333 @@
+package cli
+
+// Shutdown-drain and readiness-snapshot pins (design §12.1 step 2/3).
+//
+// The supervisor is started hermetically: the core is a fake gate/CoreAPI pair,
+// the client listener binds 127.0.0.1:0 and the internal CONNECT proxy is a
+// loopback fake the test owns, so no production port (18500-18999) and no unit
+// file is touched.
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"assay/internal/model"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// startInternalUpstream is the xray-inbound double: it answers the tunnel
+// CONNECT the proxy sends to [rotate].internal_port and hands the raw tunnel to
+// the test. The returned listener closes with the test (or earlier, explicitly).
+func startInternalUpstream(t *testing.T, onTunnel func(net.Conn, *bufio.Reader)) *net.TCPListener {
+	t.Helper()
+	raw, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	listener := raw.(*net.TCPListener) // the loopback listen above yields a TCP listener.
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				br := bufio.NewReader(conn)
+				if !readTestHead(br) {
+					return
+				}
+				if _, writeErr := io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); writeErr != nil {
+					return
+				}
+				onTunnel(conn, br)
+			}()
+		}
+	}()
+	return listener
+}
+
+// readTestHead consumes one HTTP head and reports whether it was complete.
+func readTestHead(br *bufio.Reader) bool {
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return false
+		}
+		if line == "\r\n" || line == "\n" {
+			return true
+		}
+	}
+}
+
+// connectRotationProxy dials the rotation listener and performs the CONNECT
+// handshake, retrying while the readiness snapshot is still not-ready. It
+// returns the open tunnel and a reader positioned after the 200 head.
+func connectRotationProxy(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(context.Background(), "tcp", addr)
+		if err != nil {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, writeErr := io.WriteString(conn,
+			"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"); writeErr != nil {
+			_ = conn.Close()
+			continue
+		}
+		br := bufio.NewReader(conn)
+		line, readErr := br.ReadString('\n')
+		if readErr == nil && strings.Contains(line, " 200 ") {
+			if !readTestHead(br) {
+				_ = conn.Close()
+				continue
+			}
+			_ = conn.SetDeadline(time.Time{})
+			return conn, br
+		}
+		_ = conn.Close()
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the rotation proxy never answered the CONNECT handshake")
+	return nil, nil
+}
+
+// startRotationTestSupervisor builds a supervisor over one ready pool node the
+// caller can acquire a slot from. The internal CONNECT proxy is the supplied
+// fake.
+func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPort int) (*rotationSupervisor, *syncWriter) {
+	t.Helper()
+	cfg := rotateTestConfig(t)
+	cfg.Rotate.InternalPort = internalPort
+	out := &syncWriter{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{
+		core: &fakeRotationCore{tags: []string{"pool-de-01"}},
+		gate: gate,
+	}, out)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	sup.engine.Update(
+		&model.Selection{Nodes: []model.SelectedNode{{
+			Tag: "pool-de-01", Key: "key-de-01", Country: "de", RTTMs: 20,
+		}}},
+		map[string]*model.GeoRecord{
+			"key-de-01": {Scheme: "vless", Host: "de.example", Port: 443, Alive: true},
+		},
+		[]string{"pool-de-01"},
+	)
+	return sup, out
+}
+
+// TestWatchStopDrainsInFlightSession pins design §12.1 step 3: Stop must stop
+// accepting, then WAIT for the sessions already accepted, and the session ctx
+// must stay alive through that wait so an in-flight request still completes.
+// The pre-fix code cancelled the shared session context first and returned as
+// soon as the ACCEPT loop ended, so it returned with the handler still blocked.
+func TestWatchStopDrainsInFlightSession(t *testing.T) {
+	requestSeen := make(chan struct{})
+	release := make(chan struct{})
+	releaseSession := sync.OnceFunc(func() { close(release) })
+	defer releaseSession()
+
+	internalPort := startInternalUpstream(t, func(conn net.Conn, br *bufio.Reader) {
+		if !readTestHead(br) {
+			return
+		}
+		close(requestSeen)
+		<-release
+		_, _ = io.WriteString(conn,
+			"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+	}).Addr().(*net.TCPAddr).Port
+
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	sup, _ := startRotationTestSupervisor(t, gate, internalPort)
+
+	client, clientBR := connectRotationProxy(t, sup.listener.Addr().String())
+	defer func() { _ = client.Close() }()
+	_, err := io.WriteString(client,
+		"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	select {
+	case <-requestSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client request never reached the internal tunnel")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		sup.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while a client session was still in flight: " +
+			"the drain must wait for accepted sessions, not only the accept loop")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	releaseSession()
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(clientBR, &http.Request{Method: http.MethodGet})
+	require.NoError(t, err, "the in-flight session must survive the beginning of Stop")
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "hello", string(body), "the in-flight response still reaches the client")
+
+	select {
+	case <-stopDone:
+	case <-time.After(5*time.Second + time.Second):
+		t.Fatal("Stop never returned after the drained session finished")
+	}
+}
+
+// slowRotationGate is the readiness double: every health pull takes delay.
+type slowRotationGate struct {
+	delay time.Duration
+	calls atomic.Int64
+}
+
+func (g *slowRotationGate) Healthy(ctx context.Context) error {
+	g.calls.Add(1)
+	timer := time.NewTimer(g.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return errors.New("core: not ready")
+}
+
+// TestWatchReadinessAcceptsAreNotSerializedBehindHealth pins design §12.1 step
+// 2: Accept answers from a cached snapshot, so one slow health round trip can
+// never hold every connection in the backlog. Two clients dial concurrently
+// against a 750 ms gate; both refusals must arrive without waiting for it.
+func TestWatchReadinessAcceptsAreNotSerializedBehindHealth(t *testing.T) {
+	internalPort := startInternalUpstream(t, func(net.Conn, *bufio.Reader) {}).Addr().(*net.TCPAddr).Port
+	gate := &slowRotationGate{delay: 750 * time.Millisecond}
+	sup, _ := startRotationTestSupervisor(t, gate, internalPort)
+	addr := sup.listener.Addr().String()
+
+	const clients = 2
+	latencies := make([]time.Duration, clients)
+	var wg sync.WaitGroup
+	for index := range clients {
+		wg.Go(func() {
+			started := time.Now()
+			conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", addr)
+			if err != nil {
+				latencies[index] = 5 * time.Second
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, writeErr := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: rotation\r\n\r\n"); writeErr != nil {
+				latencies[index] = 5 * time.Second
+				return
+			}
+			line, readErr := bufio.NewReader(conn).ReadString('\n')
+			if readErr != nil || !strings.Contains(line, "503") {
+				latencies[index] = 5 * time.Second
+				return
+			}
+			latencies[index] = time.Since(started)
+		})
+	}
+	wg.Wait()
+
+	for index, latency := range latencies {
+		assert.Lessf(t, latency, 400*time.Millisecond,
+			"client %d waited %.1f ms behind the health round trip: Accept must answer from the cached snapshot",
+			index, float64(latency)/float64(time.Millisecond))
+	}
+}
+
+// TestWatchStopAbortsWedgedSessionAtBound pins the other half of design §12.1
+// step 3: a session that never sends a byte is aborted when the stop bound
+// expires, Stop still returns, and nothing the supervisor started survives it.
+func TestWatchStopAbortsWedgedSessionAtBound(t *testing.T) {
+	upstream := startInternalUpstream(t, func(net.Conn, *bufio.Reader) {})
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+
+	baseline := runtime.NumGoroutine()
+	sup, out := startRotationTestSupervisor(t, gate, upstream.Addr().(*net.TCPAddr).Port)
+	sup.grace = 200 * time.Millisecond
+
+	client, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	require.Eventually(t, func() bool {
+		active, _ := sup.server.Sessions().Counts()
+		return active == 1
+	}, 5*time.Second, 5*time.Millisecond, "the wedged client must register a session")
+
+	started := time.Now()
+	sup.Stop()
+	elapsed := time.Since(started)
+	t.Logf("drain bound: Stop returned after %.1f ms (bound 200 ms)", float64(elapsed)/float64(time.Millisecond))
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond,
+		"Stop must wait for the bound before aborting a live session")
+	assert.Less(t, elapsed, 2*time.Second, "Stop must not wait past the bound")
+	assert.Contains(t, out.String(), "TCP drain timed out after 200ms")
+	assert.NotContains(t, out.String(), "engine shutdown timed out")
+
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, readErr := client.Read(make([]byte, 1))
+	require.Error(t, readErr, "the wedged connection is closed at the bound")
+
+	require.Eventually(t, func() bool {
+		active, _ := sup.server.Sessions().Counts()
+		return active == 0
+	}, 2*time.Second, 5*time.Millisecond, "the aborted session unregisters")
+
+	for _, done := range []struct {
+		name string
+		ch   chan struct{}
+	}{
+		{"accept loop", sup.serveDone},
+		{"readiness poller", sup.readyDone},
+		{"engine", sup.engineDone},
+	} {
+		select {
+		case <-done.ch:
+		case <-time.After(time.Second):
+			t.Fatalf("the %s goroutine survived Stop", done.name)
+		}
+	}
+	_, dialErr := (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
+	require.Error(t, dialErr, "the client listener is closed")
+	_, statErr := os.Stat(sup.control.SocketPath())
+	require.ErrorIs(t, statErr, os.ErrNotExist, "the control socket is unlinked")
+
+	// Goroutine measurement: close the fake upstream, then require the process
+	// count to fall back to the pre-supervisor baseline (+1 for scheduling
+	// slack). The accept loop, poller, engine, control serve and session
+	// goroutines all have to be gone.
+	_ = upstream.Close()
+	after := runtime.NumGoroutine()
+	require.Eventuallyf(t, func() bool {
+		after = runtime.NumGoroutine()
+		return after <= baseline+1
+	}, 3*time.Second, 10*time.Millisecond,
+		"goroutines leaked: baseline %d, after Stop %d", baseline, after)
+	t.Logf("goroutines: baseline %d, after Stop %d", baseline, after)
+}

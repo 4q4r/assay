@@ -948,6 +948,7 @@ func openStreamingSession(
 		Client:        hotapply.NewClient(coreXrayBin(cfg), cfg.Core.APIPort),
 		Out:           cmd.OutOrStdout(),
 		Now:           time.Now().UTC(),
+		OnApply:       reconcileRotationAfterApply,
 	})
 	if err != nil {
 		outf(cmd.OutOrStdout(), "streaming: disabled — %v; nodes go live at the wave tail\n", err)
@@ -1297,6 +1298,10 @@ func runSelect(cmd *cobra.Command, cfg *config.Config, r *waveRecordCache) error
 	if err := store.WriteSelection(p.selection, sel); err != nil {
 		return err
 	}
+	// The rotation engine's pool follows the same authority: this tail is the
+	// final rank of the wave, so the ring is rebuilt from it (the streaming
+	// coordinator's per-apply Reconcile is the mid-wave truth, design §18.5).
+	updateRotationAfterSelection(sel, nodes, geoRecs)
 	// Display label: unknown-geo nodes carry a raw empty country — shown as
 	// the pool_unknown pseudo-location they render under (W16).
 	byCountry := map[string]int{}
