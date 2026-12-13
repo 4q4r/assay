@@ -733,6 +733,12 @@ func (e *Engine) applyPlanLocked(key string, plan ReturnPlan) {
 
 // recordExtractFailureLocked counts and logs one extraction failure (§6.5.5,
 // §6.5.8). It is independent of the resulting action. The caller holds e.mu.
+//
+// The counter is incremented before the line is written, and a test reads them
+// under different locks (the counter is atomic; the log writer has its own
+// mutex). Gate on the LINE and then read the counter — never the reverse: the
+// line proves the increment already happened, while an observed counter does
+// not yet prove the line was written.
 func (e *Engine) recordExtractFailureLocked(key string, policy *Policy, reason string) {
 	e.counters.ExtractFailures.Add(1)
 	e.logf("event=extract_fail node=%s policy=%s reason=%s",
