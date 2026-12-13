@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -638,21 +639,41 @@ func (r *blockingRelay) Close() error {
 // TestRelayQueueOverflowDropsWithoutBlocking pins §15.8.6: the per-flow queue
 // is bounded, the newest datagram is dropped on overflow, and the QUIC reader
 // and the association never block on a slow peer.
+//
+// The flow deliberately runs over the capsule fallback. HTTP Datagrams are
+// unreliable (RFC 9221) and quic-go silently discards them when its bounded
+// receive queues overflow — maxDatagramRcvQueueLen (128) on the connection and
+// streamDatagramQueueLen (32) on the HTTP/3 stream — so a client-side burst
+// cannot deterministically raise the flow queue to its ceiling: 1024 tight
+// 100-byte SendDatagram calls delivered 32, 32, 32, 32, 64 and 128 datagrams
+// for bursts of 32..1024 at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2.
+// The count ceiling needs 257 reads, so at GOMAXPROCS=1 the drop can never
+// happen and the assertion below fails 100% of the time whatever the timeout.
+// A DATAGRAM capsule (RFC 9297) travels on a reliable request stream, so every
+// capsule reaches readClient and queueMaxDatagrams+2 writes overflow the queue
+// deterministically. Both media feed the same readClient, datagramQueue and
+// drop accounting; native datagrams keep their integrity coverage in
+// TestDatagramIntegrityUnderScratchReuse.
 func TestRelayQueueOverflowDropsWithoutBlocking(t *testing.T) {
 	relay := newBlockingRelay()
 	server, flows := startDatagramServer(t, &fakeDialer{relay: relay}, 1200, nil)
-	client, response := dialTestStream(t, listenAddr(server), http.MethodConnect, "connect-udp",
-		"/udp/echo.test/7000/", nil)
+	client, response := dialTestStreamWith(t, listenAddr(server), http.MethodConnect, "connect-udp",
+		"/udp/echo.test/7000/", nil, false)
 	require.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, "?1", response.Header.Get(http3.CapsuleProtocolHeader),
+		"the fallback negotiates the Capsule Protocol")
 	require.Eventually(t, func() bool { return flows.count() == 1 }, time.Second, 10*time.Millisecond)
 	flow := flows.last()
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(relay.release) }) }
 	defer release()
 
+	// One datagram sits in the blocked association, the queue absorbs exactly
+	// queueMaxDatagrams, and the extra capsules are rejected as the newest
+	// datagram while the reader keeps consuming the stream.
 	wire := datagramWire(strings.Repeat("q", 100))
-	for sent := 0; sent < 4*queueMaxDatagrams && server.Stats().DroppedQueue == 0; sent++ {
-		require.NoError(t, client.stream.SendDatagram(wire),
+	for range queueMaxDatagrams + 2 {
+		require.NoError(t, http3.WriteCapsule(capsuleWriter{w: client.stream}, datagramCapsuleType, wire),
 			"the client reader never blocks on a full queue")
 	}
 	require.Eventually(t, func() bool { return server.Stats().DroppedQueue > 0 },
