@@ -117,10 +117,8 @@ func parseHeadField(line string) (HeaderField, error) {
 	if strings.ContainsFunc(value, func(r rune) bool { return r == 0 }) {
 		return HeaderField{}, errHeadNUL
 	}
-	if strings.EqualFold(name, "Content-Length") {
-		if _, err := strconv.ParseUint(value, 10, 63); err != nil {
-			return HeaderField{}, fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
-		}
+	if !validContentLengthField(name, value) {
+		return HeaderField{}, fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
 	}
 	return HeaderField{Name: name, Value: value}, nil
 }
@@ -249,6 +247,7 @@ func (s *headScanner) finishLine() (bool, error) {
 	if contentEnd == start {
 		return true, nil
 	}
+	// String() aliases the builder mid-write; checkHeadField reads it synchronously and never retains it.
 	if err := checkHeadField(s.builder.String()[start:contentEnd]); err != nil {
 		return false, err
 	}
@@ -292,13 +291,16 @@ func materializeHead(text string, spans []headLineSpan) (*Head, error) {
 	for _, span := range spans[1:] {
 		field, err := parseHeadField(text[span.start:span.end])
 		if err != nil {
-			// Unreachable: checkHeadField validated the same line, but the
-			// materializer stays the single owner of field values.
+			// Unreachable: checkHeadField validated the same line with the same
+			// helpers, but the materializer stays the single owner of field
+			// values.
 			return nil, err
 		}
 		head.Fields = append(head.Fields, field)
 		switch {
-		case strings.EqualFold(field.Name, "Content-Length"):
+		// The helper is equal to strings.EqualFold for this literal (no s/k);
+		// TestContentLengthNameFoldingMatchesEqualFold pins it.
+		case equalFoldASCII(field.Name, "Content-Length"):
 			sawCL = true
 		case strings.EqualFold(field.Name, "Transfer-Encoding"):
 			sawTE = true
@@ -333,14 +335,15 @@ func checkHeadField(line string) error {
 	if strings.IndexByte(value, 0) >= 0 {
 		return errHeadNUL
 	}
-	if equalFoldASCII(name, "Content-Length") && !validContentLength(value) {
+	if !validContentLengthField(name, value) {
 		return fmt.Errorf("%w: Content-Length %q", errHeadMalformedField, value)
 	}
 	return nil
 }
 
 // validContentLength reports whether value is the decimal form ParseUint
-// accepts for a 63-bit Content-Length.
+// accepts for a 63-bit Content-Length: base 10 rejects signs and underscores,
+// leading zeros are accepted, and the bound is 1<<63-1 (the limit below).
 func validContentLength(value string) bool {
 	if value == "" {
 		return false
@@ -384,21 +387,75 @@ func equalFoldASCII(name, literal string) bool {
 	return true
 }
 
-// writeHead serializes a head in arrival order and casing.
+// validContentLengthField reports whether a field that may be a Content-Length
+// carries an acceptable value. It is the single validator behind both the
+// scanner (checkHeadField) and the materializer (parseHeadField), so the two
+// validation points cannot drift.
+//
+// The name test is equalFoldASCII, which for this literal accepts exactly the
+// names strings.EqualFold accepts: Unicode simple folding compares one rune to
+// one rune, and no non-ASCII rune folds to any letter of "Content-Length"
+// (TestContentLengthNameFoldingMatchesEqualFold scans the whole rune space and
+// pins that). A name that merely looks like the header, such as a Roman-numeral
+// lookalike, is not a Content-Length for either parser.
+func validContentLengthField(name, value string) bool {
+	return !equalFoldASCII(name, "Content-Length") || validContentLength(value)
+}
+
+// writeHead serializes a head in arrival order and casing. The whole head is
+// assembled in one exact-size buffer and emitted in one write: concatenating
+// line by line allocated a string and a byte copy per call, and a single write
+// is also the natural unit for a net.Conn.
 func writeHead(w io.Writer, head *Head) error {
 	if head == nil {
 		return nil
 	}
-	if _, err := io.WriteString(w, head.Line+"\r\n"); err != nil {
-		return err
-	}
-	for _, field := range head.Fields {
-		if _, err := io.WriteString(w, field.Name+": "+field.Value+"\r\n"); err != nil {
-			return err
-		}
-	}
-	_, err := io.WriteString(w, "\r\n")
+	out := make([]byte, 0, len(head.Line)+len("\r\n")+fieldsSize(head.Fields)+len("\r\n"))
+	out = append(out, head.Line...)
+	out = append(out, "\r\n"...)
+	out = appendHeadFields(out, head.Fields)
+	out = append(out, "\r\n"...)
+	_, err := w.Write(out)
 	return err
+}
+
+// writeForwardedHead emits a forwarded request head whose start line is still
+// three tokens. Building the bytes from parts keeps the forwarded path free of
+// a per-request Head and of the concatenated start-line string, while emitting
+// exactly what writeHead emits for the equivalent Head.
+func writeForwardedHead(w io.Writer, method, target, version string, fields []HeaderField) error {
+	lineSize := len(method) + len(target) + len(version) + len(" ") + len(" ")
+	out := make([]byte, 0, lineSize+len("\r\n")+fieldsSize(fields)+len("\r\n"))
+	out = append(out, method...)
+	out = append(out, ' ')
+	out = append(out, target...)
+	out = append(out, ' ')
+	out = append(out, version...)
+	out = append(out, "\r\n"...)
+	out = appendHeadFields(out, fields)
+	out = append(out, "\r\n"...)
+	_, err := w.Write(out)
+	return err
+}
+
+// fieldsSize returns the serialized size of every field line.
+func fieldsSize(fields []HeaderField) int {
+	size := 0
+	for _, field := range fields {
+		size += len(field.Name) + len(": ") + len(field.Value) + len("\r\n")
+	}
+	return size
+}
+
+// appendHeadFields appends every field line in arrival order and casing.
+func appendHeadFields(out []byte, fields []HeaderField) []byte {
+	for _, field := range fields {
+		out = append(out, field.Name...)
+		out = append(out, ": "...)
+		out = append(out, field.Value...)
+		out = append(out, "\r\n"...)
+	}
+	return out
 }
 
 // hopByHopNames is the fixed hop-by-hop set (§15.4).
@@ -457,15 +514,17 @@ func hasChunkedToken(value string) bool {
 	return false
 }
 
-// fieldValues returns every value of the named field in arrival order.
-func fieldValues(fields []HeaderField, name string) []string {
-	values := make([]string, 0, 1)
+// appendFieldValues appends every value of the named field in arrival order to dst.
+// The caller owns the destination, so a stack buffer keeps the scan free of
+// per-request allocations; append grows it when a head repeats a field more
+// than the caller reserved.
+func appendFieldValues(dst []string, fields []HeaderField, name string) []string {
 	for _, field := range fields {
 		if strings.EqualFold(field.Name, name) {
-			values = append(values, field.Value)
+			dst = append(dst, field.Value)
 		}
 	}
-	return values
+	return dst
 }
 
 // firstFieldValue returns the first value of the named field.
@@ -518,7 +577,10 @@ func commonContentLength(values []string) (int64, error) {
 // requestFraming derives the request body framing (§15.4).
 func requestFraming(head *Head) (bodyFraming, error) {
 	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
-	contentLengths := fieldValues(head.Fields, "Content-Length")
+	// Four duplicate Content-Length values cover every legitimate client;
+	// append grows the slice on a crafted head with more.
+	var contentLengthScratch [4]string
+	contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length")
 	if hasTE && len(contentLengths) > 0 {
 		return bodyFraming{}, errHeadFramingConflict
 	}
@@ -556,7 +618,9 @@ func responseFraming(head *Head, status int, requestMethod string) (bodyFraming,
 		}
 		return bodyFraming{mode: framingChunked}, nil
 	}
-	if contentLengths := fieldValues(head.Fields, "Content-Length"); len(contentLengths) > 0 {
+	var contentLengthScratch [4]string
+	contentLengths := appendFieldValues(contentLengthScratch[:0], head.Fields, "Content-Length")
+	if len(contentLengths) > 0 {
 		length, err := commonContentLength(contentLengths)
 		if err != nil {
 			return bodyFraming{}, err
@@ -672,13 +736,15 @@ func parseChunkSize(line string) (int64, error) {
 	return int64(size), nil
 }
 
-// headStatus extracts the status code from a response status line.
+// headStatus extracts the status code from a response status line. The line is
+// split in place: no part slice is materialized per response.
 func headStatus(line string) (int, error) {
-	parts := strings.SplitN(line, " ", 3)
-	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+	version, rest, ok := strings.Cut(line, " ")
+	if !ok || !strings.HasPrefix(version, "HTTP/") {
 		return 0, fmt.Errorf("rotate: malformed status line %q", line)
 	}
-	status, err := strconv.Atoi(parts[1])
+	code, _, _ := strings.Cut(rest, " ")
+	status, err := strconv.Atoi(code)
 	if err != nil || status < 100 || status > 599 {
 		return 0, fmt.Errorf("rotate: malformed status code in %q", line)
 	}

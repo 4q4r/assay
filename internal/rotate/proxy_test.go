@@ -966,11 +966,82 @@ func TestProxyUpgradeForwardedAnd101Relayed(t *testing.T) {
 	upgrade, ok := headFieldValue(forwarded.Fields, "Upgrade")
 	require.True(t, ok, "Upgrade is forwarded when the request carries it")
 	assert.Equal(t, "websocket", upgrade)
-	connections := fieldValues(forwarded.Fields, "Connection")
+	connections := appendFieldValues(nil, forwarded.Fields, "Connection")
 	require.Len(t, connections, 1, "exactly one synthesized Connection field")
 	assert.Equal(t, "Upgrade", connections[0])
 	_, dropped := headFieldValue(forwarded.Fields, "X-Drop")
 	assert.False(t, dropped, "the client's other Connection tokens stay stripped")
+}
+
+// TestForwardedHeadByteIdentity pins the bytes the plain forwarding path
+// emits. Every expected string below was captured from the pre-change
+// buildForwardedHead+writeHead path in a clean checkout, so the test compares
+// today's bytes against the previous implementation rather than against a
+// reimplementation of it. Both the retained buildForwardedHead view (the MITM
+// path still uses it) and the plain path's forwardedFields+writeForwardedHead
+// must reproduce the same literals.
+func TestForwardedHeadByteIdentity(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "ordered fields and casing",
+			raw:  testHeadRaw,
+			want: "GET /x?q=1 HTTP/1.1\r\nHost: example.com\r\nx-lower: a\r\nX-MiXeD: b\r\nAccept: */*\r\n\r\n",
+		},
+		{
+			name: "absolute-form bench request",
+			raw:  "GET http://origin.bench/bench HTTP/1.1\r\nHost: origin.bench\r\n\r\n",
+			want: "GET http://origin.bench/bench HTTP/1.1\r\nHost: origin.bench\r\n\r\n",
+		},
+		{
+			name: "upgrade token restores the pair at the end",
+			raw: "GET /h2c HTTP/1.1\r\nHost: example.com\r\n" +
+				"Connection: keep-alive, Upgrade\r\nUpgrade: h2c\r\nX-Drop: 1\r\n\r\n",
+			want: "GET /h2c HTTP/1.1\r\nHost: example.com\r\nX-Drop: 1\r\n" +
+				"Upgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+		},
+		{
+			name: "bare upgrade is stripped",
+			raw:  "GET /no-upgrade HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\n\r\n",
+			want: "GET /no-upgrade HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		},
+		{
+			name: "empty upgrade value is stripped",
+			raw:  "GET /empty-upgrade HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: \r\n\r\n",
+			want: "GET /empty-upgrade HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		},
+		{
+			name: "proxy authorization never reaches the origin",
+			raw:  "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic eA==\r\n\r\n",
+			want: "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			head := mustReadHead(t, tc.raw)
+			method, target, version, err := parseRequestLine(head.Line)
+			require.NoError(t, err)
+
+			var plain bytes.Buffer
+			require.NoError(t, writeForwardedHead(&plain, method, target, version, forwardedFields(head.Fields)))
+			assert.Equal(t, tc.want, plain.String())
+
+			var mitm bytes.Buffer
+			require.NoError(t, writeHead(&mitm, buildForwardedHead(method, target, version, head.Fields)))
+			assert.Equal(t, tc.want, mitm.String(), "the Head-shaped path stays byte-identical")
+		})
+	}
+
+	var empty bytes.Buffer
+	require.NoError(t, writeForwardedHead(&empty, "GET", "/", "HTTP/1.1", nil))
+	assert.Equal(t, "GET / HTTP/1.1\r\n\r\n", empty.String())
+
+	failing := writerFunc(func([]byte) (int, error) { return 0, errTestWrite })
+	require.ErrorIs(t, writeForwardedHead(failing, "GET", "/", "HTTP/1.1", nil), errTestWrite,
+		"the writer's error reaches the caller unchanged")
 }
 
 // TestProxyUpgradeSynthesisRequiresConnectionToken pins R41: a bare Upgrade
@@ -993,7 +1064,7 @@ func TestProxyUpgradeSynthesisRequiresConnectionToken(t *testing.T) {
 	forwarded := up.capturedHead(t)
 	_, hasUpgrade := headFieldValue(forwarded.Fields, "Upgrade")
 	assert.False(t, hasUpgrade, "Upgrade without the Connection token is stripped")
-	assert.Empty(t, fieldValues(forwarded.Fields, "Connection"), "no Connection: Upgrade is synthesized")
+	assert.Empty(t, appendFieldValues(nil, forwarded.Fields, "Connection"), "no Connection: Upgrade is synthesized")
 }
 
 // TestProxyEarly101BecomesTunnel pins R42: a 101 that arrives before the
@@ -1034,7 +1105,7 @@ func TestProxyEarly101BecomesTunnel(t *testing.T) {
 	assert.Equal(t, "ping", string(echo))
 
 	forwarded := up.capturedHead(t)
-	connections := fieldValues(forwarded.Fields, "Connection")
+	connections := appendFieldValues(nil, forwarded.Fields, "Connection")
 	require.Len(t, connections, 1)
 	assert.Equal(t, "Upgrade", connections[0])
 }
