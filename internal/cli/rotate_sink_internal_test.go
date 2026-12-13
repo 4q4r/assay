@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,11 +33,15 @@ type rotationUpdate struct {
 // fakeRotationEngine is the pipeline's engine seam double.
 type fakeRotationEngine struct {
 	mu         sync.Mutex
+	onUpdate   func()
 	updates    []rotationUpdate
 	reconciles [][]string
 }
 
 func (f *fakeRotationEngine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, live []string) {
+	if f.onUpdate != nil {
+		f.onUpdate()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, rotationUpdate{sel: sel, geo: geo, live: append([]string(nil), live...)})
@@ -108,6 +111,16 @@ func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
 	require.NoError(t, store.WriteGeo(p.geoBase, []*model.GeoRecord{geoRec}))
 
 	engine := &fakeRotationEngine{}
+	var (
+		selectionAtUpdate *model.Selection
+		selectionErr      error
+	)
+	engine.onUpdate = func() {
+		// Behavioural ordering pin: Engine.Update runs AFTER the sole
+		// selection.json writer, so the file must already be readable (and
+		// carry this selection) at the moment the engine is fed.
+		selectionAtUpdate, selectionErr = store.ReadSelection(p.selection)
+	}
 	installFakeRotation(t, engine, &fakeRotationFlows{})
 
 	cmd := &cobra.Command{}
@@ -123,21 +136,17 @@ func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
 	assert.Equal(t, []string{"pool-de-01"}, updates[0].live,
 		"live tags come from the running core (R20)")
 
-	// Call-site pin: the update lands AFTER the sole selection.json writer.
-	src, err := os.ReadFile("pipeline.go")
-	require.NoError(t, err)
-	norm := strings.Join(strings.Fields(string(src)), " ")
-	writeIdx := strings.Index(norm, "store.WriteSelection(p.selection, sel)")
-	updateIdx := strings.Index(norm, "updateRotationAfterSelection(sel, nodes, geoRecs)")
-	require.Positive(t, writeIdx, "selection writer present")
-	require.Positive(t, updateIdx, "rotation update present")
-	assert.Greater(t, updateIdx, writeIdx,
-		"Engine.Update runs after selection.json is written")
+	require.NoError(t, selectionErr, "selection.json must exist when Engine.Update runs")
+	require.NotNil(t, selectionAtUpdate)
+	require.Len(t, selectionAtUpdate.Nodes, 1)
+	assert.Equal(t, n1.Key, selectionAtUpdate.Nodes[0].Key,
+		"Engine.Update sees the same selection the stage just persisted")
 }
 
 // TestPipelineReconcilesAfterStreamingApply pins the streaming hook: the
-// applied live tag set reaches Engine.Reconcile and the flow registry, and the
-// production stream.Config installs that exact callback.
+// applied live tag set reaches Engine.Reconcile and the flow registry. The
+// production stream.Config installing this callback is pinned behaviourally
+// from the captured config in TestStreamingWiring (no source-text scan).
 func TestPipelineReconcilesAfterStreamingApply(t *testing.T) {
 	engine := &fakeRotationEngine{}
 	flows := &fakeRotationFlows{}
@@ -154,11 +163,4 @@ func TestPipelineReconcilesAfterStreamingApply(t *testing.T) {
 		"the applied tag set is reconciled in deterministic order")
 	assert.Equal(t, [][]string{{"pool-de-01", "pool-us-02"}}, flows.recorded(),
 		"flows pinned to removed tags are closed with the same set")
-
-	// Call-site pin: the streaming coordinator receives the callback.
-	src, err := os.ReadFile("pipeline.go")
-	require.NoError(t, err)
-	norm := strings.Join(strings.Fields(string(src)), " ")
-	assert.Contains(t, norm, "OnApply: reconcileRotationAfterApply",
-		"stream.Config carries the rotation apply hook")
 }
