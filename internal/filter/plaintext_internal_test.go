@@ -112,6 +112,16 @@ func TestPublicPlaintextRefusal(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "domain with a private suffix but no label boundary (notexample.com)",
+			link: "vless://u@notexample.com:443?type=tcp#p",
+			want: true,
+		},
+		{
+			name: "domain carrying a private suffix in a longer label (foo.localdomainx)",
+			link: "vless://u@foo.localdomainx:443?type=tcp#p",
+			want: true,
+		},
+		{
 			name: "public provider domain is not exempt",
 			link: "vless://u@api.vpnprovider.net:443?type=tcp#p",
 			want: true,

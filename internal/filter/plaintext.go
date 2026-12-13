@@ -35,8 +35,11 @@ var dotlessDomain = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // transport security is refused unless the VLESS config carries real
 // encryption, a Trojan one likewise, and both are exempt only when the dial
 // address is private/loopback/link-local or a private-domain name. A single
-// offender makes the core exit 23 and takes its whole probe batch down, so
-// the filter refuses it before a batch can be rendered.
+// offender makes the core exit 23 and takes its whole probe batch down. The
+// pre-existing security rule already dropped these nodes; this refusal is
+// classification-only — it names the core rule and gives the existing drop
+// its own class, and it keeps that refusal explicit on any future path that
+// feeds nodes straight to filter.Run.
 //
 // Two deliberate semantics of this port: the rule reads the node's declared
 // security (the datum the ingest security rule already keys on) and is
