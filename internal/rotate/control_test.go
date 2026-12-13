@@ -91,13 +91,12 @@ func newControlFixture(t *testing.T) *controlFixture {
 
 // controlTestTimeout bounds client-side waits in these tests. It is a safety
 // net, not the remedy for a slow daemon: every reply is read as one frame, so
-// a correct exchange never waits for the peer's close, which Windows AF_UNIX
-// can lose entirely (golang/go#83125). The wait stays bounded so a real hang
-// fails the test instead of stalling the CI job.
+// a correct exchange never waits for the peer's close. The wait stays bounded
+// so a real hang fails the test instead of stalling the CI job.
 const controlTestTimeout = 30 * time.Second
 
-// exchange sends one raw control body and returns everything the daemon
-// replied. The caller decides whether a reply is expected at all.
+// exchange sends one raw control body over the control socket and returns the
+// one reply frame. The caller decides whether a reply is expected at all.
 func exchange(t *testing.T, socket, raw string) ([]byte, error) {
 	t.Helper()
 	dialer := &net.Dialer{Timeout: controlTestTimeout}
@@ -106,21 +105,24 @@ func exchange(t *testing.T, socket, raw string) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	return exchangeConn(t, conn, raw)
+}
+
+// exchangeConn performs one control round trip on conn: it bounds the wait,
+// writes the body and returns the one newline-terminated reply frame. It never
+// waits for the peer's close: on Windows a Read that is pending when the peer
+// closes can miss the close even though it already happened, and then block
+// until its deadline, while a later Read returns 0, io.EOF at once
+// (golang/go#83125).
+func exchangeConn(t *testing.T, conn net.Conn, raw string) ([]byte, error) {
+	t.Helper()
 	if err := conn.SetDeadline(time.Now().Add(controlTestTimeout)); err != nil {
 		return nil, err
 	}
 	if _, err := io.WriteString(conn, raw); err != nil {
 		return nil, err
 	}
-	return readControlReply(bufio.NewReader(conn))
-}
-
-// readControlReply reads exactly one newline-terminated reply frame. It never
-// waits for the peer's close: Windows AF_UNIX can lose a close that lands
-// around a pending Read, and io.ReadAll then blocks until its deadline even
-// though the whole reply already arrived (golang/go#83125).
-func readControlReply(reply *bufio.Reader) ([]byte, error) {
-	return reply.ReadBytes('\n')
+	return bufio.NewReader(conn).ReadBytes('\n')
 }
 
 // callInto sends one JSON request and decodes the single JSON reply into out.
@@ -152,25 +154,91 @@ func tokenRequest(t *testing.T, token, verb string) string {
 	return string(raw) + "\n"
 }
 
-// TestControlReplyDoesNotWaitForPeerClose pins the harness contract that one
-// reply is read as a frame, never to EOF. Windows AF_UNIX can lose a peer close
-// that lands around a pending Read: io.ReadAll then returns the complete reply
-// together with a deadline timeout (golang/go#83125), which is exactly how the
-// control tests failed on the windows-latest -race leg. The fake peer answers
-// and stays open, modelling that lost close.
-func TestControlReplyDoesNotWaitForPeerClose(t *testing.T) {
+// startControlPeer answers one control connection on a temp unix socket with
+// the stable malformed reply. With closeAfterReply it closes the connection
+// after writing; the returned channel reports that the peer finished, so a test
+// can post its next Read only after the close already happened.
+func startControlPeer(t *testing.T, closeAfterReply bool) (string, <-chan struct{}) {
+	t.Helper()
+	socket := filepath.Join(shortSocketDir(t), "peer.sock")
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(context.Background(), "unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	done := make(chan struct{})
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+		_, _ = bufio.NewReader(conn).ReadBytes('\n')
+		_, _ = io.WriteString(conn, `{"error":"malformed"}`+"\n")
+		if closeAfterReply {
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
+	return socket, done
+}
+
+// TestExchangeReadsReplyWithoutPeerClose pins the harness contract that one
+// reply comes back without observing the peer's close. On Windows a Read that
+// is pending when the peer closes can miss the close even though it already
+// happened: io.ReadAll then returns the complete reply together with a deadline
+// timeout, which is exactly how the control tests failed on the windows-latest
+// -race leg (golang/go#83125). Both peers here answer and stay open, modelling
+// a close the client's Read never saw.
+func TestExchangeReadsReplyWithoutPeerClose(t *testing.T) {
+	request := tokenRequest(t, "token", "status")
+	// The conn-level core, against a pipe peer that never closes.
 	client, peer := net.Pipe()
 	t.Cleanup(func() {
 		_ = client.Close()
 		_ = peer.Close()
 	})
 	go func() {
+		_, _ = bufio.NewReader(peer).ReadBytes('\n')
 		_, _ = io.WriteString(peer, `{"error":"malformed"}`+"\n")
 	}()
-	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
-	reply, err := readControlReply(bufio.NewReader(client))
+	reply, err := exchangeConn(t, client, request)
 	require.NoError(t, err, "the reply is complete; the peer's close is not part of it")
 	assert.JSONEq(t, `{"error":"malformed"}`, string(reply))
+
+	// The real entry point, over the dial and the shared deadline.
+	socket, _ := startControlPeer(t, false)
+	reply, err = exchange(t, socket, request)
+	require.NoError(t, err, "the reply is complete; the peer's close is not part of it")
+	assert.JSONEq(t, `{"error":"malformed"}`, string(reply))
+}
+
+// TestExchangeConnSeesReplyThenPeerClose pins the lifecycle the EOF drain used
+// to assert: after the reply frame, a later Read observes the peer's close as
+// io.EOF. The peer closes first and the test waits for it, because a Read
+// pending while the close lands can miss it; once the close has happened, the
+// next Read returns 0, io.EOF at once (golang/go#83125).
+func TestExchangeConnSeesReplyThenPeerClose(t *testing.T) {
+	socket, done := startControlPeer(t, true)
+	dialer := &net.Dialer{Timeout: controlTestTimeout}
+	conn, err := dialer.DialContext(context.Background(), "unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	reply, err := exchangeConn(t, conn, tokenRequest(t, "token", "status"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"error":"malformed"}`, string(reply))
+	<-done
+	var extra [1]byte
+	n, err := conn.Read(extra[:])
+	assert.Zero(t, n)
+	require.ErrorIs(t, err, io.EOF, "the reply frame is followed by the peer's close")
 }
 
 // TestControlMissingToken pins the token gate: no token field is unauthorized,
