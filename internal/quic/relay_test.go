@@ -644,16 +644,22 @@ func (r *blockingRelay) Close() error {
 // unreliable (RFC 9221) and quic-go silently discards them when its bounded
 // receive queues overflow — maxDatagramRcvQueueLen (128) on the connection and
 // streamDatagramQueueLen (32) on the HTTP/3 stream — so a client-side burst
-// cannot deterministically raise the flow queue to its ceiling: 1024 tight
-// 100-byte SendDatagram calls delivered 32, 32, 32, 32, 64 and 128 datagrams
-// for bursts of 32..1024 at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2.
-// The count ceiling needs 257 reads, so at GOMAXPROCS=1 the drop can never
-// happen and the assertion below fails 100% of the time whatever the timeout.
+// cannot reliably raise the flow queue to its ceiling: 1024 tight 100-byte
+// SendDatagram calls delivered 32, 32, 32, 32, 64 and 128 datagrams for bursts
+// of 32..1024 at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2. The queue
+// absorbs 256 datagrams and the blocked association one more, so the 258th
+// read is the first one that can be rejected. On the base commit the
+// assertion failed 100/100 in one -race -cpu=1 sweep, and an independent
+// review measured 19/20 (95%) failures at -cpu=1, 1/20 at -cpu=2 and 0/20 at
+// GOMAXPROCS=12. Those passes are luck, not correctness: a higher-P run
+// delivered 433 of 1024, which is above the 258-read threshold, so whether the
+// queue fills inside the 5 s window is decided by scheduler interleaving
+// between the send pump and the reader, not by the queue contract under test.
 // A DATAGRAM capsule (RFC 9297) travels on a reliable request stream, so every
 // capsule reaches readClient and queueMaxDatagrams+2 writes overflow the queue
-// deterministically. Both media feed the same readClient, datagramQueue and
-// drop accounting; native datagrams keep their integrity coverage in
-// TestDatagramIntegrityUnderScratchReuse.
+// deterministically on any GOMAXPROCS. Both media feed the same readClient,
+// datagramQueue and drop accounting; native datagrams keep their integrity
+// coverage in TestDatagramIntegrityUnderScratchReuse.
 func TestRelayQueueOverflowDropsWithoutBlocking(t *testing.T) {
 	relay := newBlockingRelay()
 	server, flows := startDatagramServer(t, &fakeDialer{relay: relay}, 1200, nil)
