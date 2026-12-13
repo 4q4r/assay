@@ -336,8 +336,9 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	// measured it firing in 199 of 200 base runs at -race -cpu=1 on its
 	// machine (this machine: 198 of 200), so what was removed is a ~0.5%
 	// timing flake, not an unreachable assertion. The consequence is that the
-	// end-to-end byte-ceiling path through readClient is no longer covered by
-	// this test; the byte predicate now survives only at queue.push
+	// end-to-end path through the transport no longer covers the byte
+	// ceiling; the byte predicate stays pinned at the reader seam
+	// (TestReadClientQueueByteCeilingDrops) and at queue.push
 	// (TestDatagramQueueByteCeilingRejects).
 	const clientBurst = 32
 	for seq := range clientBurst {
