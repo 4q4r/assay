@@ -652,9 +652,9 @@ func (r *blockingRelay) Close() error {
 // a property of the queue. On one machine, 1024 tight 100-byte SendDatagram
 // calls delivered 32, 32, 32, 32, 64 and 128 datagrams for bursts of 32..1024
 // at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2. On the base commit, one
-// -race -cpu=1 sweep failed 100/100 here, while reviews on their own machines
-// measured 10/10 and 19/20 (95%) at -cpu=1, 1/20 at -cpu=2 and 0/20 at
-// GOMAXPROCS=12. Those passes are luck, not correctness: the higher-P run
+// -race -cpu=1 sweep on the author's machine failed 100/100, while reviews on
+// their own machines measured 10/10 and 19/20 (95%) at -cpu=1, 1/20 at -cpu=2
+// and 0/20 at GOMAXPROCS=12. Those passes are luck, not correctness: the higher-P run
 // delivered 433 of 1024, above the 258-read threshold, so whether the queue
 // fills inside the 5 s window is decided by scheduler interleaving between the
 // send pump and the reader, not by the queue contract under test.

@@ -334,8 +334,9 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	// increment the old loop could produce was a byte rejection: the assertion
 	// removed here was a working end-to-end byte-ceiling test. The review
 	// measured it firing in 199 of 200 base runs at -race -cpu=1 on its
-	// machine (this machine: 198 of 200), so what was removed is a ~0.5%
-	// timing flake, not an unreachable assertion. Those rates are one-machine
+	// machine (this machine: 198 of 200; the delta review: 99 of 100), so what
+	// was removed is a timing flake failing ~0.5–1% of runs on each machine
+	// measured, not an unreachable assertion. Those rates are one-machine
 	// measurements and vary by host; the invariant is the race between the
 	// client's paced burst and the reader, not the percentage. The consequence
 	// is that the end-to-end path through the transport no longer covers the
