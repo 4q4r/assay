@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -227,6 +228,57 @@ var errTestWrite = errors.New("test: write failed")
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestHeadWritersAllocateOneBuffer pins the single-buffer property of both head
+// writers, which the byte goldens cannot see: a line-at-a-time writeHead
+// (mutant M5) and an under-counted fieldsSize (mutant M1b) re-emit identical
+// bytes while adding an allocation per line or a growth copy, and only the
+// count separates them from the one-write implementation.
+//
+// The count is deterministic, so == 1 is the contract rather than a tolerance:
+// each call allocates exactly one byte slice (the assembled head) and hands it
+// to io.Discard, which never allocates; AllocsPerRun warms up once and pins
+// GOMAXPROCS to 1, so no other goroutine pollutes the Mallocs delta. A second
+// allocation means the head was emitted piecewise or the buffer had to grow.
+// Stability is proven with -count=50.
+func TestHeadWritersAllocateOneBuffer(t *testing.T) {
+	oneFieldHead := &Head{
+		Line:   "GET /x HTTP/1.1",
+		Fields: []HeaderField{{Name: "Host", Value: "example.com"}},
+	}
+	fiveFieldHead := &Head{
+		Line: "HTTP/1.1 200 OK",
+		Fields: []HeaderField{
+			{Name: "Content-Length", Value: "0"},
+			{Name: "Content-Type", Value: "text/plain"},
+			{Name: "X-Dup", Value: "one"},
+			{Name: "X-Dup", Value: "two"},
+			{Name: "X-Empty", Value: ""},
+		},
+	}
+	oneField := []HeaderField{{Name: "Host", Value: "example.com"}}
+	cases := []struct {
+		name  string
+		write func()
+	}{
+		{"writeHead/one-field", func() { _ = writeHead(io.Discard, oneFieldHead) }},
+		{"writeHead/five-fields", func() { _ = writeHead(io.Discard, fiveFieldHead) }},
+		{"writeForwardedHead/no-fields", func() {
+			_ = writeForwardedHead(io.Discard, "GET", "/x", "HTTP/1.1", nil)
+		}},
+		{"writeForwardedHead/one-field", func() {
+			_ = writeForwardedHead(io.Discard, "GET", "/x", "HTTP/1.1", oneField)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := testing.AllocsPerRun(100, tc.write); got != 1 {
+				t.Errorf("%s: %v allocs/call, want exactly 1.00: the head must be assembled in one exact-size buffer and emitted in one write",
+					tc.name, got)
+			}
+		})
+	}
+}
 
 // TestHeadStatusVerdicts pins headStatus's exact verdict and error class for
 // the shapes a status line can take: the code is the token between the first

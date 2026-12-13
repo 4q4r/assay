@@ -468,8 +468,7 @@ func (s *Server) authorized(fields []HeaderField) bool {
 		if !strings.EqualFold(field.Name, "Proxy-Authorization") {
 			continue
 		}
-		value := field.Value
-		scheme, encoded, ok := strings.Cut(value, " ")
+		scheme, encoded, ok := strings.Cut(field.Value, " ")
 		if !ok || !strings.EqualFold(scheme, "Basic") {
 			continue
 		}

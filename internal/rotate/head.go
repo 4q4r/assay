@@ -298,7 +298,9 @@ func materializeHead(text string, spans []headLineSpan) (*Head, error) {
 		}
 		head.Fields = append(head.Fields, field)
 		switch {
-		case strings.EqualFold(field.Name, "Content-Length"):
+		// The helper is equal to strings.EqualFold for this literal (no s/k);
+		// TestContentLengthNameFoldingMatchesEqualFold pins it.
+		case equalFoldASCII(field.Name, "Content-Length"):
 			sawCL = true
 		case strings.EqualFold(field.Name, "Transfer-Encoding"):
 			sawTE = true
@@ -512,7 +514,7 @@ func hasChunkedToken(value string) bool {
 	return false
 }
 
-// fieldValues appends every value of the named field in arrival order to dst.
+// appendFieldValues appends every value of the named field in arrival order to dst.
 // The caller owns the destination, so a stack buffer keeps the scan free of
 // per-request allocations; append grows it when a head repeats a field more
 // than the caller reserved.
