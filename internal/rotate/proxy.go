@@ -62,12 +62,15 @@ type Server struct {
 	engine   *Engine
 	cfg      config.RotateConfig
 	triggers []Trigger
-	clock    Clock
-	logOut   io.Writer
-	dial     func(ctx context.Context, network, address string) (net.Conn, error)
-	mitm     *interceptor
-	mimicry  mimicry.Shim
-	sessions *sessionRegistry
+	// inspectBody records whether any configured trigger tree reads the
+	// response body prefix. It is computed once at construction.
+	inspectBody bool
+	clock       Clock
+	logOut      io.Writer
+	dial        func(ctx context.Context, network, address string) (net.Conn, error)
+	mitm        *interceptor
+	mimicry     mimicry.Shim
+	sessions    *sessionRegistry
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
@@ -88,6 +91,12 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 		logOut:   opts.LogOut,
 		dial:     opts.Dial,
 		sessions: newSessionRegistry(engine),
+	}
+	for i := range triggers {
+		if triggers[i].When != nil && triggers[i].When.InspectsBody() {
+			server.inspectBody = true
+			break
+		}
 	}
 	if cfg.Intercept || cfg.QUIC.Enabled {
 		caDir := opts.caDir
@@ -730,7 +739,7 @@ func (s *Server) runAttempt(
 			attempt: attempt, upstream: upstream, upstreamBR: upstreamBR, start: attemptStart,
 		}, nil
 	}
-	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit())
+	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit(attempt.framing))
 	if prefixErr != nil {
 		_ = upstream.Close()
 		if isFramingProtocolError(prefixErr) {
@@ -813,7 +822,24 @@ func (s *Server) silentSwapEffective(trigger *Trigger) bool {
 	return s.cfg.SilentSwap
 }
 
-func (s *Server) inspectLimit() int {
+// inspectLimit is the response-body inspection budget for one origin framing.
+// A configuration whose trigger trees never read the body prefix does not
+// materialize the window: content-length and close bodies stream straight to
+// the client. Chunked keeps the configured budget because its bounded walk is
+// also the pre-commit framing validation (R40), and h2 passes bodyFraming{}
+// because it carries no chunk framing.
+//
+// A zero budget also moves where an under-delivered Content-Length is noticed:
+// the head is committed before the body is read, so a body shorter than its
+// declared length surfaces as a short body followed by a connection close
+// rather than as a pre-commit 502. That is the intended consequence of the
+// commit-before-body ordering — bytes already on the wire are never retracted
+// by injecting an error into a valid response — and the old 502 was a buffering
+// artifact of the window, which only ever covered bodies below its limit.
+func (s *Server) inspectLimit(framing bodyFraming) int {
+	if !s.inspectBody && framing.mode != framingChunked {
+		return 0
+	}
 	return int(min(s.cfg.InspectBody.Bytes, proxyMaxInspectBytes))
 }
 
@@ -973,7 +999,7 @@ func (s *Server) relayEarlyResponse(
 				return nil, true
 			}
 			attempt := &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}
-			prefix, prefixErr := readResponsePrefix(upstreamBR, framing, s.inspectLimit())
+			prefix, prefixErr := readResponsePrefix(upstreamBR, framing, s.inspectLimit(framing))
 			if prefixErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream body failed\n")
 				return nil, true
@@ -1091,6 +1117,69 @@ func readChunkedTrailers(raw []byte, br *bufio.Reader) ([]byte, error) {
 	}
 }
 
+// proxyRelayBufferCapacity bounds the free list that keeps the remaining-body
+// relay allocation-free. The buffers stay reachable, so unlike sync.Pool they
+// are not cleared by the garbage collector and the per-response allocation is
+// deterministic.
+const proxyRelayBufferCapacity = 64
+
+// proxyRelayBuffers is the streaming buffer free list for a content-length body
+// that was not inspected. The relay needs a buffer because the client is a
+// deadlineConn over a bufio.Reader, so io.CopyN can never splice and would
+// allocate a limit reader plus a 32 KiB copy buffer for every response.
+var proxyRelayBuffers = make(chan []byte, proxyRelayBufferCapacity)
+
+// relayBuffer borrows a relay buffer, allocating only when the free list is
+// empty, which caps the retained memory at proxyRelayBufferCapacity buffers.
+func relayBuffer() []byte {
+	select {
+	case buffer := <-proxyRelayBuffers:
+		return buffer
+	default:
+		return make([]byte, 32<<10)
+	}
+}
+
+// releaseRelayBuffer returns a buffer to the free list, dropping it when the
+// list is full.
+func releaseRelayBuffer(buffer []byte) {
+	select {
+	case proxyRelayBuffers <- buffer:
+	default:
+	}
+}
+
+// relayContentLength forwards exactly remaining body bytes, mirroring
+// io.CopyN's contract (io.EOF when the source ends early) without allocating.
+func relayContentLength(dst io.Writer, src io.Reader, remaining int64) error {
+	buffer := relayBuffer()
+	defer releaseRelayBuffer(buffer)
+	for remaining > 0 {
+		chunk := buffer
+		if int64(len(chunk)) > remaining {
+			chunk = chunk[:remaining]
+		}
+		read, err := src.Read(chunk)
+		if read > 0 {
+			written, writeErr := dst.Write(chunk[:read])
+			if writeErr != nil {
+				return writeErr
+			}
+			if written != read {
+				return io.ErrShortWrite
+			}
+			remaining -= int64(read)
+		}
+		if err != nil {
+			if remaining == 0 {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 // deliverResponse writes the origin head byte-identically, then the inspected
 // prefix and the remaining body (no re-framing, no decompression).
 func (s *Server) deliverResponse(
@@ -1119,7 +1208,7 @@ func (s *Server) deliverResponse(
 	case framingContentLength:
 		rest := attempt.framing.length - int64(len(prefix.raw))
 		if rest > 0 {
-			if _, err := io.CopyN(client, upstreamBR, rest); err != nil {
+			if err := relayContentLength(client, upstreamBR, rest); err != nil {
 				return err
 			}
 		}

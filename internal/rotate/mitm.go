@@ -1081,7 +1081,7 @@ func (s *Server) exchangeMITMH2Origin(
 	attempt.h2resp = response
 	attempt.status = response.StatusCode
 	attempt.header = response.Header.Clone()
-	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit())
+	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit(bodyFraming{mode: framingNone}))
 	if err != nil {
 		return err
 	}
@@ -1155,7 +1155,7 @@ func (s *Server) exchangeMITMH2Shaped(
 	}
 	attempt.status = response.Status
 	attempt.header = response.Headers.Clone()
-	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit())
+	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit(bodyFraming{mode: framingNone}))
 	if err != nil {
 		return err
 	}
@@ -1228,7 +1228,7 @@ func (s *Server) readMITMResponse(attempt *mitmAttempt, method string, interim i
 		if status == http.StatusSwitchingProtocols {
 			return nil
 		}
-		prefix, err := readResponsePrefix(attempt.br, framing, s.inspectLimit())
+		prefix, err := readResponsePrefix(attempt.br, framing, s.inspectLimit(framing))
 		if err != nil {
 			return err
 		}
@@ -1572,8 +1572,7 @@ func (s *Server) copyH1BodyToH2(w io.Writer, attempt *mitmAttempt) error {
 		if remaining <= 0 {
 			return nil
 		}
-		_, err := io.CopyN(w, attempt.br, remaining)
-		return err
+		return relayContentLength(w, attempt.br, remaining)
 	case framingChunked:
 		decoded := httputil.NewChunkedReader(io.MultiReader(bytes.NewReader(attempt.prefix.raw), attempt.br))
 		if _, err := io.CopyN(io.Discard, decoded, int64(len(attempt.prefix.facts))); err != nil {
