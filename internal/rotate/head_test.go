@@ -163,6 +163,111 @@ func TestReadHeadMatchesRawScan(t *testing.T) {
 	}
 }
 
+// TestWriteHeadExactBytes pins the exact bytes writeHead emits. The expected
+// strings are literals (start line, CRLF, "Name: Value" in arrival order, the
+// terminating CRLF), not values computed the same way as the serializer, so a
+// reconstruction that drops a separator, reorders a field, trims a value or
+// changes the terminator fails here byte for byte.
+func TestWriteHeadExactBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		head *Head
+		want string
+	}{
+		{
+			name: "request with one field",
+			head: &Head{Line: "GET /x HTTP/1.1", Fields: []HeaderField{{Name: "Host", Value: "example.com"}}},
+			want: "GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		},
+		{
+			name: "response without fields",
+			head: &Head{Line: "HTTP/1.1 204 No Content"},
+			want: "HTTP/1.1 204 No Content\r\n\r\n",
+		},
+		{
+			name: "duplicates, casing, empty and spaced values",
+			head: &Head{Line: "HTTP/1.1 200 OK", Fields: []HeaderField{
+				{Name: "x-lower", Value: "a"},
+				{Name: "X-Dup", Value: "one"},
+				{Name: "X-Dup", Value: "two"},
+				{Name: "X-Empty", Value: ""},
+				{Name: "X-Spaces", Value: " a b "},
+			}},
+			want: "HTTP/1.1 200 OK\r\nx-lower: a\r\nX-Dup: one\r\nX-Dup: two\r\nX-Empty: \r\nX-Spaces:  a b \r\n\r\n",
+		},
+		{
+			name: "non-ascii value",
+			head: &Head{Line: "GET / HTTP/1.1", Fields: []HeaderField{{Name: "X-Name", Value: "значение"}}},
+			want: "GET / HTTP/1.1\r\nX-Name: значение\r\n\r\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			require.NoError(t, writeHead(&out, tc.head))
+			assert.Equal(t, tc.want, out.String())
+		})
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, writeHead(&out, nil))
+	assert.Zero(t, out.Len(), "a nil head emits nothing")
+
+	failing := writerFunc(func([]byte) (int, error) { return 0, errTestWrite })
+	require.ErrorIs(t, writeHead(failing, &Head{Line: "GET / HTTP/1.1"}), errTestWrite,
+		"the writer's error reaches the caller unchanged")
+}
+
+// errTestWrite is the sentinel the failing writer returns.
+var errTestWrite = errors.New("test: write failed")
+
+// writerFunc adapts a function to io.Writer for the failure-path assertion.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestHeadStatusVerdicts pins headStatus's exact verdict and error class for
+// the shapes a status line can take: the code is the token between the first
+// and second space, a trailing space yields an empty token, and only a missing
+// space or a non-HTTP prefix is a malformed status line.
+func TestHeadStatusVerdicts(t *testing.T) {
+	cases := []struct {
+		line    string
+		status  int
+		message string // "line", "code" or "" for success
+	}{
+		{line: "HTTP/1.1 200 OK", status: 200},
+		{line: "HTTP/1.1 200", status: 200},
+		{line: "HTTP/1.1 0200 OK", status: 200},
+		{line: "HTTP/1.1 +200 OK", status: 200},
+		{line: "HTTP/1.0 599 Weird", status: 599},
+		{line: "HTTP/1.1 99 Too Early", message: "code"},
+		{line: "HTTP/1.1 600 Nope", message: "code"},
+		{line: "HTTP/1.1 abc Bad", message: "code"},
+		{line: "HTTP/1.1 2x0 Bad", message: "code"},
+		{line: "HTTP/1.1 ", message: "code"},
+		{line: "HTTP/1.1  200 Double Space", message: "code"},
+		{line: "HTTP/1.1", message: "line"},
+		{line: "HTTP/", message: "line"},
+		{line: " FTP/1.1 200", message: "line"},
+		{line: "http/1.1 200", message: "line"},
+	}
+	for _, tc := range cases {
+		status, err := headStatus(tc.line)
+		switch tc.message {
+		case "":
+			require.NoError(t, err, "line %q", tc.line)
+			assert.Equal(t, tc.status, status, "line %q", tc.line)
+		case "line":
+			require.Error(t, err, "line %q", tc.line)
+			assert.Contains(t, err.Error(), "malformed status line", "line %q", tc.line)
+		case "code":
+			require.Error(t, err, "line %q", tc.line)
+			assert.Contains(t, err.Error(), "malformed status code", "line %q", tc.line)
+		}
+	}
+}
+
 // TestReadHeadKeepsFirstMalformedLine pins today's error precedence: a field
 // line is validated the moment it completes, so an earlier obs-fold still
 // decides the error before a NUL byte in a later line.

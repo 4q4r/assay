@@ -384,20 +384,29 @@ func equalFoldASCII(name, literal string) bool {
 	return true
 }
 
-// writeHead serializes a head in arrival order and casing.
+// writeHead serializes a head in arrival order and casing. The whole head is
+// assembled in one exact-size buffer and emitted in one write: concatenating
+// line by line allocated a string and a byte copy per call, and a single write
+// is also the natural unit for a net.Conn.
 func writeHead(w io.Writer, head *Head) error {
 	if head == nil {
 		return nil
 	}
-	if _, err := io.WriteString(w, head.Line+"\r\n"); err != nil {
-		return err
-	}
+	size := len(head.Line) + len("\r\n") + len("\r\n")
 	for _, field := range head.Fields {
-		if _, err := io.WriteString(w, field.Name+": "+field.Value+"\r\n"); err != nil {
-			return err
-		}
+		size += len(field.Name) + len(": ") + len(field.Value) + len("\r\n")
 	}
-	_, err := io.WriteString(w, "\r\n")
+	out := make([]byte, 0, size)
+	out = append(out, head.Line...)
+	out = append(out, "\r\n"...)
+	for _, field := range head.Fields {
+		out = append(out, field.Name...)
+		out = append(out, ": "...)
+		out = append(out, field.Value...)
+		out = append(out, "\r\n"...)
+	}
+	out = append(out, "\r\n"...)
+	_, err := w.Write(out)
 	return err
 }
 
@@ -678,13 +687,15 @@ func parseChunkSize(line string) (int64, error) {
 	return int64(size), nil
 }
 
-// headStatus extracts the status code from a response status line.
+// headStatus extracts the status code from a response status line. The line is
+// split in place: no part slice is materialized per response.
 func headStatus(line string) (int, error) {
-	parts := strings.SplitN(line, " ", 3)
-	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+	version, rest, ok := strings.Cut(line, " ")
+	if !ok || !strings.HasPrefix(version, "HTTP/") {
 		return 0, fmt.Errorf("rotate: malformed status line %q", line)
 	}
-	status, err := strconv.Atoi(parts[1])
+	code, _, _ := strings.Cut(rest, " ")
+	status, err := strconv.Atoi(code)
 	if err != nil || status < 100 || status > 599 {
 		return 0, fmt.Errorf("rotate: malformed status code in %q", line)
 	}
