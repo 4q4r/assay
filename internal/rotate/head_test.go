@@ -189,6 +189,50 @@ func TestHeadLineLengthBoundary(t *testing.T) {
 	assert.Equal(t, value, head.Fields[0].Value)
 }
 
+// TestHeadEmptyStartLine pins that a head opening with the terminator is a
+// protocol error, not an empty head.
+func TestHeadEmptyStartLine(t *testing.T) {
+	_, err := readHead(bufio.NewReader(strings.NewReader("\r\n\r\n")))
+	require.ErrorIs(t, err, errHeadEmptyLine)
+}
+
+// sizedHeadFieldLine builds one legal field line whose content plus CRLF is
+// exactly total bytes.
+func sizedHeadFieldLine(total int) string {
+	const prefix = "X-Fill: "
+	return prefix + strings.Repeat("a", total-2-len(prefix)) + "\r\n"
+}
+
+// headOfSize builds a head of exactly total bytes: a start line, as many
+// maximum-size field lines as needed, one fitted field line and the terminator.
+func headOfSize(t *testing.T, total int) string {
+	t.Helper()
+	const startLine = "GET / HTTP/1.1\r\n"
+	var head strings.Builder
+	head.WriteString(startLine)
+	remaining := total - len(startLine) - len("\r\n")
+	for remaining > 0 {
+		size := min(remaining, headMaxLineBytes+1)
+		head.WriteString(sizedHeadFieldLine(size))
+		remaining -= size
+	}
+	head.WriteString("\r\n")
+	raw := head.String()
+	require.Len(t, raw, total)
+	return raw
+}
+
+// TestHeadByteCapBoundary pins the 64 KiB total cap shared by every line of one
+// head: exactly headMaxBytes is accepted, one more byte is rejected.
+func TestHeadByteCapBoundary(t *testing.T) {
+	head, err := readHead(bufio.NewReader(strings.NewReader(headOfSize(t, headMaxBytes))))
+	require.NoError(t, err, "a head of exactly 64 KiB is accepted")
+	require.Len(t, head.Fields, 4)
+
+	_, err = readHead(bufio.NewReader(strings.NewReader(headOfSize(t, headMaxBytes+1))))
+	require.ErrorIs(t, err, errHeadTooLarge, "one byte over 64 KiB is rejected")
+}
+
 // TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
 // Content-Length with Transfer-Encoding, an oversized field line, more than
 // 128 fields, and CONNECT without host:port.
