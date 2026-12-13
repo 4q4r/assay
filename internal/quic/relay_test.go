@@ -658,8 +658,10 @@ func (r *blockingRelay) Close() error {
 // A DATAGRAM capsule (RFC 9297) travels on a reliable request stream, so every
 // capsule reaches readClient and queueMaxDatagrams+2 writes overflow the queue
 // deterministically on any GOMAXPROCS. Both media feed the same readClient,
-// datagramQueue and drop accounting; native datagrams keep their integrity
-// coverage in TestDatagramIntegrityUnderScratchReuse.
+// datagramQueue and drop accounting; the count-driven overflow is also pinned
+// transport-free by TestReadClientQueueOverflowDropsNewest, and native
+// datagrams keep their integrity coverage in
+// TestDatagramIntegrityUnderScratchReuse.
 func TestRelayQueueOverflowDropsWithoutBlocking(t *testing.T) {
 	relay := newBlockingRelay()
 	server, flows := startDatagramServer(t, &fakeDialer{relay: relay}, 1200, nil)
