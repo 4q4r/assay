@@ -73,32 +73,35 @@ func (d *countingDialer) calls() []string {
 }
 
 // refusedEndpoint returns a loopback endpoint that refuses connections for
-// the REST OF THE TEST: a kernel port is bound to 127.0.0.1 and KEPT bound
-// without ever listening, so every connect gets a real ECONNREFUSED while
-// every other bind of the address gets EADDRINUSE — in this process or any
-// other. A freed-but-unheld port is not a refusal (the CI run of PR #101):
-// the wave's own fixtures (healthySite, newSocksServer, exitIPEcho each bind
-// :0) draw from the same ephemeral pool the fixture just released into, the
-// kernel re-hands a just-freed port readily, and a listener that takes it
-// answers the pre-filter's dial honestly — the node then probes alive and the
-// fixture's drop expectation breaks. Holding the bind closes that window on
-// the kernel side. Both halves are verified here, so a platform where the
-// holder does not behave fails loudly at the fixture instead of as a mystery
-// assertion later.
+// the REST OF THE TEST, by the mechanism the platform arm in refused_port_*
+// provides (refusedArm names it in every failure message). A freed-but-unheld
+// port is not a refusal (the PR #101 flake): the wave's own fixtures
+// (healthySite, newSocksServer, exitIPEcho each bind :0) draw from the same
+// ephemeral pool the fixture released into, the kernel re-hands a just-freed
+// port readily, and a listener that takes it answers the pre-filter's dial
+// honestly — the node then probes alive and the fixture's drop expectation
+// breaks. Each arm removes that window structurally, and the refusal is
+// re-verified here so a platform whose arm does not hold fails loudly at the
+// fixture instead of as a mystery assertion later. The exclusive arms
+// additionally prove that no competing bind can take the port.
 func refusedEndpoint(t *testing.T) (string, int) {
 	t.Helper()
-	port, release, err := holdRefusedPort()
-	require.NoError(t, err, "bind a held loopback port for the refused endpoint")
-	t.Cleanup(release)
+	port, exclusive, release, err := acquireRefusedEndpoint()
+	require.NoError(t, err, "%s arm: obtain a refused loopback endpoint", refusedArm)
+	if release != nil {
+		t.Cleanup(release)
+	}
 	host := "127.0.0.1"
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	if !dialRefused(host, port) {
-		t.Fatalf("held endpoint %s did not refuse a connect — the kernel holder is not behaving on this platform", addr)
+	if refused, why := dialRefused(host, port); !refused {
+		t.Fatalf("%s endpoint %s did not refuse a connect (%s)", refusedArm, addr, why)
 	}
-	var lc net.ListenConfig
-	if ln, lerr := lc.Listen(context.Background(), "tcp", addr); lerr == nil {
-		_ = ln.Close()
-		t.Fatalf("held endpoint %s accepted a second bind — the port is not exclusive", addr)
+	if exclusive {
+		var lc net.ListenConfig
+		if ln, lerr := lc.Listen(context.Background(), "tcp", addr); lerr == nil {
+			_ = ln.Close()
+			t.Fatalf("%s endpoint %s accepted a second bind — the port is not exclusive", refusedArm, addr)
+		}
 	}
 	return host, port
 }
@@ -107,22 +110,24 @@ func refusedEndpoint(t *testing.T) (string, int) {
 // consecutive dial attempts must fail with a non-timeout dial error
 // (ECONNREFUSED on loopback). A successful dial means a foreign listener
 // owns the port; a timeout is an ambiguous state (a dropped SYN is not a
-// refusal) — both disqualify the candidate.
-func dialRefused(host string, port int) bool {
+// refusal) — both disqualify the candidate, and the second result names the
+// observed class so a platform failure says WHICH way the arm broke instead
+// of forcing the reader to infer it.
+func dialRefused(host string, port int) (bool, string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	for range 3 {
 		d := net.Dialer{Timeout: 250 * time.Millisecond}
 		c, err := d.DialContext(context.Background(), "tcp", addr)
 		if err == nil {
 			_ = c.Close() // a foreign listener owns the port — not refused
-			return false
+			return false, "connect succeeded — a listener owns the port"
 		}
 		var nerr net.Error
 		if errors.As(err, &nerr) && nerr.Timeout() {
-			return false // a dropped SYN is not a refusal — ambiguous state
+			return false, "connect timed out — the SYN was dropped, which is not a refusal"
 		}
 	}
-	return true
+	return true, ""
 }
 
 // tcpNode builds a plain vless/tcp/tls node with an explicit endpoint.

@@ -17,35 +17,38 @@ const (
 	winsockExclusiveAddr = ^syscall.SO_REUSEADDR
 )
 
-// holdRefusedPort is the Windows arm of the refusal holder: a Winsock TCP
-// socket bound to 127.0.0.1:0 and never listened on. A bound, non-listening
-// Winsock endpoint answers connects with WSAECONNREFUSED; SO_EXCLUSIVEADDRUSE
-// keeps every other bind (including net.Listen, which Go creates on this
-// platform's permissive default) out for the test's lifetime. The caller owns
-// release and must call it once.
-func holdRefusedPort() (int, func(), error) {
+// refusedArm names the mechanism for failure messages.
+const refusedArm = "held"
+
+// acquireRefusedEndpoint is the Windows arm of the refusal holder: a Winsock
+// TCP socket bound to 127.0.0.1:0 and never listened on. A bound,
+// non-listening Winsock endpoint answers connects with WSAECONNREFUSED;
+// SO_EXCLUSIVEADDRUSE keeps every other bind (including net.Listen, which Go
+// creates on this platform's permissive default) out for the test's lifetime.
+// The caller owns release and must call it once.
+func acquireRefusedEndpoint() (int, bool, func(), error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
 	if err != nil {
-		return 0, nil, fmt.Errorf("socket(AF_INET, SOCK_STREAM): %w", err)
+		return 0, false, nil, fmt.Errorf("socket(AF_INET, SOCK_STREAM): %w", err)
 	}
 	release := func() { _ = syscall.CloseHandle(fd) }
 	if err := syscall.SetsockoptInt(fd, winsockSOL, winsockExclusiveAddr, 1); err != nil {
 		release()
-		return 0, nil, fmt.Errorf("setsockopt SO_EXCLUSIVEADDRUSE: %w", err)
+		return 0, false, nil, fmt.Errorf("setsockopt SO_EXCLUSIVEADDRUSE: %w", err)
 	}
 	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
 		release()
-		return 0, nil, fmt.Errorf("bind 127.0.0.1:0: %w", err)
+		return 0, false, nil, fmt.Errorf("bind 127.0.0.1:0: %w", err)
 	}
 	sa, err := syscall.Getsockname(fd)
 	if err != nil {
 		release()
-		return 0, nil, fmt.Errorf("getsockname: %w", err)
+		return 0, false, nil, fmt.Errorf("getsockname: %w", err)
 	}
 	bound, ok := sa.(*syscall.SockaddrInet4)
 	if !ok {
 		release()
-		return 0, nil, fmt.Errorf("getsockname returned %T, want *syscall.SockaddrInet4", sa)
+		return 0, false, nil, fmt.Errorf("getsockname returned %T, want *syscall.SockaddrInet4", sa)
 	}
-	return bound.Port, release, nil
+	return bound.Port, true, release, nil
 }
