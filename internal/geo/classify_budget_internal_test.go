@@ -282,7 +282,7 @@ func TestBudgetLogSerializesConcurrentProgressWrites(t *testing.T) {
 	for _, marker := range []string{"writer-a", "writer-b"} {
 		go func(marker string) {
 			defer writers.Done()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				_, _ = fmt.Fprintf(&log, "%s %05d\n", marker, i)
 			}
 		}(marker)
