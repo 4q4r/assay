@@ -324,9 +324,9 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	// client → relay: a burst no larger than the smallest transport buffer
 	// (quic-go's 32-datagram HTTP/3 per-stream queue) must arrive byte-exact
 	// and in order, even when the flow reader is scheduled late. Larger bursts
-	// lose datagrams silently in that queue — 48 delivered 46 in four of five
-	// runs, 96 delivered 64 to 94 on one machine — because that 32-frame queue
-	// is the structural bound.
+	// lose datagrams silently in that queue — on one machine, 48 delivered 46
+	// in four of five runs and 96 delivered 64 to 94 — because that 32-frame
+	// queue is the structural bound.
 	//
 	// This test no longer reaches a queue ceiling, and that is a real loss.
 	// At 1200-byte payloads the count ceiling cannot bind first (256 × 1200 =
@@ -335,9 +335,11 @@ func TestDatagramIntegrityUnderScratchReuse(t *testing.T) {
 	// removed here was a working end-to-end byte-ceiling test. The review
 	// measured it firing in 199 of 200 base runs at -race -cpu=1 on its
 	// machine (this machine: 198 of 200), so what was removed is a ~0.5%
-	// timing flake, not an unreachable assertion. The consequence is that the
-	// end-to-end path through the transport no longer covers the byte
-	// ceiling; the byte predicate stays pinned at the reader seam
+	// timing flake, not an unreachable assertion. Those rates are one-machine
+	// measurements and vary by host; the invariant is the race between the
+	// client's paced burst and the reader, not the percentage. The consequence
+	// is that the end-to-end path through the transport no longer covers the
+	// byte ceiling; the byte predicate stays pinned at the reader seam
 	// (TestReadClientQueueByteCeilingDrops) and at queue.push
 	// (TestDatagramQueueByteCeilingRejects).
 	const clientBurst = 32

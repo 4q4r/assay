@@ -644,17 +644,20 @@ func (r *blockingRelay) Close() error {
 // unreliable (RFC 9221) and quic-go silently discards them when its bounded
 // receive queues overflow — maxDatagramRcvQueueLen (128) on the connection and
 // streamDatagramQueueLen (32) on the HTTP/3 stream — so a client-side burst
-// cannot reliably raise the flow queue to its ceiling: 1024 tight 100-byte
-// SendDatagram calls delivered 32, 32, 32, 32, 64 and 128 datagrams for bursts
-// of 32..1024 at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2. The queue
-// absorbs 256 datagrams and the blocked association one more, so the 258th
-// read is the first one that can be rejected. On the base commit the
-// assertion failed 100/100 in one -race -cpu=1 sweep, and an independent
-// review measured 19/20 (95%) failures at -cpu=1, 1/20 at -cpu=2 and 0/20 at
-// GOMAXPROCS=12. Those passes are luck, not correctness: a higher-P run
-// delivered 433 of 1024, which is above the 258-read threshold, so whether the
-// queue fills inside the 5 s window is decided by scheduler interleaving
-// between the send pump and the reader, not by the queue contract under test.
+// cannot reliably raise the flow queue to its ceiling. The mechanism is the
+// invariant and it is machine-independent: the queue absorbs 256 datagrams and
+// the blocked association one more, so the 258th read is the first one that can
+// be rejected, while a burst at one P delivers far fewer reads. Every rate
+// below is one machine's measurement and varies by host and scheduler; none is
+// a property of the queue. On one machine, 1024 tight 100-byte SendDatagram
+// calls delivered 32, 32, 32, 32, 64 and 128 datagrams for bursts of 32..1024
+// at GOMAXPROCS=1, and 433 of 1024 at GOMAXPROCS=2. On the base commit, one
+// -race -cpu=1 sweep failed 100/100 here, while reviews on their own machines
+// measured 10/10 and 19/20 (95%) at -cpu=1, 1/20 at -cpu=2 and 0/20 at
+// GOMAXPROCS=12. Those passes are luck, not correctness: the higher-P run
+// delivered 433 of 1024, above the 258-read threshold, so whether the queue
+// fills inside the 5 s window is decided by scheduler interleaving between the
+// send pump and the reader, not by the queue contract under test.
 // A DATAGRAM capsule (RFC 9297) travels on a reliable request stream, so every
 // capsule reaches readClient and queueMaxDatagrams+2 writes overflow the queue
 // deterministically on any GOMAXPROCS. Both media feed the same readClient,
