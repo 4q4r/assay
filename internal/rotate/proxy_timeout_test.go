@@ -1,13 +1,16 @@
 package rotate
 
-// The steady max-age tests classify their own poll deadlines with the production
-// isTimeoutError, so what they can detect depends on this predicate: it must
-// accept deadline shapes and reject close, reset, EOF and protocol shapes. A
-// narrowed predicate is otherwise unobservable — with isTimeoutError forced to
-// `return false` both steady tests stayed green (0.42s and 0.41s), and the
-// stale-cap scenario (30s cap, 600ms stalled origin) went green at 0.51s where
-// the shipped predicate fails loudly at ~3.04s. The table below is the canary
-// for that mutation: narrowing the predicate must turn this test red.
+// The h1 steady loop classifies its own poll deadlines with the production
+// isTimeoutError; the h2 test installs no client deadline and never calls it.
+// What the h1 loop can detect therefore depends on this predicate: it must
+// accept deadline shapes — including one that is not a net.Error — and reject
+// close, reset, EOF and protocol shapes. A narrowed predicate is otherwise
+// unobservable — with isTimeoutError forced to `return false` the h1 steady test
+// stayed green (0.42s), and the stale-cap scenario (30s cap, 600ms stalled
+// origin) went green at 0.51s where the shipped predicate fails loudly at
+// ~3.04s. The table below is the canary: it pins every accepted shape and every
+// rejected one, so dropping the errors.Is branch fails the sentinel-only row and
+// dropping the net.Error branch fails the context row.
 
 import (
 	"context"
@@ -25,6 +28,16 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// sentinelOnlyError reports a deadline through Is alone: it is not a net.Error,
+// so only the errors.Is branch of isTimeoutError can accept it. Every real
+// deadline shape also implements net.Error, so without this type a net.Error-only
+// predicate would pass the whole table.
+type sentinelOnlyError struct{}
+
+func (sentinelOnlyError) Error() string { return "deadline exceeded through Is only" }
+
+func (sentinelOnlyError) Is(target error) bool { return target == os.ErrDeadlineExceeded }
+
 // TestIsTimeoutError pins the timeout predicate over the shapes the proxy sees.
 func TestIsTimeoutError(t *testing.T) {
 	tests := []struct {
@@ -36,6 +49,7 @@ func TestIsTimeoutError(t *testing.T) {
 		{name: "deadline exceeded sentinel", err: os.ErrDeadlineExceeded, want: true},
 		{name: "wrapped deadline exceeded", err: fmt.Errorf("read upstream: %w", os.ErrDeadlineExceeded), want: true},
 		{name: "context deadline", err: context.DeadlineExceeded, want: true},
+		{name: "deadline sentinel without net.Error", err: sentinelOnlyError{}, want: true},
 		{name: "socket read timeout", build: socketReadTimeout, want: true},
 		{name: "socket write timeout", build: socketWriteTimeout, want: true},
 		{name: "nil", err: nil, want: false},
@@ -53,9 +67,10 @@ func TestIsTimeoutError(t *testing.T) {
 				err = tc.build(t)
 			}
 			assert.Equal(t, tc.want, isTimeoutError(err),
-				"isTimeoutError must classify the %s shape as %t: the steady max-age tests' mutant "+
-					"detection depends on this predicate accepting deadline shapes and rejecting "+
-					"close, reset, EOF and protocol shapes", tc.name, tc.want)
+				"isTimeoutError must classify the %s shape as %t: the h1 steady loop's mutant "+
+					"detection depends on this predicate accepting every deadline shape, including "+
+					"one that is not a net.Error, and rejecting close, reset, EOF and protocol shapes",
+				tc.name, tc.want)
 		})
 	}
 }

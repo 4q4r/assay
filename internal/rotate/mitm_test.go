@@ -1270,12 +1270,15 @@ const (
 // accepted-early band. The last assertion is the one that ties the floor to the
 // cap: the early band [steadyCutFloor, steadySessionCap) may not be wider than
 // the late band's tolerance, steadyCutSlack. Without it a cap of 1000ms left
-// the guard silent and both steady tests passed at 1.01s, i.e. a cap firing
-// 650ms early was accepted. With it the shipped 350/400/150 triple satisfies
-// 350 >= 400-150, a 1000ms cap fails 350 >= 850, and a 501ms cap fails
-// 350 >= 351 — raising the cap past steadyCutFloor+steadyCutSlack, 500ms on the
-// shipped constants, forces the floor to be re-derived from a fresh
-// measurement.
+// the guard silent: both steady tests passed at 1.01s, roughly 10ms past that
+// cap, while the accepted-early band had grown to 650ms, [350, 1000). With it
+// the shipped 350/400/150 triple satisfies 350 >= 400-150, a 1000ms cap fails
+// 350 >= 850, and a 501ms cap fails 350 >= 351. The assertion bounds the early
+// band by the slack; it does not by itself force a fresh floor. A cap raised
+// past steadyCutFloor+steadyCutSlack, 500ms on the shipped constants, therefore
+// means re-deriving the floor or the slack — 1000ms passes again once the slack
+// is inflated to 650ms — so a wide early band becomes an explicit choice rather
+// than something a raised cap hands over silently.
 func requireSteadyBounds(t *testing.T) {
 	t.Helper()
 	require.Positive(t, steadyCutFloor,
@@ -1311,14 +1314,15 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	// test installs only rarely — only when that poll races the close — and the
 	// classifier is what keeps the two apart. Without it the test passed with the
 	// cap raised to 30 s and a 600 ms stalled origin, because the 500 ms poll
-	// expired and was read as the cap. Only the read can expire: the deadline is
-	// re-armed immediately before a ~45-byte loopback write (max 1.9 ms over 40
-	// runs). A write timeout has two branches. Below the TLS record boundary no
-	// byte of the request reaches the origin, and the retry only duplicates an
-	// idempotent GET whose extra response is drained on a later iteration.
-	// Mid-record, the partial TLS record is completed by the next write with
-	// different bytes, so the origin rejects it and the client reads an early EOF
-	// — a loud failure of this test, never a silent desync.
+	// expired and was read as the cap. A write timeout is not a real hazard here:
+	// none occurred in 40 instrumented runs, and the 41-byte loopback write
+	// completed in at most 1.9 ms against its 500 ms deadline. If one did occur,
+	// crypto/tls would poison the sending half — halfConn.setErrorLocked keeps
+	// the first write error and every later Write returns it without emitting a
+	// byte — so no request reaches the origin and no retry duplicates one. The
+	// read half is separate and still reports its own deadline; this loop,
+	// though, continues on the classified timeout and never reads again, so such
+	// a run fails at the 3 s bound instead of passing.
 	start := time.Now()
 	var cutAt time.Time
 	for time.Since(start) < 3*time.Second {
