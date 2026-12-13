@@ -378,11 +378,20 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 // §12.1 step 4 ("new connections get 503 until healthy"): the snapshot can stay
 // healthy for up to readinessPollTimeout (10s) + readinessPollInterval (1s)
 // after the core dies, and a client accepted inside that window is admitted
-// instead of refused — it takes a slot and fails at the upstream dial with 502,
-// where the strict reading promises 503 + Retry-After: 1. Usually sub-second,
-// because a dead core fails the health dial fast (Healthy dials the core's
-// SOCKS port) and only a HUNG core costs the full timeout. A stale-unready
-// window merely answers 503 for at most one cycle.
+// instead of refused, then fails inside acquire: the balancer-override RPC to
+// the dead core answers 502 Bad Gateway ("rotation acquire failed") and the
+// slot index goes straight back. Only an empty or exhausted pool reaches that
+// helper's 503 + Retry-After: 1, the answer the strict reading promises
+// unconditionally. The slot is not the whole price: Acquire's override failure
+// calls markRemovedLocked (internal/rotate/engine.go:617-629), so every admitted
+// client inside the window EVICTS one node — a burst can drain the ring, and
+// recovery waits for the next wave's Update because Reconcile early-returns on
+// an unchanged tag set (engine.go:389-391). When the core itself returns,
+// rotation can therefore answer 503 "rotation pool exhausted" until that wave,
+// whereas under the strict gate no client ever reaches Acquire and recovery is
+// instant. Usually sub-second, because a dead core fails the health dial fast
+// (Healthy dials the core's SOCKS port) and only a HUNG core costs the full
+// timeout. A stale-unready window merely answers 503 for at most one cycle.
 func (s *rotationSupervisor) startReadinessPoll() {
 	done := make(chan struct{})
 	s.readyDone = done
