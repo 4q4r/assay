@@ -463,7 +463,12 @@ func TestUpstreamReaderReleaseDoesNotBlockOnFullFreeList(t *testing.T) {
 // that seed returns when the failed reattach closes it, so a request that exits
 // with two readers seeded ends with both on the free list. Dropping the
 // supersession release leaves only one, because the superseded reader never
-// returns.
+// returns. A count-only wait is not enough: the retry's Dial counts the second
+// attempt before openTunnel borrows the second seed, so both readers are briefly
+// on the list before that borrow and a count-only gate can drain the seed the
+// retry is about to take. The wait therefore also requires the retry tunnel to
+// have answered, which happens only after the borrow, and then both readers on
+// the list.
 func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 	saved := drainUpstreamReaders()
 	t.Cleanup(func() {
@@ -475,6 +480,7 @@ func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 	retry := bufio.NewReaderSize(parkedReader{}, proxyReadBuffer)
 	releaseUpstreamReader(retry)
 
+	retryServed := make(chan struct{})
 	up := &fakeUpstream{}
 	up.tunnel = func(attempt int, _ net.Conn, br *bufio.Reader, _ string) {
 		if attempt == 0 {
@@ -482,9 +488,12 @@ func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 			// single server byte.
 			buf := make([]byte, len("hello"))
 			_, _ = io.ReadFull(br, buf)
+			return
 		}
-		// The retry tunnel closes without reading, so reattach's replay write
-		// fails and the relay never starts a pump on it.
+		// The retry tunnel has answered the CONNECT by now, so the relay has
+		// already borrowed the second seed. It closes without reading, so
+		// reattach's replay write fails and the relay never starts a pump on it.
+		close(retryServed)
 	}
 	cfg := testProxyConfig()
 	cfg.MaxRetries = 2
@@ -497,9 +506,15 @@ func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		return len(proxyUpstreamReaders) == 2
+		select {
+		case <-retryServed:
+		default:
+			return false
+		}
+		attempts, _, _ := up.counters()
+		return attempts == 2 && len(proxyUpstreamReaders) == 2
 	}, 2*time.Second, 5*time.Millisecond,
-		"the superseded and the fresh reader both return after the failed reattach")
+		"the relay retried, failed to reattach and both borrowed readers returned")
 	returned := drainUpstreamReaders()
 	require.Len(t, returned, 2)
 	assert.True(t, containsReader(returned, superseded),
