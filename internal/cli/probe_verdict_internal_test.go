@@ -33,6 +33,7 @@ import (
 	"assay/internal/probe"
 	"assay/internal/prune"
 	"assay/internal/store"
+	"assay/internal/testutil"
 	"assay/internal/timeoutcal"
 
 	"github.com/spf13/cobra"
@@ -40,42 +41,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rulingARefusedPort returns a loopback port that verifiably refuses
-// connections (bind, close, verify) and is not in exclude. Exclusions keep
+// rulingARefusedPort returns a loopback port that by construction refuses
+// connections for the rest of the test, and is not in exclude. Exclusions keep
 // multi-node fixtures' scheme|host|port identities pairwise distinct:
 // geo-base stores ONE record per identity, so two roles sharing an endpoint
-// would collapse into a single tag.
+// would collapse into a single tag. The platform arm (a held bind on linux and
+// windows, a closed documented test-band port elsewhere) lives in
+// internal/testutil: it removes the freed-port window the old
+// bind-close-verify helper left for this package's own :0 listeners (the
+// 2026-12-12 CI flake), and the refusal is re-verified here so an arm that
+// does not hold fails at the fixture. The exclusive arm additionally proves
+// that no competing bind can take the port; the closed-band arm proves the
+// port lies in the documented band.
 func rulingARefusedPort(t *testing.T, exclude ...int) int {
 	t.Helper()
 	skip := make(map[int]bool, len(exclude))
 	for _, port := range exclude {
 		skip[port] = true
 	}
-	var lc net.ListenConfig
 	for range 32 {
-		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		_, portStr, err := net.SplitHostPort(ln.Addr().String())
-		require.NoError(t, err)
-		require.NoError(t, ln.Close())
-		port, err := strconv.Atoi(portStr)
-		require.NoError(t, err)
+		port, exclusive, release, err := testutil.AcquireRefusedEndpoint()
+		require.NoError(t, err, "%s arm: obtain a refused loopback endpoint", testutil.RefusedArm)
+		if release != nil {
+			t.Cleanup(release)
+		}
 		if skip[port] {
 			continue
 		}
-		refused := true
-		for range 3 {
-			d := net.Dialer{Timeout: 250 * time.Millisecond}
-			conn, derr := d.Dial("tcp", net.JoinHostPort("127.0.0.1", portStr))
-			if derr == nil {
-				_ = conn.Close()
-				refused = false
-				break
-			}
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		if refused, why := testutil.DialRefused("127.0.0.1", port); !refused {
+			t.Fatalf("%s endpoint %s did not refuse a connect (%s)", testutil.RefusedArm, addr, why)
 		}
-		if refused {
+		if exclusive {
+			var lc net.ListenConfig
+			if ln, lerr := lc.Listen(context.Background(), "tcp", addr); lerr == nil {
+				_ = ln.Close()
+				t.Fatalf("%s endpoint %s accepted a second bind — the port is not exclusive", testutil.RefusedArm, addr)
+			}
 			return port
 		}
+		require.GreaterOrEqual(t, port, testutil.RefusedBandLow,
+			"%s arm: the closed port is in the documented test band", testutil.RefusedArm)
+		require.LessOrEqual(t, port, testutil.RefusedBandHigh,
+			"%s arm: the closed port is in the documented test band", testutil.RefusedArm)
+		return port
 	}
 	t.Fatal("no verifiably refused loopback port")
 	return 0

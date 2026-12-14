@@ -1,14 +1,14 @@
 //go:build !linux && !windows
 
-package probe
+package testutil
 
 import (
 	"fmt"
 	"sync"
 )
 
-// refusedArm names the mechanism for failure messages.
-const refusedArm = "closed test-band port"
+// RefusedArm names the mechanism for failure messages.
+const RefusedArm = "closed test-band port"
 
 // On these platforms a refusal cannot be manufactured by holding a bind. XNU
 // (darwin) does not answer a connect to a bound-but-not-listening socket with
@@ -18,30 +18,32 @@ const refusedArm = "closed test-band port"
 // windows legs passed with the very same holder. A CLOSED loopback port does
 // refuse there; the original fixture did exactly that for months.
 //
-// The candidates are a documentation-only band (20000-20031): non-privileged,
-// below Linux's default ephemeral start (32768) and below the macOS and
-// Windows ephemeral ranges (49152-65535), and disjoint from the repository's
-// other fixed listener bands (cli 21800-21999, probe 22900-22999, checker
-// 28500-28799) and from the 18500-18999 probe-instance band. On the platforms
-// this repository ships and gates (linux, darwin, windows) no bind to
-// 127.0.0.1:0 — this package's, another test's, or any other process's — can
-// be handed one of these ports, so the capture class behind the PR #101 flake
-// is impossible by construction rather than merely unlikely. The build tag
-// also selects other GOOS: FreeBSD's default ephemeral range (10000-65535)
-// includes the band, so there the construction is not a guarantee and the
-// per-call refusal check is what keeps it correct — a captured candidate fails
-// the gate and is skipped rather than dialed. This arm never binds these
-// ports; it only dials the loopback address and verifies that nothing answers.
+// The candidates are a documentation-only band (RefusedBandLow-RefusedBandHigh,
+// 20000-20031): non-privileged, below Linux's default ephemeral start (32768)
+// and below the macOS and Windows ephemeral ranges (49152-65535), and disjoint
+// from the repository's other fixed listener bands (cli 21800-21999, probe
+// 22900-22999, checker 28500-28799) and from the 18500-18999 probe-instance
+// band. On the platforms this repository ships and gates (linux, darwin,
+// windows) no bind to 127.0.0.1:0 — this package's, another test's, or any
+// other process's — can be handed one of these ports, so the capture class
+// behind the PR #101 flake is impossible by construction rather than merely
+// unlikely. The build tag also selects other GOOS: FreeBSD's default ephemeral
+// range (10000-65535) includes the band, so there the construction is not a
+// guarantee and the per-call refusal check is what keeps it correct — a
+// captured candidate fails the gate and is skipped rather than dialed. This
+// arm never binds these ports; it only dials the loopback address and verifies
+// that nothing answers.
 //
 // A machine service that does occupy a candidate makes it fail the refusal
 // check, so it is skipped; when no candidate refuses, acquisition fails loudly
 // rather than handing the tests an endpoint that could accept a dial.
 //
-// Distinctness matters: journal keys are scheme|host|port and three tests
-// call the fixture in one test (at most three times), so the arm keeps each
+// Distinctness matters: journal keys are scheme|host|port and three tests call
+// the fixture in one test (at most three times), so the arm keeps each
 // delivery distinct from the last eight. The package's tests run sequentially
 // (no t.Parallel in internal/probe), which makes that window a strict
-// guarantee for every call sequence the tests can produce.
+// guarantee for every call sequence the tests can produce. The cli consumers
+// additionally enforce their own pairwise exclusions on top.
 var lowPortCandidates = [...]int{
 	20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007,
 	20008, 20009, 20010, 20011, 20012, 20013, 20014, 20015,
@@ -77,7 +79,10 @@ func (s *lowPortAllocator) remember(port int) {
 	s.recent[len(s.recent)-1] = port
 }
 
-func acquireRefusedEndpoint() (int, bool, func(), error) {
+// AcquireRefusedEndpoint returns a closed loopback port that refused every
+// dial at acquisition, outside every OS ephemeral range this repository gates.
+// release is nil: the arm holds nothing.
+func AcquireRefusedEndpoint() (int, bool, func(), error) {
 	lowPortState.Lock()
 	defer lowPortState.Unlock()
 	for i := range lowPortCandidates {
@@ -86,7 +91,7 @@ func acquireRefusedEndpoint() (int, bool, func(), error) {
 		if lowPortState.recentlyDelivered(port) {
 			continue
 		}
-		if refused, _ := dialRefused("127.0.0.1", port); !refused {
+		if refused, _ := DialRefused("127.0.0.1", port); !refused {
 			continue
 		}
 		lowPortState.next = (idx + 1) % len(lowPortCandidates)
