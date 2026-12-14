@@ -20,12 +20,15 @@ import (
 // identical at the default cap and under a RAISED or unlimited
 // GODEBUG=urlmaxqueryparams override.
 //
-// A LOWERED override is the one divergence: net/url enforces it, this file
-// does not read it, so for (customMax, 10000] segments the stdlib would return
-// an empty map where this returns the parsed keys. Reading the knob would mean
-// replicating net/url's debug plumbing in a hot path to serve an input no
-// production or CI run produces, and a query that large is already
-// pathological, so the divergence is documented rather than implemented.
+// An override in 0 < customMax <= 10000 is the one divergence: net/url
+// enforces it with `segments < customMax` (the default is `segments <= 10000`),
+// while this file does not read the knob, so for [customMax, 10000] segments
+// the stdlib would return an empty map where this returns the parsed keys —
+// the lower endpoint included, and customMax == 10000 diverging at exactly
+// 10,000 segments. Reading the knob would mean replicating net/url's debug
+// plumbing in a hot path to serve an input no production or CI run produces,
+// and a query that large is already pathological, so the divergence is
+// documented rather than implemented.
 const maxQueryParams = 10000
 
 // linkQueryParams parses a share link's raw query into the folded param map
