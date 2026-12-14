@@ -1,6 +1,6 @@
 //go:build windows
 
-package probe
+package testutil
 
 import (
 	"fmt"
@@ -17,18 +17,19 @@ const (
 	winsockExclusiveAddr = ^syscall.SO_REUSEADDR
 )
 
-// refusedArm names the mechanism for failure messages.
-const refusedArm = "held"
+// RefusedArm names the mechanism for failure messages.
+const RefusedArm = "held"
 
-// acquireRefusedEndpoint is the Windows arm of the refusal holder: a Winsock
+// AcquireRefusedEndpoint is the Windows arm of the refusal holder: a Winsock
 // TCP socket bound to 127.0.0.1:0 and never listened on. A bound,
 // non-listening Winsock endpoint answers connects with WSAECONNREFUSED;
 // SO_EXCLUSIVEADDRUSE keeps every other bind (including net.Listen, which Go
 // creates on this platform's permissive default) out for the test's lifetime.
 // The socket is closed with syscall.Closesocket — the call Go's own net stack
 // installs as internal/poll.CloseFunc for sockets; CloseHandle is only for
-// non-socket handles. The caller owns release and must call it once.
-func acquireRefusedEndpoint() (int, bool, func(), error) {
+// non-socket handles. The caller owns release and must call it once (or hand
+// it to t.Cleanup); exclusive is true because a competing bind must fail.
+func AcquireRefusedEndpoint() (int, bool, func(), error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
 	if err != nil {
 		return 0, false, nil, fmt.Errorf("socket(AF_INET, SOCK_STREAM): %w", err)

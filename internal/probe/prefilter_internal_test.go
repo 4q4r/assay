@@ -17,6 +17,7 @@ import (
 
 	"assay/internal/model"
 	"assay/internal/store"
+	"assay/internal/testutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,7 +94,7 @@ func refusedEndpoint(t *testing.T) (string, int) {
 	}
 	host := "127.0.0.1"
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	if refused, why := dialRefused(host, port); !refused {
+	if refused, why := testutil.DialRefused(host, port); !refused {
 		t.Fatalf("%s endpoint %s did not refuse a connect (%s)", refusedArm, addr, why)
 	}
 	if exclusive {
@@ -104,30 +105,6 @@ func refusedEndpoint(t *testing.T) (string, int) {
 		}
 	}
 	return host, port
-}
-
-// dialRefused reports whether dialing host:port reliably refuses: three
-// consecutive dial attempts must fail with a non-timeout dial error
-// (ECONNREFUSED on loopback). A successful dial means a foreign listener
-// owns the port; a timeout is an ambiguous state (a dropped SYN is not a
-// refusal) — both disqualify the candidate, and the second result names the
-// observed class so a platform failure says WHICH way the arm broke instead
-// of forcing the reader to infer it.
-func dialRefused(host string, port int) (bool, string) {
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	for range 3 {
-		d := net.Dialer{Timeout: 250 * time.Millisecond}
-		c, err := d.DialContext(context.Background(), "tcp", addr)
-		if err == nil {
-			_ = c.Close() // a foreign listener owns the port — not refused
-			return false, "connect succeeded — a listener owns the port"
-		}
-		var nerr net.Error
-		if errors.As(err, &nerr) && nerr.Timeout() {
-			return false, "connect timed out — the SYN was dropped, which is not a refusal"
-		}
-	}
-	return true, ""
 }
 
 // tcpNode builds a plain vless/tcp/tls node with an explicit endpoint.

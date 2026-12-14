@@ -1,27 +1,28 @@
 //go:build linux
 
-package probe
+package testutil
 
 import (
 	"fmt"
 	"syscall"
 )
 
-// refusedArm names the mechanism for failure messages.
-const refusedArm = "held"
+// RefusedArm names the mechanism for failure messages.
+const RefusedArm = "held"
 
-// acquireRefusedEndpoint binds an IPv4 TCP socket to 127.0.0.1:0 and keeps it
+// AcquireRefusedEndpoint binds an IPv4 TCP socket to 127.0.0.1:0 and keeps it
 // bound WITHOUT listening. In that state the kernel answers every connect
 // with RST (a real ECONNREFUSED) and refuses every other bind of the address
 // (EADDRINUSE), so the returned port is a refusal that cannot be taken for the
-// lifetime of the test. The caller owns release and must call it once.
+// lifetime of the test. The caller owns release and must call it once (or hand
+// it to t.Cleanup); exclusive is true because a competing bind must fail.
 //
 // Linux-only: the RST-on-unlistened-bind behaviour is verified here and holds
-// on Windows (CI), but not on XNU — see refused_port_lowport_test.go.
+// on Windows (CI), but not on XNU — see refused_port_other.go.
 //
 // A specific 127.0.0.1 bind, never the wildcard: the fixture endpoint is
 // 127.0.0.1, and a wildcard holder would squat on unrelated services' ports.
-func acquireRefusedEndpoint() (int, bool, func(), error) {
+func AcquireRefusedEndpoint() (int, bool, func(), error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
 	if err != nil {
 		return 0, false, nil, fmt.Errorf("socket(AF_INET, SOCK_STREAM): %w", err)
