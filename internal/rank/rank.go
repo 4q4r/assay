@@ -85,16 +85,20 @@ func collectCandidates(
 	for _, g := range geo {
 		geoByKey[model.GeoIdentity(g)] = g
 	}
-	// Pre-size the admitted-candidate sink: the unbounded default admits the
-	// overwhelming majority of the filtered set, and append's growth copies
-	// were pure garbage (allocation audit F8b). The reservation is only worth
-	// its bytes when the wave can fill it: with own verdicts present and ALL
-	// dead, and no known-alive record to rescue a key, probeAllows rejects
-	// every node — the wave-collapse shape — so len(nodes)×32B would be pure
-	// waste (allocation audit F8b fix round, finding 3). Every other shape
-	// keeps the full size: an empty probe map falls back to identity records,
-	// one alive verdict can admit, and any known-alive entry can rescue a
-	// dead one.
+	// Pre-size the admitted-candidate sink: append's growth copies were pure
+	// garbage in the common shape where the filtered set is admitted almost
+	// whole (allocation audit F8b). The zero reservation is exact for the
+	// wave-collapse shape only: with own verdicts present, ALL of them dead,
+	// and no known-alive record at all, probeAllows rejects every key, so
+	// len(nodes)×32B would be pure waste (F8b fix round, finding 3). It is a
+	// shape heuristic, not a fill guarantee: an empty probe map falls back to
+	// identity records and one alive verdict can admit, while a full-size
+	// reservation can still over-reserve when rescue-capable known-alive
+	// records rescue nothing (their keys absent from the node set, or
+	// LastSeen outside the freshness window). That waste is bounded at one
+	// 32-byte candidate per node and errs in the safe direction — memory
+	// only; reserving zero on a filling wave would instead cost reallocation
+	// copies.
 	preSize := len(nodes)
 	if len(probeByKey) > 0 && len(ka) == 0 {
 		preSize = 0
