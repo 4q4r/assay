@@ -471,6 +471,18 @@ func TestRewriteGeoWithBackupKeepExceedsCount(t *testing.T) {
 		filepath.Join(dir, "geo-base.jsonl.bak-20261028-120000"),
 	}, remaining, "keep=5 over 3 backups must delete nothing")
 
+	// Names alone cannot see a retention bug that damages an older backup in
+	// place: pin both pre-existing backups' bytes through the rewrite path,
+	// exactly as the direct retention test does.
+	for name, want := range map[string]string{
+		"geo-base.jsonl.bak-20260101-000001": "older",
+		"geo-base.jsonl.bak-20260101-000002": "old",
+	} {
+		got, readErr := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, readErr)
+		assert.Equal(t, want, string(got), "keep=5 must leave the pre-existing backup bytes untouched")
+	}
+
 	back, readErr := os.ReadFile(bp)
 	require.NoError(t, readErr)
 	assert.Equal(t, string(before), string(back), "the fresh backup holds the pre-rewrite bytes")
