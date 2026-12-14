@@ -354,8 +354,10 @@ func walkedGoFiles(t *testing.T, root string) []string {
 	return paths
 }
 
-// fileImportsTestutil parses one production file's import block. A file the
-// scanner cannot parse fails the test instead of being assumed clean.
+// fileImportsTestutil parses one production file's import block. A file whose
+// imports cannot be parsed fails the test instead of being assumed clean
+// (parser.ImportsOnly stops at the end of the import block, so a syntax error
+// after the imports does not stop this check).
 func fileImportsTestutil(t *testing.T, path string) bool {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
