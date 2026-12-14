@@ -5,6 +5,7 @@
 # Local scratch (never committed)
 *.tmp-*
 *.log
+/tmp/
 .superpowers/
 
 # Operational pipeline config (owner-private; sanitized template = config.example.toml)

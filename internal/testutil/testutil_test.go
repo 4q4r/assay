@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -133,14 +134,17 @@ func TestAcquireRefusedEndpointArmContract(t *testing.T) {
 //     only through a testdata directory, a dot-directory, or a directory
 //     symlink still appears in its importer's dependency list, which a
 //     directory walk alone cannot prove.
-//   - the source check parses every tracked non-test Go file, so an importer
+//   - the source check parses every listed non-test Go file, so an importer
 //     this GOOS never builds (a windows-tagged file) still fails.
 //
-// The source check reads git ls-files instead of walking the tree: with TMPDIR
-// inside the module, go test writes tmp/go-build*/b001/_testmain.go, which
-// imports the package under test; a walk mistakes that generated build output
-// for a production import. When git is unavailable the fallback walk skips only
-// .git and vendor.
+// The source check lists files with git ls-files -cot --exclude-standard instead
+// of walking the tree: -co adds untracked files that are not ignored, so a
+// production package that was never git-added still fails, while the -t status
+// tag lets an untracked go-build<digits> work tree stay out wherever it sits
+// (GOTMPDIR or TMPDIR inside the module, for example
+// buildtmp/go-build<digits>/b001/_testmain.go, which imports the package under
+// test). A tracked file is never dropped by name. When git is unavailable the
+// fallback walk skips .git, vendor and go-build<digits> work trees.
 func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	root := moduleRoot(t)
 	paths, tracked := trackedGoFiles(t.Context(), root)
@@ -152,6 +156,83 @@ func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	require.Emptyf(t, offenders,
 		"%s is test-only infrastructure (see the package doc): only _test.go files may import it; offenders: %v",
 		testutilImportPath, offenders)
+}
+
+// TestTrackedGoFilesAsksForUntrackedUnignoredFiles pins the git invocation the
+// source check depends on: without -co an untracked production importer is
+// invisible to the guard, and without --exclude-standard a generated build tree
+// inside the module (GOTMPDIR or TMPDIR in the checkout) would fail it falsely.
+// The -t status tag keeps an untracked work tree out without dropping a tracked
+// file, an untracked package whose name merely starts with go-build, or a
+// root-level file named like the work tree. The stub git records its argv as
+// NUL-separated records instead of reading a repository, so the exact argument
+// boundaries are asserted and whitespace can never merge two arguments.
+func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the git stub is a POSIX shell script")
+	}
+	stubDir := t.TempDir()
+	argsFile := filepath.Join(stubDir, "args")
+	listFile := filepath.Join(stubDir, "files")
+	require.NoError(t, os.WriteFile(listFile, []byte(
+		"H tracked.go\x00? untracked.go\x00H go-build236/tracked.go\x00"+
+			"? buildtmp/go-build123/b001/_testmain.go\x00"+
+			"? internal/go-buildtools/fixture.go\x00? go-build123.go\x00"+
+			"? internal/Go-Build123/fixture.go\x00"), 0o600))
+	script := "#!/bin/sh\nprintf '%s\\0' \"$@\" > '" + argsFile + "'\ncat '" + listFile + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700))
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	paths, tracked := trackedGoFiles(t.Context(), "/repo")
+	require.True(t, tracked, "a stub git that exits 0 must be treated as available")
+	assert.Equal(t,
+		[]string{
+			"tracked.go", "untracked.go", "go-build236/tracked.go",
+			"internal/go-buildtools/fixture.go", "go-build123.go",
+			"internal/Go-Build123/fixture.go",
+		},
+		paths,
+		"an untracked work tree is dropped; a tracked file keeps its name")
+
+	recorded, readErr := os.ReadFile(argsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t,
+		[]string{"-C", "/repo", "ls-files", "-cot", "--exclude-standard", "-z", "--", "*.go"},
+		strings.Split(strings.TrimSuffix(string(recorded), "\x00"), "\x00"),
+		"the source check must enumerate untracked files that are not ignored, tagged so a work tree can be told from tracked source")
+}
+
+// TestWalkedGoFilesSkipsBuildWorkTrees pins the git-unavailable fallback: when
+// the go command's work directory is inside the module (GOTMPDIR or TMPDIR
+// pointing into the checkout), it is named go-build followed by decimal digits
+// and its generated _testmain.go imports the package under test, so the walk
+// must skip it wherever it sits, tmp/go-build123 and a top-level go-build236
+// alike. testdata, dot-directories and packages whose names merely start with
+// go-build (a real package is not build output) stay scanned.
+func TestWalkedGoFilesSkipsBuildWorkTrees(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{
+		"main.go",
+		"pkg/import_test.go",
+		"testdata/fixture.go",
+		".hidden/dot.go",
+		"vendor/github.com/x/y.go",
+		"go-build/fixture.go",
+		"go-buildtools/fixture.go",
+		"go-build236/fixture.go",
+		"tmp/go-build123/b001/_testmain.go",
+	} {
+		absolute := filepath.Join(root, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(absolute), 0o700))
+		require.NoError(t, os.WriteFile(absolute, []byte("package p\n"), 0o600))
+	}
+
+	assert.ElementsMatch(t,
+		[]string{
+			"main.go", "pkg/import_test.go", "testdata/fixture.go", ".hidden/dot.go",
+			"go-build/fixture.go", "go-buildtools/fixture.go",
+		},
+		walkedGoFiles(t, root))
 }
 
 // buildDependencyOffenders lists packages the go tool builds whose dependency
@@ -243,17 +324,26 @@ func sourceImportOffenders(t *testing.T, root string, paths []string) []string {
 	return offenders
 }
 
-// trackedGoFiles lists the repository's tracked Go files. The second result is
-// false when git is unavailable, which sends the caller to the tree walk.
+// trackedGoFiles lists the repository's Go files: tracked ones and untracked
+// ones that are not ignored, so a production package that was never git-added is
+// still checked. An untracked go-build<digits> work tree is dropped wherever it
+// sits inside the module (GOTMPDIR or TMPDIR pointing into the checkout): the -t
+// status tag tells it apart from a tracked file, which is never dropped by name.
+// The second result is false when git is unavailable, which sends the caller to
+// the tree walk.
 func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--", "*.go")
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-cot", "--exclude-standard", "-z", "--", "*.go")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, false
 	}
 	paths := make([]string, 0)
-	for path := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-		if path == "" {
+	for record := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		path, untracked, ok := splitLsFilesRecord(record)
+		if !ok {
+			continue
+		}
+		if untracked && inGoBuildWorkTree(path) {
 			continue
 		}
 		paths = append(paths, path)
@@ -261,9 +351,36 @@ func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
 	return paths, true
 }
 
-// walkedGoFiles is the git-unavailable fallback. It skips only .git and vendor:
-// every other directory, including testdata and dot-directories, holds source
-// that must still be checked for an import.
+// splitLsFilesRecord splits a git ls-files -t -z record into its status tag and
+// path: -t writes one tag byte, a space, and the name. '?' marks an untracked
+// file; every other documented tag (H, S, M, R, C, K, U) names an index entry or
+// a conflicted path, so only '?' is ever dropped as build output. A record
+// without the tagged shape is treated as a path, so unexpected git output is
+// scanned rather than silently skipped.
+func splitLsFilesRecord(record string) (string, bool, bool) {
+	if record == "" {
+		return "", false, false
+	}
+	if len(record) >= 3 && record[1] == ' ' {
+		return record[2:], record[0] == '?', true
+	}
+	return record, false, true
+}
+
+// inGoBuildWorkTree reports whether any directory component of an untracked path
+// is a go command work tree. The final component is the file itself.
+func inGoBuildWorkTree(path string) bool {
+	components := strings.Split(filepath.ToSlash(path), "/")
+	return slices.ContainsFunc(components[:len(components)-1], isGoBuildWorkTree)
+}
+
+// walkedGoFiles is the git-unavailable fallback. It skips .git, vendor and
+// go-build<digits> work trees: every other directory, including testdata,
+// dot-directories and packages whose names merely start with go-build, holds
+// source that must still be checked for an import. The skipped directory is where
+// the go command writes its work tree when GOTMPDIR or TMPDIR points inside the
+// module; the generated _testmain.go there imports the package under test and is
+// not production source.
 func walkedGoFiles(t *testing.T, root string) []string {
 	t.Helper()
 	paths := make([]string, 0)
@@ -273,7 +390,7 @@ func walkedGoFiles(t *testing.T, root string) []string {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if path != root && (name == ".git" || name == "vendor") {
+			if path != root && (name == ".git" || name == "vendor" || isGoBuildWorkTree(name)) {
 				return fs.SkipDir
 			}
 			return nil
@@ -292,8 +409,31 @@ func walkedGoFiles(t *testing.T, root string) []string {
 	return paths
 }
 
-// fileImportsTestutil parses one production file's import block. A file the
-// scanner cannot parse fails the test instead of being assumed clean.
+// isGoBuildWorkTree reports whether name is a go command work tree directory:
+// "go-build" followed by the non-empty decimal suffix that os.MkdirTemp appends
+// (cmd/go/internal/work creates the directory with os.MkdirTemp(..., "go-build"),
+// and os.nextRandom formats a uint32 in base 10). A package whose name merely
+// starts with go-build, such as go-buildtools, is real source and stays scanned.
+// A real package named exactly go-build<digits> is indistinguishable by name, so
+// the fallback walk skips it; an untracked one cannot reach main, and a
+// committed one keeps its cached status, so the git path still checks it.
+func isGoBuildWorkTree(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "go-build")
+	if !ok || suffix == "" {
+		return false
+	}
+	for _, digit := range suffix {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// fileImportsTestutil parses one production file's import block. A file whose
+// imports cannot be parsed fails the test instead of being assumed clean
+// (parser.ImportsOnly stops at the end of the import block, so a syntax error
+// after the imports does not stop this check).
 func fileImportsTestutil(t *testing.T, path string) bool {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
