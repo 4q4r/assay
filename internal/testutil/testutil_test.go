@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -133,14 +134,15 @@ func TestAcquireRefusedEndpointArmContract(t *testing.T) {
 //     only through a testdata directory, a dot-directory, or a directory
 //     symlink still appears in its importer's dependency list, which a
 //     directory walk alone cannot prove.
-//   - the source check parses every tracked non-test Go file, so an importer
+//   - the source check parses every listed non-test Go file, so an importer
 //     this GOOS never builds (a windows-tagged file) still fails.
 //
-// The source check reads git ls-files instead of walking the tree: with TMPDIR
-// inside the module, go test writes tmp/go-build*/b001/_testmain.go, which
-// imports the package under test; a walk mistakes that generated build output
-// for a production import. When git is unavailable the fallback walk skips only
-// .git and vendor.
+// The source check lists files with git ls-files -co --exclude-standard instead
+// of walking the tree: -co adds untracked files that are not ignored, so a
+// production package that was never git-added still fails, while the gitignored
+// tmp/ work tree that go test writes when TMPDIR points into the module
+// (tmp/go-build*/b001/_testmain.go imports the package under test) stays out.
+// When git is unavailable the fallback walk skips only .git and vendor.
 func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	root := moduleRoot(t)
 	paths, tracked := trackedGoFiles(t.Context(), root)
@@ -152,6 +154,35 @@ func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	require.Emptyf(t, offenders,
 		"%s is test-only infrastructure (see the package doc): only _test.go files may import it; offenders: %v",
 		testutilImportPath, offenders)
+}
+
+// TestTrackedGoFilesAsksForUntrackedUnignoredFiles pins the git invocation the
+// source check depends on: without -co an untracked production importer is
+// invisible to the guard, and without --exclude-standard a generated build tree
+// inside the module (TMPDIR in the checkout) would fail it falsely. The stub git
+// records its argv instead of reading a repository, so the asserted behaviour is
+// the exact flag set and the NUL-separated parse.
+func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the git stub is a POSIX shell script")
+	}
+	stubDir := t.TempDir()
+	argsFile := filepath.Join(stubDir, "args")
+	listFile := filepath.Join(stubDir, "files")
+	require.NoError(t, os.WriteFile(listFile, []byte("tracked.go\x00untracked.go\x00"), 0o600))
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\ncat '" + listFile + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700))
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	paths, tracked := trackedGoFiles(t.Context(), "/repo")
+	require.True(t, tracked, "a stub git that exits 0 must be treated as available")
+	assert.Equal(t, []string{"tracked.go", "untracked.go"}, paths)
+
+	recorded, readErr := os.ReadFile(argsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, []string{"-C", "/repo", "ls-files", "-co", "--exclude-standard", "-z", "--", "*.go"},
+		strings.Fields(string(recorded)),
+		"the source check must enumerate untracked files that are not ignored")
 }
 
 // buildDependencyOffenders lists packages the go tool builds whose dependency
@@ -243,10 +274,12 @@ func sourceImportOffenders(t *testing.T, root string, paths []string) []string {
 	return offenders
 }
 
-// trackedGoFiles lists the repository's tracked Go files. The second result is
-// false when git is unavailable, which sends the caller to the tree walk.
+// trackedGoFiles lists the repository's Go files: tracked ones and untracked
+// ones that are not ignored, so a production package that was never git-added is
+// still checked. The second result is false when git is unavailable, which sends
+// the caller to the tree walk.
 func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--", "*.go")
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z", "--", "*.go")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, false
