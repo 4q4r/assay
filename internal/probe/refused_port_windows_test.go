@@ -25,13 +25,15 @@ const refusedArm = "held"
 // non-listening Winsock endpoint answers connects with WSAECONNREFUSED;
 // SO_EXCLUSIVEADDRUSE keeps every other bind (including net.Listen, which Go
 // creates on this platform's permissive default) out for the test's lifetime.
-// The caller owns release and must call it once.
+// The socket is closed with syscall.Closesocket — the call Go's own net stack
+// installs as internal/poll.CloseFunc for sockets; CloseHandle is only for
+// non-socket handles. The caller owns release and must call it once.
 func acquireRefusedEndpoint() (int, bool, func(), error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
 	if err != nil {
 		return 0, false, nil, fmt.Errorf("socket(AF_INET, SOCK_STREAM): %w", err)
 	}
-	release := func() { _ = syscall.CloseHandle(fd) }
+	release := func() { _ = syscall.Closesocket(fd) }
 	if err := syscall.SetsockoptInt(fd, winsockSOL, winsockExclusiveAddr, 1); err != nil {
 		release()
 		return 0, false, nil, fmt.Errorf("setsockopt SO_EXCLUSIVEADDRUSE: %w", err)

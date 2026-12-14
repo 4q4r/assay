@@ -8,32 +8,30 @@ import (
 )
 
 // refusedArm names the mechanism for failure messages.
-const refusedArm = "closed low port"
+const refusedArm = "closed test-band port"
 
 // On these platforms a refusal cannot be manufactured by holding a bind. XNU
 // (darwin) does not answer a connect to a bound-but-not-listening socket with
-// RST — the SYN is dropped, so the hold reads as a timeout, not a refusal.
-// The macOS leg of PR #103 proved it: all 13 fixture consumers failed with
-// "did not refuse a connect" while the linux and windows legs passed with the
-// very same holder. A CLOSED loopback port does refuse there; the original
-// fixture did exactly that for months.
+// RST — it DROPS the SYN. The macOS leg of PR #103 proved it: all 13 fixture
+// consumers failed after 0.25-0.26 s, exactly one 250 ms dialRefused timeout;
+// a successful connect would have returned in microseconds. The linux and
+// windows legs passed with the very same holder. A CLOSED loopback port does
+// refuse there; the original fixture did exactly that for months.
 //
-// The candidates are below 1024 and therefore outside every supported
-// platform's ephemeral range: macOS allocates 49152-65535
-// (net.inet.ip.portrange.first/last), Windows 49152-65535 (the IANA-aligned
-// default since Vista), and Linux 32768-60999 by default. No bind to
+// The candidates are a documentation-only band (20000-20031): non-privileged,
+// below Linux's default ephemeral start (32768) and below the macOS and
+// Windows ephemeral ranges (49152-65535), and disjoint from the repository's
+// other fixed listener bands (cli 21800-21999, probe 22900-22999, checker
+// 28500-28799) and from the 18500-18999 probe-instance band. No bind to
 // 127.0.0.1:0 — this package's, another test's, or any other process's — can
-// ever be handed one, so the capture class behind the PR #101 flake is
-// impossible by construction rather than merely unlikely. Ports below 1024
-// are privileged to BIND; this arm never binds one, it only dials the loopback
-// address and verifies that nothing answers.
+// be handed one of these ports, so the capture class behind the PR #101 flake
+// is impossible by construction rather than merely unlikely. This arm never
+// binds them; it only dials the loopback address and verifies that nothing
+// answers.
 //
-// The candidates are IANA well-known ports that are unassigned or long
-// obsolete, deliberately avoiding every service a stock CI image or a desktop
-// commonly runs (22 ssh, 25 smtp, 80/443 http, 548 afp, 631 cups). A machine
-// service that does occupy a candidate makes it fail the refusal check, so it
-// is skipped; when no candidate refuses, acquisition fails loudly rather than
-// handing the tests an endpoint that could accept a dial.
+// A machine service that does occupy a candidate makes it fail the refusal
+// check, so it is skipped; when no candidate refuses, acquisition fails loudly
+// rather than handing the tests an endpoint that could accept a dial.
 //
 // Distinctness matters: journal keys are scheme|host|port and three tests
 // call the fixture in one test (at most three times), so the arm keeps each
@@ -41,10 +39,10 @@ const refusedArm = "closed low port"
 // (no t.Parallel in internal/probe), which makes that window a strict
 // guarantee for every call sequence the tests can produce.
 var lowPortCandidates = [...]int{
-	2, 4, 6, 8, 10, 12, 14, 16,
-	26, 28, 30, 32, 34, 36, 38, 40,
-	44, 46, 48, 50, 52, 54, 56, 58,
-	60, 62, 64, 66, 68, 72, 74, 76,
+	20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007,
+	20008, 20009, 20010, 20011, 20012, 20013, 20014, 20015,
+	20016, 20017, 20018, 20019, 20020, 20021, 20022, 20023,
+	20024, 20025, 20026, 20027, 20028, 20029, 20030, 20031,
 }
 
 type lowPortAllocator struct {
@@ -92,5 +90,6 @@ func acquireRefusedEndpoint() (int, bool, func(), error) {
 		return port, false, nil, nil
 	}
 	return 0, false, nil, fmt.Errorf(
-		"no refused port among %d documented low candidates — every one is occupied or filters loopback", len(lowPortCandidates))
+		"no refused port among %d documented candidates (%d-%d) — every one is occupied or filters loopback",
+		len(lowPortCandidates), lowPortCandidates[0], lowPortCandidates[len(lowPortCandidates)-1])
 }
