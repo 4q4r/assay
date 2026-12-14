@@ -142,7 +142,8 @@ func TestAcquireRefusedEndpointArmContract(t *testing.T) {
 // production package that was never git-added still fails, while the gitignored
 // tmp/ work tree that go test writes when TMPDIR points into the module
 // (tmp/go-build*/b001/_testmain.go imports the package under test) stays out.
-// When git is unavailable the fallback walk skips only .git and vendor.
+// When git is unavailable the fallback walk skips .git, vendor and go-build*
+// work trees.
 func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	root := moduleRoot(t)
 	paths, tracked := trackedGoFiles(t.Context(), root)
@@ -183,6 +184,31 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 	assert.Equal(t, []string{"-C", "/repo", "ls-files", "-co", "--exclude-standard", "-z", "--", "*.go"},
 		strings.Fields(string(recorded)),
 		"the source check must enumerate untracked files that are not ignored")
+}
+
+// TestWalkedGoFilesSkipsBuildWorkTrees pins the git-unavailable fallback: when
+// the go command's work directory is inside the module (GOTMPDIR or TMPDIR
+// pointing into the checkout), it is named go-build* and its generated
+// _testmain.go imports the package under test, so the walk must skip it.
+// testdata and dot-directories stay scanned.
+func TestWalkedGoFilesSkipsBuildWorkTrees(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{
+		"main.go",
+		"pkg/import_test.go",
+		"testdata/fixture.go",
+		".hidden/dot.go",
+		"vendor/github.com/x/y.go",
+		"tmp/go-build123/b001/_testmain.go",
+	} {
+		absolute := filepath.Join(root, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(absolute), 0o700))
+		require.NoError(t, os.WriteFile(absolute, []byte("package p\n"), 0o600))
+	}
+
+	assert.ElementsMatch(t,
+		[]string{"main.go", "pkg/import_test.go", "testdata/fixture.go", ".hidden/dot.go"},
+		walkedGoFiles(t, root))
 }
 
 // buildDependencyOffenders lists packages the go tool builds whose dependency
@@ -294,9 +320,12 @@ func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
 	return paths, true
 }
 
-// walkedGoFiles is the git-unavailable fallback. It skips only .git and vendor:
-// every other directory, including testdata and dot-directories, holds source
-// that must still be checked for an import.
+// walkedGoFiles is the git-unavailable fallback. It skips .git, vendor and
+// go-build* work trees: every other directory, including testdata and
+// dot-directories, holds source that must still be checked for an import. A
+// go-build* directory is where the go command writes its work tree when GOTMPDIR
+// or TMPDIR points inside the module; the generated _testmain.go there imports
+// the package under test and is not production source.
 func walkedGoFiles(t *testing.T, root string) []string {
 	t.Helper()
 	paths := make([]string, 0)
@@ -306,7 +335,7 @@ func walkedGoFiles(t *testing.T, root string) []string {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if path != root && (name == ".git" || name == "vendor") {
+			if path != root && (name == ".git" || name == "vendor" || strings.HasPrefix(name, "go-build")) {
 				return fs.SkipDir
 			}
 			return nil
