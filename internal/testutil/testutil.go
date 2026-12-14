@@ -39,6 +39,12 @@ const (
 	RefusedBandHigh = 20031
 )
 
+// dialRefused is the dial operation DialRefused classifies. It is a variable so
+// the timeout branch can be pinned by a test seam; production call sites use
+// DialRefused, never this directly, and the pinning test restores the production
+// operation with t.Cleanup. The signature matches (*net.Dialer).DialContext.
+var dialRefused = (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext
+
 // DialRefused reports whether dialing host:port reliably refuses: three
 // consecutive dial attempts must fail with a non-timeout dial error
 // (ECONNREFUSED on loopback). A successful dial means a foreign listener
@@ -49,8 +55,7 @@ const (
 func DialRefused(host string, port int) (bool, string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	for range 3 {
-		d := net.Dialer{Timeout: 250 * time.Millisecond}
-		c, err := d.DialContext(context.Background(), "tcp", addr)
+		c, err := dialRefused(context.Background(), "tcp", addr)
 		if err == nil {
 			_ = c.Close() // a foreign listener owns the port — not refused
 			return false, "connect succeeded — a listener owns the port"
