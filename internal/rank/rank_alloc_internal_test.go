@@ -108,3 +108,44 @@ func TestSelectAdmittedKaRescueAdmitsThroughBothGates(t *testing.T) {
 	assert.False(t, rec.Alive, "rescued evidence stays off the shared record")
 	assert.Empty(t, rec.LastProbe, "rescued evidence stays off the shared record")
 }
+
+// TestSelectSinkPresizeFollowsAdmissionShape pins the shape-conditional
+// pre-size of the admitted-candidate sink (allocation audit F8b fix round,
+// finding 3). A wave whose own verdicts are all dead and that carries no
+// known-alive rescue admits nobody, so reserving len(nodes) slots there is
+// pure waste (20,000 slots = 640 KiB of never-filled capacity); every shape
+// that can admit keeps the full reservation.
+func TestSelectSinkPresizeFollowsAdmissionShape(t *testing.T) {
+	const n = 2000
+	probesFor := func(nodes []*model.Node, alive bool) map[string]store.ProbeResult {
+		probes := make(map[string]store.ProbeResult, len(nodes))
+		for _, node := range nodes {
+			probes[node.Key] = store.ProbeResult{Key: node.Key, Alive: alive, CheckedAt: time.Now().UTC()}
+		}
+		return probes
+	}
+
+	t.Run("all verdicts dead admit nobody and reserve nothing", func(t *testing.T) {
+		nodes, rec := allocFixture(t, n, false)
+		cands, _ := collectCandidates(nodes, []*model.GeoRecord{rec}, probesFor(nodes, false), config.SelectConfig{}, 0)
+		assert.Empty(t, cands)
+		assert.Zero(t, cap(cands), "a wave that cannot admit must not reserve len(nodes) candidate slots")
+	})
+
+	t.Run("alive verdicts keep the full reservation", func(t *testing.T) {
+		nodes, rec := allocFixture(t, n, true)
+		cands, _ := collectCandidates(nodes, []*model.GeoRecord{rec}, probesFor(nodes, true), config.SelectConfig{}, 0)
+		require.Len(t, cands, n)
+		assert.Equal(t, n, cap(cands), "the admitting shape keeps the un-regressed full pre-size")
+	})
+
+	t.Run("known-alive rescue keeps the full reservation", func(t *testing.T) {
+		nodes, rec := allocFixture(t, n, false)
+		ka := map[string]store.KnownAliveRecord{
+			nodes[0].Key: {Key: nodes[0].Key, LastSeen: time.Now().UTC().Add(-time.Minute), LastStatus: "passed"},
+		}
+		cands, _ := collectCandidates(nodes, []*model.GeoRecord{rec}, probesFor(nodes, false), config.SelectConfig{}, 0, ka)
+		require.Len(t, cands, 1, "the rescue admits exactly its own key")
+		assert.Equal(t, n, cap(cands), "a dead verdict map with a rescue present must keep the full pre-size")
+	})
+}

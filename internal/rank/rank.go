@@ -87,8 +87,25 @@ func collectCandidates(
 	}
 	// Pre-size the admitted-candidate sink: the unbounded default admits the
 	// overwhelming majority of the filtered set, and append's growth copies
-	// were pure garbage (allocation audit F8b).
-	cands := make([]candidate, 0, len(nodes))
+	// were pure garbage (allocation audit F8b). The reservation is only worth
+	// its bytes when the wave can fill it: with own verdicts present and ALL
+	// dead, and no known-alive record to rescue a key, probeAllows rejects
+	// every node — the wave-collapse shape — so len(nodes)×32B would be pure
+	// waste (allocation audit F8b fix round, finding 3). Every other shape
+	// keeps the full size: an empty probe map falls back to identity records,
+	// one alive verdict can admit, and any known-alive entry can rescue a
+	// dead one.
+	preSize := len(nodes)
+	if len(probeByKey) > 0 && len(ka) == 0 {
+		preSize = 0
+		for _, pr := range probeByKey {
+			if pr.Alive {
+				preSize = len(nodes)
+				break
+			}
+		}
+	}
+	cands := make([]candidate, 0, preSize)
 	hijackExcluded := 0
 	now := time.Now()
 	for _, n := range nodes {
