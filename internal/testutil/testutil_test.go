@@ -177,7 +177,8 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(listFile, []byte(
 		"H tracked.go\x00? untracked.go\x00H go-build236/tracked.go\x00"+
 			"? buildtmp/go-build123/b001/_testmain.go\x00"+
-			"? internal/go-buildtools/fixture.go\x00? go-build123.go\x00"), 0o600))
+			"? internal/go-buildtools/fixture.go\x00? go-build123.go\x00"+
+			"? internal/Go-Build123/fixture.go\x00"), 0o600))
 	script := "#!/bin/sh\nprintf '%s\\0' \"$@\" > '" + argsFile + "'\ncat '" + listFile + "'\n"
 	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700))
 	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -188,6 +189,7 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 		[]string{
 			"tracked.go", "untracked.go", "go-build236/tracked.go",
 			"internal/go-buildtools/fixture.go", "go-build123.go",
+			"internal/Go-Build123/fixture.go",
 		},
 		paths,
 		"an untracked work tree is dropped; a tracked file keeps its name")
