@@ -1,13 +1,16 @@
 package testutil
 
 import (
+	"bytes"
 	"context"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,40 +125,171 @@ func TestAcquireRefusedEndpointArmContract(t *testing.T) {
 }
 
 // TestProductionPackagesDoNotImportTestutil enforces the package doc's rule:
-// only _test.go files may import this package.
+// only _test.go files may import this package. Two independent checks are
+// required, because each is blind to a shape the other sees:
+//
+//   - the build-dependency check asks the go tool which packages it actually
+//     builds here and which of them depend on this package. A package reached
+//     only through a testdata directory, a dot-directory, or a directory
+//     symlink still appears in its importer's dependency list, which a
+//     directory walk alone cannot prove.
+//   - the source check parses every tracked non-test Go file, so an importer
+//     this GOOS never builds (a windows-tagged file) still fails.
+//
+// The source check reads git ls-files instead of walking the tree: with TMPDIR
+// inside the module, go test writes tmp/go-build*/b001/_testmain.go, which
+// imports the package under test; a walk mistakes that generated build output
+// for a production import. When git is unavailable the fallback walk skips only
+// .git and vendor.
 func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	root := moduleRoot(t)
+	paths, tracked := trackedGoFiles(t.Context(), root)
+	if !tracked {
+		paths = walkedGoFiles(t, root)
+	}
+	offenders := append(buildDependencyOffenders(t, root, paths), sourceImportOffenders(t, root, paths)...)
+	slices.Sort(offenders)
+	require.Emptyf(t, offenders,
+		"%s is test-only infrastructure (see the package doc): only _test.go files may import it; offenders: %v",
+		testutilImportPath, offenders)
+}
+
+// buildDependencyOffenders lists packages the go tool builds whose dependency
+// closure contains this package. The skip of this package itself is deliberate:
+// its own Deps list contains it.
+//
+// The package list is derived from the same file list the source check uses,
+// not from ./..., because a generated build tree inside the module (TMPDIR
+// pointing into the checkout) is not a package of this module and must not be
+// mistaken for one: ./... walks it and fails to load it.
+func buildDependencyOffenders(t *testing.T, root string, paths []string) []string {
+	t.Helper()
+	dirs := packageDirs(paths)
+	args := append([]string{"list", "-e", "-f", `{{.ImportPath}}|{{join .Deps " "}}`}, dirs...)
+	cmd := exec.CommandContext(t.Context(), "go", args...)
+	cmd.Dir = root
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.NoErrorf(t, err,
+		"build-dependency check: go list failed; the import rule cannot be checked: %v\n%s",
+		err, stderr.String())
+
 	offenders := make([]string, 0)
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSuffix(line, "\n")
+		if line == "" {
+			continue
+		}
+		importPath, deps, ok := strings.Cut(line, "|")
+		require.Truef(t, ok, "build-dependency check: unexpected go list line %q", line)
+		if importPath == testutilImportPath {
+			continue
+		}
+		for dep := range strings.FieldsSeq(deps) {
+			if dep == testutilImportPath {
+				offenders = append(offenders, "build-deps: "+importPath)
+				break
+			}
+		}
+	}
+	return offenders
+}
+
+// packageDirs maps the repository's Go files to the directories the go tool is
+// asked about. vendor is skipped because its packages do not belong to this
+// module; every other tracked directory is asked about, testdata and
+// dot-directories included, because an explicit import reaches them even though
+// ./... does not.
+func packageDirs(paths []string) []string {
+	seen := make(map[string]bool, len(paths))
+	dirs := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if strings.HasPrefix(path, "vendor/") {
+			continue
+		}
+		dir := filepath.ToSlash(filepath.Dir(path))
+		if dir != "." {
+			dir = "./" + dir
+		}
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	slices.Sort(dirs)
+	return dirs
+}
+
+// sourceImportOffenders parses every non-test Go file in the list. Parsing
+// (rather than a text match) cannot be fooled by the path appearing in a
+// comment or a string, and still catches an aliased import.
+func sourceImportOffenders(t *testing.T, root string, paths []string) []string {
+	t.Helper()
+	offenders := make([]string, 0)
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") || strings.HasPrefix(path, "vendor/") {
+			continue
+		}
+		absolute := filepath.Join(root, filepath.FromSlash(path))
+		info, statErr := os.Stat(absolute)
+		require.NoErrorf(t, statErr, "source check: tracked file %s is missing", path)
+		require.Falsef(t, info.IsDir(), "source check: tracked path %s is a directory", path)
+		if fileImportsTestutil(t, absolute) {
+			offenders = append(offenders, "source: "+path)
+		}
+	}
+	return offenders
+}
+
+// trackedGoFiles lists the repository's tracked Go files. The second result is
+// false when git is unavailable, which sends the caller to the tree walk.
+func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--", "*.go")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	paths := make([]string, 0)
+	for path := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		if path == "" {
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths, true
+}
+
+// walkedGoFiles is the git-unavailable fallback. It skips only .git and vendor:
+// every other directory, including testdata and dot-directories, holds source
+// that must still be checked for an import.
+func walkedGoFiles(t *testing.T, root string) []string {
+	t.Helper()
+	paths := make([]string, 0)
 	walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
-			if path == root {
-				return nil
-			}
 			name := entry.Name()
-			if strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor" {
+			if path != root && (name == ".git" || name == "vendor") {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
-		if fileImportsTestutil(t, path) {
-			relative, relErr := filepath.Rel(root, path)
-			if relErr != nil {
-				return relErr
-			}
-			offenders = append(offenders, filepath.ToSlash(relative))
+		relative, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
 		}
+		paths = append(paths, filepath.ToSlash(relative))
 		return nil
 	})
 	require.NoError(t, walkErr)
-	require.Emptyf(t, offenders,
-		"production files import %s; it is test-only infrastructure (see the package doc) — keep the use "+
-			"inside a _test.go file", testutilImportPath)
+	return paths
 }
 
 // fileImportsTestutil parses one production file's import block. A file the
