@@ -260,7 +260,8 @@ func TestKeepNewestBackupsKeepsNewest(t *testing.T) {
 }
 
 // TestKeepNewestBackupsKeepExceedsCount pins the keep bound: when fewer
-// backups exist than keep, retention deletes nothing (no slice overflow).
+// backups exist than keep, retention deletes nothing and every survivor
+// keeps its bytes.
 func TestKeepNewestBackupsKeepExceedsCount(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeBackup(t, dir, "config.json", "20260101-000001", "a")
@@ -269,7 +270,19 @@ func TestKeepNewestBackupsKeepExceedsCount(t *testing.T) {
 	require.NoError(t, store.KeepNewestBackups(dir, "config.json", 5))
 	remaining, err := filepath.Glob(filepath.Join(dir, "config.json.bak-*"))
 	require.NoError(t, err)
-	assert.Len(t, remaining, 2, "keep=5 over 2 backups must delete nothing")
+	assert.ElementsMatch(t, []string{
+		filepath.Join(dir, "config.json.bak-20260101-000001"),
+		filepath.Join(dir, "config.json.bak-20260101-000002"),
+	}, remaining, "keep=5 over 2 backups must delete nothing")
+
+	for name, want := range map[string]string{
+		"config.json.bak-20260101-000001": "a",
+		"config.json.bak-20260101-000002": "b",
+	} {
+		body, readErr := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, readErr)
+		assert.Equal(t, want, string(body), "%s must keep its bytes", name)
+	}
 }
 
 // TestKeepNewestBackupsIsPrefixScoped pins that the retention only touches
