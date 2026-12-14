@@ -8,6 +8,21 @@ package rank
 // store record with evidence silently dropped. This test parses rank.go and
 // fails on exactly that divergence, which a behavioral table cannot catch
 // (the table cannot contain a field that does not exist yet).
+//
+// Accepted fail-open set: the guard is a source-shape check, not a semantic
+// proof. It sees only selector chains rooted at the applier's first parameter
+// inside its own body, and reports only the leaf of each chain. A stamp
+// written through a local alias (gg := g; gg.Field = …), through a helper
+// function, through a pointer dereference ((*g).Field = …), or under an index
+// expression (g.Fields[i].Field = … records only "Fields", so any mention of
+// Fields in the predicate satisfies it) is invisible and passes vacuously. A
+// wholesale parent assignment (g.Parent = …) is reported and caught on its
+// own, but when the same body also mentions a child, the parent is dropped as
+// a prefix — the parent write then survives a child read. Finally, a matched
+// field NAME only proves mention: a predicate that mentions a field without
+// comparing it correctly still passes. These limits are accepted because the
+// divergence this test exists to catch is a field added on one side alone; a
+// semantic change to the mirror still needs review, not this test.
 
 import (
 	"go/ast"
