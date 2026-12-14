@@ -260,7 +260,8 @@ func TestKeepNewestBackupsKeepsNewest(t *testing.T) {
 }
 
 // TestKeepNewestBackupsKeepExceedsCount pins the keep bound: when fewer
-// backups exist than keep, retention deletes nothing (no slice overflow).
+// backups exist than keep, retention deletes nothing and every survivor
+// keeps its bytes.
 func TestKeepNewestBackupsKeepExceedsCount(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeBackup(t, dir, "config.json", "20260101-000001", "a")
@@ -269,7 +270,19 @@ func TestKeepNewestBackupsKeepExceedsCount(t *testing.T) {
 	require.NoError(t, store.KeepNewestBackups(dir, "config.json", 5))
 	remaining, err := filepath.Glob(filepath.Join(dir, "config.json.bak-*"))
 	require.NoError(t, err)
-	assert.Len(t, remaining, 2, "keep=5 over 2 backups must delete nothing")
+	assert.ElementsMatch(t, []string{
+		filepath.Join(dir, "config.json.bak-20260101-000001"),
+		filepath.Join(dir, "config.json.bak-20260101-000002"),
+	}, remaining, "keep=5 over 2 backups must delete nothing")
+
+	for name, want := range map[string]string{
+		"config.json.bak-20260101-000001": "a",
+		"config.json.bak-20260101-000002": "b",
+	} {
+		body, readErr := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, readErr)
+		assert.Equal(t, want, string(body), "%s must keep its bytes", name)
+	}
 }
 
 // TestKeepNewestBackupsIsPrefixScoped pins that the retention only touches
@@ -429,4 +442,48 @@ func TestRewriteGeoWithBackupAppliesRetention(t *testing.T) {
 	after, readErr := os.ReadFile(storePath)
 	require.NoError(t, readErr)
 	assert.Equal(t, string(before), string(after), "the store must be untouched when retention fails")
+}
+
+// TestRewriteGeoWithBackupKeepExceedsCount pins the keep bound through the
+// real rewrite path: keep=5 over the store's three backups (two pre-existing
+// plus the fresh one) must clamp instead of slicing past the end, and the
+// rewrite must still land.
+func TestRewriteGeoWithBackupKeepExceedsCount(t *testing.T) {
+	const oldStore = `{"host":"old"}` + "\n"
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "geo-base.jsonl")
+	require.NoError(t, os.WriteFile(storePath, []byte(oldStore), 0o600))
+	before, readErr := os.ReadFile(storePath)
+	require.NoError(t, readErr)
+	writeFakeBackup(t, dir, "geo-base.jsonl", "20260101-000001", "older")
+	writeFakeBackup(t, dir, "geo-base.jsonl", "20260101-000002", "old")
+
+	records := []*model.GeoRecord{{Host: "new.example.com", Scheme: "vless", Port: 443}}
+	bp, err := store.RewriteGeoWithBackup(storePath, records, time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC), 5)
+	require.NoError(t, err, "keep=5 over 3 backups must clamp, not panic")
+	assert.Equal(t, filepath.Join(dir, "geo-base.jsonl.bak-20261028-120000"), bp)
+
+	remaining, globErr := filepath.Glob(filepath.Join(dir, "geo-base.jsonl.bak-*"))
+	require.NoError(t, globErr)
+	assert.ElementsMatch(t, []string{
+		filepath.Join(dir, "geo-base.jsonl.bak-20260101-000001"),
+		filepath.Join(dir, "geo-base.jsonl.bak-20260101-000002"),
+		filepath.Join(dir, "geo-base.jsonl.bak-20261028-120000"),
+	}, remaining, "keep=5 over 3 backups must delete nothing")
+
+	// Names alone cannot see a retention bug that damages an older backup in
+	// place: pin both pre-existing backups' bytes through the rewrite path,
+	// exactly as the direct retention test does.
+	for name, want := range map[string]string{
+		"geo-base.jsonl.bak-20260101-000001": "older",
+		"geo-base.jsonl.bak-20260101-000002": "old",
+	} {
+		got, readErr := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, readErr)
+		assert.Equal(t, want, string(got), "keep=5 must leave the pre-existing backup bytes untouched")
+	}
+
+	back, readErr := os.ReadFile(bp)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(before), string(back), "the fresh backup holds the pre-rewrite bytes")
 }
