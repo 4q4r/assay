@@ -85,6 +85,9 @@ func TestPruneDeadAfterBoundary(t *testing.T) {
 // TestPruneReportsEachIdentityWhenOneRuleRemovesSeveral pins the identity
 // report beyond a single removal: two records removed by the SAME rule must
 // each contribute their own scheme|host|port, with the paired rule count.
+// RemovedTags has no production consumer today (the CLI prints counts and
+// kept only), so the tag pairing below pins the reporting contract rather
+// than a live output.
 func TestPruneReportsEachIdentityWhenOneRuleRemovesSeveral(t *testing.T) {
 	deadVless := recBytes("pool-de-01", "vless", "de.example.com", 443, false, now.Add(-49*time.Hour), 1111)
 	deadTrojan := recBytes("pool-fr-02", "trojan", "fr.example.com", 8443, false, now.Add(-50*time.Hour), 2222)
@@ -102,6 +105,33 @@ func TestPruneReportsEachIdentityWhenOneRuleRemovesSeveral(t *testing.T) {
 		identity("vless", "de.example.com", 443),
 		identity("trojan", "fr.example.com", 8443),
 	}, report.RemovedIdentity, "every removed record contributes its own identity")
+	assert.Equal(t, []string{"pool-de-01", "pool-fr-02"}, report.RemovedTags,
+		"each removed record contributes its own tag, in the identity order")
+}
+
+// TestPruneReportKeepsOneEntryPerRemovedRecord pins that the identity and tag
+// reports mirror the removed records one-to-one: two records sharing
+// scheme|host|port both contribute their own entry, with no hidden dedup.
+// Duplicate identities should not survive the store's own dedup, so this does
+// not claim they occur in production — only that Select adds no dedup of its
+// own.
+func TestPruneReportKeepsOneEntryPerRemovedRecord(t *testing.T) {
+	first := recBytes("pool-de-01", "vless", "de.example.com", 443, false, now.Add(-49*time.Hour), 1111)
+	second := recBytes("pool-de-02", "vless", "de.example.com", 443, false, now.Add(-50*time.Hour), 2222)
+
+	kept, removed, report := prune.Select(
+		[]*model.GeoRecord{first, second},
+		filteredIdentitiesOf(first, second),
+		opts(),
+	)
+	require.Empty(t, kept)
+	require.Len(t, removed, 2)
+	assert.Equal(t, []string{
+		identity("vless", "de.example.com", 443),
+		identity("vless", "de.example.com", 443),
+	}, report.RemovedIdentity, "one identity entry per removed record, no dedup")
+	assert.Equal(t, []string{"pool-de-01", "pool-de-02"}, report.RemovedTags,
+		"one tag entry per removed record, no dedup")
 }
 
 func TestPruneAtExactBoundaryIsKept(t *testing.T) {
