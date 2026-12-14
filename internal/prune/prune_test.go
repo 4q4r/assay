@@ -82,6 +82,28 @@ func TestPruneDeadAfterBoundary(t *testing.T) {
 	assert.Equal(t, "pool-de-02", kept[0].Tag)
 }
 
+// TestPruneReportsEachIdentityWhenOneRuleRemovesSeveral pins the identity
+// report beyond a single removal: two records removed by the SAME rule must
+// each contribute their own scheme|host|port, with the paired rule count.
+func TestPruneReportsEachIdentityWhenOneRuleRemovesSeveral(t *testing.T) {
+	deadVless := recBytes("pool-de-01", "vless", "de.example.com", 443, false, now.Add(-49*time.Hour), 1111)
+	deadTrojan := recBytes("pool-fr-02", "trojan", "fr.example.com", 8443, false, now.Add(-50*time.Hour), 2222)
+
+	kept, removed, report := prune.Select(
+		[]*model.GeoRecord{deadVless, deadTrojan},
+		filteredIdentitiesOf(deadVless, deadTrojan), // both still referenced by sources
+		opts(),
+	)
+	require.Empty(t, kept)
+	require.Len(t, removed, 2)
+	assert.Equal(t, 2, report.RemovedDead, "both removals belong to the dead_after rule")
+	assert.Equal(t, 0, report.RemovedStale)
+	assert.Equal(t, []string{
+		identity("vless", "de.example.com", 443),
+		identity("trojan", "fr.example.com", 8443),
+	}, report.RemovedIdentity, "every removed record contributes its own identity")
+}
+
 func TestPruneAtExactBoundaryIsKept(t *testing.T) {
 	// "older than dead_after" is strict: exactly 48h is not older.
 	atBoundary := rec("", "de.example.com", false, now.Add(-48*time.Hour))
