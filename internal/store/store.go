@@ -422,7 +422,9 @@ func backupFile(path string, now time.Time) (string, error) {
 	// (allocation audit F8b). The temp name deliberately avoids the ".bak-"
 	// fragment, so KeepNewestBackups' retention filter can never mistake an
 	// interrupted copy for a real backup. A successful copy is renamed into
-	// place, preserving the old "no partial backup file" failure shape.
+	// place, so an interrupted copy never surfaces as a backup at all —
+	// strictly better than the previous direct os.WriteFile, which could
+	// leave a truncated .bak- file behind.
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
 	if err != nil {
 		return "", err
