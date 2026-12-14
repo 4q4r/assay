@@ -94,25 +94,26 @@ func newMITMHarness(
 // proxy minted. next is the exact ALPN list the client offers.
 func (h *mitmHarness) dialMITM(t *testing.T, next []string) *tls.Conn {
 	t.Helper()
-	tlsConn, _ := h.dialMITMTimed(t, next)
+	tlsConn, _, _ := h.dialMITMTimed(t, next)
 	return tlsConn
 }
 
-// dialMITMTimed dials the intercepted session and also reports when the proxy
-// acknowledged the CONNECT. The configured max_session_age is absolute from the
+// dialMITMTimed dials the intercepted session and reports both sides of the
+// CONNECT acknowledgement. The configured max_session_age is absolute from the
 // session start inside handleIntercept, which precedes the slot acquisition, the
-// upstream tunnel open and that acknowledgement (§12.3). In this harness the
-// upstream is a local fake, so the acknowledgement trails the session start by
-// the measured sub-millisecond of pre-acknowledgement work and is a faithful age
-// anchor; the leaf minting and the client TLS handshake that follow the
-// acknowledgement run inside the cap window.
-func (h *mitmHarness) dialMITMTimed(t *testing.T, next []string) (*tls.Conn, time.Time) {
+// upstream tunnel open and that acknowledgement (§12.3). connectSent precedes
+// that session start, so an age measured from it can only overstate the cut
+// age; connectAt follows the session start, so an age measured from it
+// understates the cut age by the pre-acknowledgement work. Tests bound the cut
+// from below with connectSent and from above with connectAt.
+func (h *mitmHarness) dialMITMTimed(t *testing.T, next []string) (*tls.Conn, time.Time, time.Time) {
 	t.Helper()
 	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", h.addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = raw.Close() })
 	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
 
+	connectSent := time.Now()
 	_, err = io.WriteString(raw, "CONNECT mitm.test:443 HTTP/1.1\r\nHost: mitm.test:443\r\n\r\n")
 	require.NoError(t, err)
 	br := bufio.NewReader(raw)
@@ -128,7 +129,7 @@ func (h *mitmHarness) dialMITMTimed(t *testing.T, next []string) (*tls.Conn, tim
 	})
 	require.NoError(t, tlsConn.HandshakeContext(context.Background()))
 	t.Cleanup(func() { _ = tlsConn.Close() })
-	return tlsConn, connectAt
+	return tlsConn, connectSent, connectAt
 }
 
 func (h *mitmHarness) dialRaw(t *testing.T, target string) (net.Conn, *bufio.Reader) {
@@ -1242,13 +1243,19 @@ const (
 	steadySessionCap = 400 * time.Millisecond
 	// steadyCutFloor rejects an early abort. The session clock starts in
 	// handleIntercept before the slot acquisition and the tunnel open, so the
-	// CONNECT acknowledgement this test anchors on trails the true start by that
-	// work. Measured here at steadySessionCap over 60 fresh processes (30 more
-	// under -race, 10 with every core saturated): cut - acknowledgement min
-	// 399.1 ms, p99 414.2 ms, max 414.2 ms, with the pre-acknowledgement gap at
-	// most 3.3 ms. 350 ms leaves ~49 ms below the smallest observed cut and
-	// still rejects an enforcement regressed to 300 ms, which lands near
-	// 300-311 ms.
+	// CONNECT acknowledgement trails the true start by that work while the
+	// CONNECT write precedes it. The steady tests floor the age measured from the
+	// write, so pre-acknowledgement work cannot subtract from the measurement;
+	// the residual overstatement is only the work between the write and the
+	// session start. Measured from the acknowledgement at steadySessionCap over
+	// 60 fresh processes (30 more under -race, 10 with every core saturated):
+	// min 399.1 ms, p99 414.2 ms, max 414.2 ms, with the pre-acknowledgement gap
+	// at most 3.3 ms. 350 ms leaves the same band below the smallest observed
+	// cut and still rejects an enforcement regressed to 300 ms, which lands near
+	// 300-311 ms. A 60 ms injected pre-acknowledgement delay drove the
+	// acknowledgement age to 342.5-348.5 ms on the pre-fix tree, 5/5 runs below
+	// the floor; the same probe reads 402-428 ms from the write, 5/5 above it. A
+	// 300 ms mutant reads 315-325 ms from the write and still fails the floor.
 	steadyCutFloor = 350 * time.Millisecond
 	// steadyCutSlack rejects a late cap. The measured overshoot over
 	// steadySessionCap was at most 14.2 ms, produced by the loop's 10 ms sleep
@@ -1298,62 +1305,61 @@ func requireSteadyBounds(t *testing.T) {
 func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 	requireSteadyBounds(t)
 	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
-	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+	up := &fakeUpstream{tcp: true, tunnel: h1Tunnel(originConfig, nil,
 		func(int, *Head, []byte) (fakeReply, bool) {
 			return fakeReply{status: http.StatusOK, body: "ok"}, true
 		})}
 	cfg := testProxyConfig()
 	cfg.MaxSessionAge = config.Duration{Duration: steadySessionCap}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
-	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"http/1.1"})
+	tlsConn, connectSent, connectAt := harness.dialMITMTimed(t, []string{"http/1.1"})
 	br := bufio.NewReader(tlsConn)
 
-	// This loop classifies its own per-iteration deadline with the production
-	// isTimeoutError: the cap closes the connection, so the client normally sees
-	// EOF, a reset or a closed connection. It sees the 500 ms poll deadline the
-	// test installs only rarely — only when that poll races the close — and the
-	// classifier is what keeps the two apart. Without it the test passed with the
-	// cap raised to 30 s and a 600 ms stalled origin, because the 500 ms poll
-	// expired and was read as the cap. A write timeout is not a real hazard here:
-	// none occurred in 40 instrumented runs, and the 41-byte loopback write
-	// completed in at most 1.9 ms against its 500 ms deadline. If one did occur,
-	// crypto/tls would poison the sending half — halfConn.setErrorLocked keeps
-	// the first write error and every later Write returns it without emitting a
-	// byte — so no request reaches the origin and no retry duplicates one. The
-	// read half is separate and still reports its own deadline; this loop,
-	// though, continues on the classified timeout and never reads again, so such
-	// a run fails at the 3 s bound instead of passing.
+	// One absolute deadline bounds the whole observation window; the loop arms no
+	// per-iteration poll. crypto/tls makes the first timeout permanent for that
+	// half: halfConn.setErrorLocked wraps the net.Error in a permanentError,
+	// every later Write returns it at out.err without emitting a request and
+	// every later Read returns it at in.err. A per-iteration poll that expires
+	// under CPU starvation would therefore leave the client half permanently
+	// failed and the cap's close unobservable; the single deadline can fire only
+	// after the 3 s budget has already decided the cap never came, so the
+	// classifier separates the budget from the cut and nothing else.
+	const steadyWindow = 3 * time.Second
 	start := time.Now()
+	require.NoError(t, tlsConn.SetDeadline(start.Add(steadyWindow)))
 	var cutAt time.Time
-	for time.Since(start) < 3*time.Second {
-		_ = tlsConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	for time.Since(start) < steadyWindow {
 		if _, err := io.WriteString(tlsConn,
 			"GET /steady HTTP/1.1\r\nHost: mitm.test\r\n\r\n"); err != nil {
-			if isTimeoutError(err) {
-				continue
+			if !isTimeoutError(err) {
+				cutAt = time.Now()
 			}
-			cutAt = time.Now()
 			break
 		}
 		if err := consumeMITMResponse(br); err != nil {
-			if isTimeoutError(err) {
-				continue
+			if !isTimeoutError(err) {
+				cutAt = time.Now()
 			}
-			cutAt = time.Now()
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	require.False(t, cutAt.IsZero(),
-		"max_session_age never cut the h1.1 session; a poll deadline is not a cut")
+		"max_session_age never cut the h1.1 session within the 3s observation window")
 	assert.Less(t, time.Since(start), 2*time.Second)
-	// The cap is absolute from the session start, and the anchor is the CONNECT
-	// acknowledgement that follows it, so the measured age carries only the
-	// pre-acknowledgement slot and tunnel work.
-	cutAge := cutAt.Sub(connectAt)
-	assert.GreaterOrEqual(t, cutAge, steadyCutFloor, "the cap is not an early abort")
-	assert.LessOrEqual(t, cutAge, steadySessionCap+steadyCutSlack,
-		"the cap fires within one poll window of the absolute deadline")
+	// The cap is absolute from the session start inside handleIntercept, which
+	// sits between the two anchors. The CONNECT write precedes the session
+	// start, so an age measured from it carries the pre-acknowledgement slot
+	// and tunnel work on top of the true age instead of subtracting it: a delay
+	// injected before the acknowledgement cannot lower the floor. The
+	// acknowledgement follows the session start, so an age measured from it
+	// understates the true age by that work; steadyCutSlack covers that gap for
+	// the ceiling, exactly as it did before.
+	cutAgeFromSend := cutAt.Sub(connectSent)
+	cutAgeFromAck := cutAt.Sub(connectAt)
+	assert.GreaterOrEqual(t, cutAgeFromSend, steadyCutFloor, "the cap is not an early abort")
+	assert.LessOrEqual(t, cutAgeFromAck, steadySessionCap+steadyCutSlack,
+		"the cap fires within the documented slack of the absolute deadline")
 }
 
 // TestMITMSessionMaxAgeH2Steady pins R65/§12.3 for h2: the absolute cap ends
@@ -1361,14 +1367,14 @@ func TestMITMSessionMaxAgeH1Steady(t *testing.T) {
 func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 	requireSteadyBounds(t)
 	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
-	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, http.HandlerFunc(
+	up := &fakeUpstream{tcp: true, tunnel: h2Tunnel(originConfig, http.HandlerFunc(
 		func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, "ok")
 		}))}
 	cfg := testProxyConfig()
 	cfg.MaxSessionAge = config.Duration{Duration: steadySessionCap}
 	harness := newMITMHarness(t, cfg, nil, up, roots)
-	tlsConn, connectAt := harness.dialMITMTimed(t, []string{"h2"})
+	tlsConn, connectSent, connectAt := harness.dialMITMTimed(t, []string{"h2"})
 	clientConn := newH2ClientConn(t, tlsConn)
 
 	// Unlike the h1 loop there is no poll-deadline classifier here: this test
@@ -1401,13 +1407,19 @@ func TestMITMSessionMaxAgeH2Steady(t *testing.T) {
 	}
 	require.False(t, cutAt.IsZero(), "max_session_age never cut the h2 session: %v", cutErr)
 	assert.Less(t, time.Since(start), 2*time.Second)
-	// The cap is absolute from the session start, and the anchor is the CONNECT
-	// acknowledgement that follows it, so the measured age carries only the
-	// pre-acknowledgement slot and tunnel work.
-	cutAge := cutAt.Sub(connectAt)
-	assert.GreaterOrEqual(t, cutAge, steadyCutFloor, "the cap is not an early abort")
-	assert.LessOrEqual(t, cutAge, steadySessionCap+steadyCutSlack,
-		"the cap fires within one poll window of the absolute deadline")
+	// The cap is absolute from the session start inside handleIntercept, which
+	// sits between the two anchors. The CONNECT write precedes the session
+	// start, so an age measured from it carries the pre-acknowledgement slot
+	// and tunnel work on top of the true age instead of subtracting it: a delay
+	// injected before the acknowledgement cannot lower the floor. The
+	// acknowledgement follows the session start, so an age measured from it
+	// understates the true age by that work; steadyCutSlack covers that gap for
+	// the ceiling, exactly as it did before.
+	cutAgeFromSend := cutAt.Sub(connectSent)
+	cutAgeFromAck := cutAt.Sub(connectAt)
+	assert.GreaterOrEqual(t, cutAgeFromSend, steadyCutFloor, "the cap is not an early abort")
+	assert.LessOrEqual(t, cutAgeFromAck, steadySessionCap+steadyCutSlack,
+		"the cap fires within the documented slack of the absolute deadline")
 }
 
 // TestMITMSessionMaxAgeUpgradeRelay pins R65/§12.3 for the 101 path: the relay

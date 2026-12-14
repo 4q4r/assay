@@ -70,23 +70,68 @@ type fakeUpstream struct {
 	script   func(attempt int, head *Head, body []byte) fakeReply
 	tunnel   func(attempt int, conn net.Conn, br *bufio.Reader, target string)
 	dialErr  func(attempt int) error
+	// tcp gives every Dial a buffered loopback socket instead of an unbuffered
+	// net.Pipe. The steady-session tests need it: crypto/tls's closeNotify
+	// writes the alert under its own 5 s write deadline, and on a pipe that
+	// write blocks behind an origin response in flight until that deadline,
+	// which outlives the test's observation window. A socket buffers the alert,
+	// as it does in production.
+	tcp bool
 }
 
-func (f *fakeUpstream) dial(_ context.Context, network, address string) (net.Conn, error) {
+func (f *fakeUpstream) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	f.mu.Lock()
 	attempt := f.attempts
 	f.attempts++
 	f.dials = append(f.dials, network+"|"+address)
 	dialErr := f.dialErr
+	tcp := f.tcp
 	f.mu.Unlock()
 	if dialErr != nil {
 		if err := dialErr(attempt); err != nil {
 			return nil, err
 		}
 	}
-	proxySide, upstreamSide := net.Pipe()
+	var proxySide, upstreamSide net.Conn
+	if tcp {
+		var err error
+		proxySide, upstreamSide, err = tcpConnPair(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		proxySide, upstreamSide = net.Pipe()
+	}
 	go f.serve(upstreamSide, attempt)
 	return proxySide, nil
+}
+
+// tcpConnPair returns the two ends of a loopback TCP connection.
+func tcpConnPair(ctx context.Context) (net.Conn, net.Conn, error) {
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = listener.Close() }()
+	type accepted struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan accepted, 1)
+	go func() {
+		conn, err := listener.Accept()
+		ch <- accepted{conn: conn, err: err}
+	}()
+	client, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+	if err != nil {
+		return nil, nil, err
+	}
+	pair := <-ch
+	if pair.err != nil {
+		_ = client.Close()
+		return nil, nil, pair.err
+	}
+	return client, pair.conn, nil
 }
 
 func (f *fakeUpstream) serve(conn net.Conn, attempt int) {
