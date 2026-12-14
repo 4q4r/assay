@@ -833,11 +833,13 @@ func TestUpstreamReaderReusedAfterConcurrentTunnels(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("body-%d", index), string(body),
 			"a borrowed reader carries only the current response")
 	}
-	// The seeded reader must come back out of the reuse path itself: a bare
-	// count is satisfied by the untouched seed even if no request ever borrowed
-	// it. Both requests have answered by now, so no borrow can race the peek; a
-	// release landing between the drain and the restore only delays the
-	// predicate one tick.
+	// The seeded reader must come back out of the reuse path itself. Neither
+	// half proves that alone: a bare count passes on an untouched seed no
+	// request ever borrowed, and so does identity. Together they reject the
+	// pool a leaked seed leaves behind — one recycled reader that is not the
+	// seeded one. Both requests have answered by now, so no borrow can race
+	// the peek; a release landing between the drain and the restore only
+	// delays the predicate one tick.
 	require.Eventually(t, func() bool {
 		queued := drainUpstreamReaders()
 		restoreUpstreamReaders(queued)

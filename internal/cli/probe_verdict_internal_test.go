@@ -50,9 +50,12 @@ import (
 // internal/testutil: it removes the freed-port window the old
 // bind-close-verify helper left for this package's own :0 listeners (the
 // 2026-12-12 CI flake), and the refusal is re-verified here so an arm that
-// does not hold fails at the fixture. The exclusive arm additionally proves
-// that no competing bind can take the port; the closed-band arm proves the
-// port lies in the documented band.
+// does not hold fails at the fixture. The shared gate is deliberately stricter
+// than the loop it replaced: a dial timeout counts as "not provably refused"
+// and disqualifies the candidate, where the former local helper accepted any
+// dial failure, a dropped SYN included, as a refusal. The exclusive arm
+// additionally proves that no competing bind can take the port; the closed-band
+// arm proves the port lies in the documented band.
 func rulingARefusedPort(t *testing.T, exclude ...int) int {
 	t.Helper()
 	skip := make(map[int]bool, len(exclude))
