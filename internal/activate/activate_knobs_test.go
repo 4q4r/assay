@@ -104,6 +104,24 @@ func TestBackupKeepRetention(t *testing.T) {
 		assert.NotContains(t, remaining, filepath.Join(backupDir, "config.json.bak-20200101-000000"))
 	})
 
+	t.Run("keep larger than the backup count deletes nothing", func(t *testing.T) {
+		dir, target, rendered := base(t)
+		backupDir := filepath.Join(dir, "backups")
+		writeBackup(t, backupDir, "20200101-000000")
+		writeBackup(t, backupDir, "20250101-000000")
+
+		res, err := activate.Run(activate.Input{
+			RenderedPath: rendered, TargetPath: target,
+			XrayBin: fakeXray(t, dir, "ok"), Backup: true, BackupDir: backupDir,
+			BackupKeep: 5,
+		})
+		require.NoError(t, err, "keep > count must not overflow the retention slice")
+		remaining, globErr := filepath.Glob(filepath.Join(backupDir, "config.json.bak-*"))
+		require.NoError(t, globErr)
+		assert.Len(t, remaining, 3, "keep=5 over 3 backups (2 old + fresh) deletes nothing")
+		assert.Contains(t, remaining, res.BackupPath, "the fresh backup survives")
+	})
+
 	t.Run("keep 0 is unlimited", func(t *testing.T) {
 		dir, target, rendered := base(t)
 		backupDir := filepath.Join(dir, "backups")
