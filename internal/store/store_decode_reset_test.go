@@ -45,6 +45,7 @@ func TestReadNodesAbsentFieldsStayZero(t *testing.T) {
 
 	sparse := nodes[1]
 	assert.Equal(t, "b", sparse.Key)
+	assert.Empty(t, sparse.Source, "omitted source must stay empty")
 	assert.Zero(t, sparse.Port, "omitted port must decode as zero, not inherit the previous line")
 	assert.Nil(t, sparse.Params, "omitted params must stay nil")
 	assert.Empty(t, sparse.Fragment, "omitted fragment must stay empty")
@@ -90,13 +91,14 @@ func TestReadProbeResultsAbsentFieldsStayZero(t *testing.T) {
 // rather than the reduce winner of a repeated key.
 func TestLatestProbeByKeyAbsentFieldsStayZero(t *testing.T) {
 	path := writeRawJSONL(t,
-		`{"key":"a","host":"h1","alive":true,"status":"passed","reason":"ok","exit_ip":"203.0.113.7","rtt_ms":123.5,"speed_bps":9000000,"checks":3,"total_checks":3,"checked_at":"2026-12-01T00:00:00Z"}`,
+		`{"key":"a","host":"h1","alive":true,"status":"passed","reason":"ok","exit_ip":"203.0.113.7","rtt_ms":123.5,"speed_bps":9000000,"checks":3,"total_checks":3,"failure_kind":"timeout","checked_at":"2026-12-01T00:00:00Z"}`,
 		`{"key":"b","checked_at":"2026-12-01T00:10:00Z"}`,
 	)
 	latest, err := store.LatestProbeByKey(path)
 	require.NoError(t, err)
 	require.Len(t, latest, 2)
 	assert.True(t, latest["a"].Alive, "first key keeps its verdict")
+	assert.Equal(t, "timeout", latest["a"].FailureKind, "first key keeps its failure kind")
 
 	sparse := latest["b"]
 	assert.Equal(t, "b", sparse.Key)
@@ -109,4 +111,5 @@ func TestLatestProbeByKeyAbsentFieldsStayZero(t *testing.T) {
 	assert.Zero(t, sparse.SpeedBPS, "omitted speed_bps must stay zero")
 	assert.Zero(t, sparse.Checks, "omitted checks must stay zero")
 	assert.Zero(t, sparse.TotalChecks, "omitted total_checks must stay zero")
+	assert.Empty(t, sparse.FailureKind, "omitted failure_kind must stay empty")
 }
