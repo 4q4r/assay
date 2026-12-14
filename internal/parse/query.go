@@ -16,8 +16,16 @@ import (
 // maxQueryParams mirrors net/url's defaultMaxParams (Go 1.27): parseQuery
 // refuses a query with more "&"-separated segments, and URL.Query() then
 // returns an EMPTY map because it drops the error. Queries past this limit
-// take the stdlib path below instead of replicating the cap, which also keeps
-// the GODEBUG urlmaxqueryparams override exact.
+// take the stdlib path below instead of replicating the cap, so the result is
+// identical at the default cap and under a RAISED or unlimited
+// GODEBUG=urlmaxqueryparams override.
+//
+// A LOWERED override is the one divergence: net/url enforces it, this file
+// does not read it, so for (customMax, 10000] segments the stdlib would return
+// an empty map where this returns the parsed keys. Reading the knob would mean
+// replicating net/url's debug plumbing in a hot path to serve an input no
+// production or CI run produces, and a query that large is already
+// pathological, so the divergence is documented rather than implemented.
 const maxQueryParams = 10000
 
 // linkQueryParams parses a share link's raw query into the folded param map
@@ -51,6 +59,15 @@ func linkQueryParams(rawQuery string) map[string]string {
 	if segments > maxQueryParams {
 		return foldQueryValues(stdlibQueryValues(rawQuery))
 	}
+	// No capacity hint: the segment count is attacker-controlled (public
+	// subscription content) and skipped segments inflate it without adding a
+	// key, so sizing the RETAINED map from it lets one padded link pin
+	// hundreds of kilobytes to the node for the whole wave — model.Node keeps
+	// Params for the wave and serializes it. The map grows on demand from the
+	// keys actually stored instead; a swiss-map group holds 8 slots, so the
+	// realistic 2-8 params never leave the first group either way, and the
+	// 50k corpus measures identical B/op and allocs/op with and without the
+	// hint.
 	var params map[string]string
 	rest := rawQuery
 	for len(rest) > 0 {
@@ -77,7 +94,7 @@ func linkQueryParams(rawQuery string) map[string]string {
 			return foldQueryValues(stdlibQueryValues(rawQuery))
 		}
 		if params == nil {
-			params = make(map[string]string, segments)
+			params = make(map[string]string)
 		}
 		params[lower] = value
 	}
@@ -96,8 +113,9 @@ func stdlibQueryValues(rawQuery string) url.Values {
 // foldQueryValues applies linkTarget's folding to stdlib-parsed values: the
 // first value per exact key spelling, then the lexicographically smallest
 // first value across case variants, keyed by the lowercased spelling. It is
-// the reference semantics for the paths the single pass declines, and it is
-// a verbatim extraction of the pre-F8a linkTarget body.
+// the reference semantics for the paths the single pass declines: the folding
+// rules are the pre-F8a linkTarget body verbatim, and the only addition is the
+// capacity hint on the result map, which changes no key or value.
 func foldQueryValues(values url.Values) map[string]string {
 	params := make(map[string]string, len(values))
 	for k, v := range values {

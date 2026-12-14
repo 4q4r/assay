@@ -3,6 +3,7 @@ package parse
 import (
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -179,25 +180,157 @@ func TestHostileCorpusIsAdversarial(t *testing.T) {
 	}
 }
 
+// distinctQuery builds a query of n distinct keys whose values never repeat
+// the same spelling, so no duplicate can restart the single pass before the
+// segment cap is reached.
+func distinctQuery(n int) string {
+	var b strings.Builder
+	b.Grow(n * 12)
+	var buf [20]byte
+	for i := range n {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteByte('k')
+		b.Write(strconv.AppendInt(buf[:0], int64(i), 10))
+		b.WriteByte('=')
+		b.Write(strconv.AppendInt(buf[:0], int64(i%10), 10))
+	}
+	return b.String()
+}
+
 // TestLinkQueryParamsSegmentLimit pins the net/url param-count cap: at the
 // limit a query parses, one segment past it the stdlib refuses and URL.Query()
 // yields an empty map — the single pass must match that, not "fix" it.
+//
+// The keys are DISTINCT on purpose: with a repeated key the single pass
+// restarts on the duplicate before the cap can be observed, which let the
+// ">" -> "> maxQueryParams+1" boundary mutation survive the suite.
 func TestLinkQueryParamsSegmentLimit(t *testing.T) {
-	atLimit := strings.Repeat("a=1&", maxQueryParams-1) + "a=1"
+	atLimit := distinctQuery(maxQueryParams)
 	if got := strings.Count(atLimit, "&") + 1; got != maxQueryParams {
 		t.Fatalf("corpus bug: %d segments, want %d", got, maxQueryParams)
 	}
+	want := derivedFold(stdlibQueryValues(atLimit))
+	if len(want) != maxQueryParams {
+		t.Fatalf("stdlib accepted %d params at the limit, want %d; test premise is wrong", len(want), maxQueryParams)
+	}
 	got := linkQueryParams(atLimit)
-	if len(got) != 1 || got["a"] != "1" {
-		t.Fatalf("linkQueryParams(at limit) = %#v, want map[a:1]", got)
+	if len(got) != len(want) {
+		t.Fatalf("linkQueryParams(at limit) returned %d params, want %d", len(got), len(want))
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("linkQueryParams(at limit)[%q] = %q, want %q", k, got[k], v)
+		}
 	}
 
-	pastLimit := atLimit + "&a=1"
-	want := derivedFold(stdlibQueryValues(pastLimit))
-	if len(want) != 0 {
-		t.Fatalf("stdlib accepted %d params past the limit; test premise is wrong", len(want))
+	// The boundary is INCLUSIVE, so a query at exactly the cap must still take
+	// the single pass. Behaviour cannot tell the two paths apart (the fallback
+	// IS the reference implementation), but the stdlib path pays one
+	// allocation per value, so the allocation count is the observable that
+	// pins it: flipping ">" to ">=" turns a legitimate at-limit query into
+	// 10k+ allocations.
+	var sink map[string]string
+	allocs := testing.AllocsPerRun(1, func() { sink = linkQueryParams(atLimit) })
+	t.Logf("linkQueryParams(at limit): %.0f allocs (bound %d)", allocs, atLimitMaxAllocs)
+	if allocs > atLimitMaxAllocs {
+		t.Errorf("linkQueryParams(at limit) costs %.0f allocs, want <= %d: the cap excludes its own boundary",
+			allocs, atLimitMaxAllocs)
 	}
-	if got := linkQueryParams(pastLimit); !reflect.DeepEqual(got, want) {
-		t.Fatalf("linkQueryParams(past limit) = %#v, want %#v", got, want)
+	_ = sink
+
+	pastLimit := atLimit + "&z=1"
+	if got := strings.Count(pastLimit, "&") + 1; got != maxQueryParams+1 {
+		t.Fatalf("corpus bug: %d segments, want %d", got, maxQueryParams+1)
+	}
+	wantPast := derivedFold(stdlibQueryValues(pastLimit))
+	if len(wantPast) != 0 {
+		t.Fatalf("stdlib accepted %d params past the limit; test premise is wrong", len(wantPast))
+	}
+	gotPast := linkQueryParams(pastLimit)
+	if gotPast == nil {
+		t.Fatalf("linkQueryParams(past limit) = nil, want a non-nil empty map")
+	}
+	if len(gotPast) != 0 {
+		t.Fatalf("linkQueryParams(past limit) kept %d params, want 0: the cap is not enforced", len(gotPast))
+	}
+}
+
+// Bounds for the padded-query gates. They are deliberately loose: the gates
+// exist to make a map hint that follows an attacker-controlled segment count
+// impossible to reintroduce, not to pin allocator internals.
+const (
+	paddedQueryMaxBytes  = 4096
+	paddedQueryMaxAllocs = 8
+	paddedLinesMaxBytes  = 64 << 10
+)
+
+// atLimitMaxAllocs is the observable that pins the cap's inclusive boundary:
+// the single pass needs a handful of allocations to grow a 10k-key map, while
+// the stdlib fallback pays one slice per value (10k+). The bound sits two
+// orders of magnitude below the fallback and well above the single pass.
+const atLimitMaxAllocs = 500
+
+// benchmarkAllocs runs fn through the benchmark harness and returns the
+// measured per-operation bytes and allocations.
+func benchmarkAllocs(t *testing.T, fn func()) (int64, int64) {
+	t.Helper()
+	res := testing.Benchmark(func(b *testing.B) {
+		b.Helper()
+		for range b.N {
+			fn()
+		}
+	})
+	return res.AllocedBytesPerOp(), res.AllocsPerOp()
+}
+
+// TestPaddedQueryDoesNotRetainLargeMap pins the F8a fix-round defect: the
+// retained map was sized from the raw segment count, so a link padded with
+// thousands of EMPTY segments made the node retain a multi-hundred-kilobyte
+// map that model.Node then carries and serializes with the wave. The segment
+// count is attacker-controlled (public subscription content), so the map's
+// footprint must follow the distinct keys actually stored, never the query's
+// byte shape.
+func TestPaddedQueryDoesNotRetainLargeMap(t *testing.T) {
+	padded := strings.Repeat("&", 9999) + "a=1"
+	var sink map[string]string
+	bytesPerOp, allocsPerOp := benchmarkAllocs(t, func() { sink = linkQueryParams(padded) })
+	_ = sink
+	t.Logf("linkQueryParams(9999 empty segments + a=1): %d B/op, %d allocs/op", bytesPerOp, allocsPerOp)
+
+	if got := linkQueryParams(padded); len(got) != 1 || got["a"] != "1" {
+		t.Fatalf("padded query parsed as %#v, want map[a:1]", got)
+	}
+	if bytesPerOp > paddedQueryMaxBytes {
+		t.Errorf("padded query retains %d B/op, want <= %d: the map hint follows the segment count",
+			bytesPerOp, paddedQueryMaxBytes)
+	}
+	if allocsPerOp > paddedQueryMaxAllocs {
+		t.Errorf("padded query costs %d allocs/op, want <= %d", allocsPerOp, paddedQueryMaxAllocs)
+	}
+}
+
+// TestPaddedLinkLinesStaysBounded closes the end-to-end class: a VALID link
+// carrying 9,998 empty query segments must parse to one node with two params
+// without making parse.Lines retain the padded map.
+func TestPaddedLinkLinesStaysBounded(t *testing.T) {
+	line := "vless://u@h.example.com:443?security=tls&sni=x" + strings.Repeat("&", 9998)
+	body := []byte(line + "\n")
+	var sink *Result
+	bytesPerOp, allocsPerOp := benchmarkAllocs(t, func() { sink = Lines("s", body, nil) })
+	_ = sink
+	t.Logf("Lines(padded link): %d B/op, %d allocs/op", bytesPerOp, allocsPerOp)
+
+	res := Lines("s", body, nil)
+	if len(res.Nodes) != 1 {
+		t.Fatalf("padded link produced %d nodes, want 1", len(res.Nodes))
+	}
+	if got := len(res.Nodes[0].Params); got != 2 {
+		t.Fatalf("padded link kept %d params, want 2", got)
+	}
+	if bytesPerOp > paddedLinesMaxBytes {
+		t.Errorf("Lines(padded link) retains %d B/op, want <= %d: the node kept a padded map",
+			bytesPerOp, paddedLinesMaxBytes)
 	}
 }
