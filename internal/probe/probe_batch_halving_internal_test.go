@@ -276,11 +276,15 @@ func TestAdaptiveBatchHalvingSkipsPrefilteredNodes(t *testing.T) {
 	require.NoError(t, err)
 	alivePort, err := strconv.Atoi(alivePortStr)
 	require.NoError(t, err)
-	// The socks listener is created BEFORE the refused endpoint: it binds
-	// 127.0.0.1:0 and the kernel hands a fresh :0 bind the most recently
-	// freed ephemeral port — a socks bind after refusedEndpoint used to come
-	// up ON the dead port and answer the pre-filter's dial honestly (the
-	// fixture served on its own dead endpoint).
+	// The socks listener is created BEFORE the refused endpoint for
+	// historical reasons only. When refusedEndpoint returned a freed
+	// ephemeral port (the fixture behind the PR #101 flake), a later :0 bind
+	// could come up ON the dead port and answer the pre-filter's dial
+	// honestly — this ordering dodged that. The fixture now hands out a port
+	// no :0 bind can take (a held bind on linux/windows; a closed port in a
+	// documented band below every platform's ephemeral range elsewhere), so
+	// the ordering is no longer load-bearing. It is kept because it is
+	// harmless, and the failure it documents stays a useful record.
 	socks := newSocksServer(t, site.Listener.Addr().String())
 	deadHost, deadPort := refusedEndpoint(t)
 	rec := &batchBootRecorder{
