@@ -77,6 +77,8 @@ func TestPruneDeadAfterBoundary(t *testing.T) {
 	assert.Equal(t, "pool-de-01", removed[0].Tag)
 	assert.Equal(t, 1, report.RemovedDead, "removed by the dead_after rule")
 	assert.Equal(t, 0, report.RemovedStale)
+	assert.Equal(t, []string{identity("vless", "de.example.com", 443)}, report.RemovedIdentity,
+		"the report's identity must name the record's own scheme|host|port")
 	assert.Equal(t, "pool-de-02", kept[0].Tag)
 }
 
@@ -108,6 +110,8 @@ func TestPruneStaleOrphanRemovedOnlyWhenSourceDroppedIt(t *testing.T) {
 	assert.Equal(t, "vless|gone.example.com|443", model.GeoIdentity(removed[0]))
 	assert.Equal(t, 1, report.RemovedStale)
 	assert.Equal(t, 0, report.RemovedDead)
+	assert.Equal(t, []string{"vless|gone.example.com|443"}, report.RemovedIdentity,
+		"the stale-orphan rule must report the identity it reused, not the record tag")
 	require.Len(t, kept, 1)
 	assert.Equal(t, "here.example.com", kept[0].Host,
 		"a stale-but-referenced record stays: a future probe can refresh it")

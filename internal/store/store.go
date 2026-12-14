@@ -38,6 +38,16 @@ type ProbeResult struct {
 	CheckedAt   time.Time `json:"checked_at"`
 }
 
+// JSONL reader scan bounds. jsonlScanInitial is the starting buffer: typical
+// record lines are a few hundred bytes, so preallocating the full token
+// ceiling per read pass charged every wave ~1 MiB per reader (allocation audit
+// F8b). The scanner still grows up to jsonlScanMax, so the accepted line
+// length is unchanged — only the upfront reservation shrinks.
+const (
+	jsonlScanInitial = 64 << 10
+	jsonlScanMax     = 1 << 20
+)
+
 // WriteNodes persists the working node set as JSONL. Nodes/filtered are
 // intermediate artifacts rewritten every wave, so the write is atomic but
 // not fsynced (drop fsync from intermediates).
@@ -54,7 +64,7 @@ func WriteNodes(path string, nodes []*model.Node) error {
 // backing-array copies at incident scale (148k-line nodes.jsonl).
 func countLines(f *os.File) (int, error) {
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
 	n := 0
 	for sc.Scan() {
 		n++
@@ -88,18 +98,20 @@ func ReadNodes(path string) ([]*model.Node, error) {
 	}
 	nodes := make([]*model.Node, 0, hint)
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var n model.Node
-		if err := json.Unmarshal(line, &n); err != nil {
+		// Decode straight into the appended pointer: a value local plus a
+		// second `nn := n` copy allocated the node struct twice per line
+		// (allocation audit F8b).
+		nn := new(model.Node)
+		if err := json.Unmarshal(line, nn); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
-		nn := n
-		nodes = append(nodes, &nn)
+		nodes = append(nodes, nn)
 	}
 	return nodes, sc.Err()
 }
@@ -286,7 +298,7 @@ func ReadGeo(path string) ([]*model.GeoRecord, error) {
 	}
 	recs := make([]*model.GeoRecord, 0, hint)
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -402,14 +414,37 @@ func KeepNewestBackups(dir, prefix string, keep int) error {
 // backupFile copies path to <path>.bak-<YYYYMMDD-HHMMSS> in the same
 // directory (the activate-stage backup convention, applied to stores).
 func backupFile(path string, now time.Time) (string, error) {
-	data, err := os.ReadFile(path)
+	src, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
+	defer func() { _ = src.Close() }()
 	dst := path + ".bak-" + now.UTC().Format("20060102-150405")
-	//nolint:gosec // G703: the store path comes from the owner's config.toml —
-	// the config file IS the trust root (same class as the activate-stage backup)
-	return dst, os.WriteFile(dst, data, 0o600)
+	// Stream the copy instead of materializing the store in memory: the
+	// pre-prune backup was the single largest allocation of a tail wave
+	// (allocation audit F8b). The temp name deliberately avoids the ".bak-"
+	// fragment, so KeepNewestBackups' retention filter can never mistake an
+	// interrupted copy for a real backup. A successful copy is renamed into
+	// place, so an interrupted copy never surfaces as a backup at all —
+	// strictly better than the previous direct os.WriteFile, which could
+	// leave a truncated .bak- file behind.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // no-op once the rename succeeded
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // WriteSelection persists the select-stage manifest.
@@ -526,13 +561,19 @@ func ReadProbeResults(path string) ([]ProbeResult, error) {
 	}
 	out := make([]ProbeResult, 0, hint)
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
+	// One decode target for the whole pass: `var r` inside the loop made the
+	// struct escape to the heap once PER LINE (encoding/json's interface
+	// argument leaks to the escape summary). Resetting the reused struct
+	// keeps Unmarshal's absent-field semantics identical (allocation audit
+	// F8b).
+	var r ProbeResult
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var r ProbeResult
+		r = ProbeResult{}
 		if err := json.Unmarshal(line, &r); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
@@ -562,13 +603,18 @@ func LatestProbeByKey(path string) (map[string]ProbeResult, error) {
 		out = make(map[string]ProbeResult, int(st.Size()/128)+1)
 	}
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
+	// One decode target for the whole journal (see ReadProbeResults): the
+	// per-line variable escaped to the heap on every record. The explicit
+	// reset preserves Unmarshal's absent-field semantics (allocation audit
+	// F8b).
+	var r ProbeResult
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var r ProbeResult
+		r = ProbeResult{}
 		if err := json.Unmarshal(line, &r); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", path, err)
 		}
@@ -599,7 +645,7 @@ func ReadKnownAlive(path string) (map[string]KnownAliveRecord, error) {
 	defer func() { _ = f.Close() }()
 	out := map[string]KnownAliveRecord{}
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 0, jsonlScanInitial), jsonlScanMax)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
