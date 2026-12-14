@@ -141,9 +141,9 @@ func TestAcquireRefusedEndpointArmContract(t *testing.T) {
 // of walking the tree: -co adds untracked files that are not ignored, so a
 // production package that was never git-added still fails, while the gitignored
 // tmp/ work tree that go test writes when TMPDIR points into the module
-// (tmp/go-build*/b001/_testmain.go imports the package under test) stays out.
-// When git is unavailable the fallback walk skips .git, vendor and go-build*
-// work trees.
+// (tmp/go-build<digits>/b001/_testmain.go imports the package under test) stays
+// out. When git is unavailable the fallback walk skips .git, vendor and
+// go-build<digits> work trees.
 func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 	root := moduleRoot(t)
 	paths, tracked := trackedGoFiles(t.Context(), root)
@@ -188,9 +188,10 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 
 // TestWalkedGoFilesSkipsBuildWorkTrees pins the git-unavailable fallback: when
 // the go command's work directory is inside the module (GOTMPDIR or TMPDIR
-// pointing into the checkout), it is named go-build* and its generated
-// _testmain.go imports the package under test, so the walk must skip it.
-// testdata and dot-directories stay scanned.
+// pointing into the checkout), it is named go-build followed by decimal digits
+// and its generated _testmain.go imports the package under test, so the walk
+// must skip it. testdata, dot-directories and packages whose names merely start
+// with go-build (a real package is not build output) stay scanned.
 func TestWalkedGoFilesSkipsBuildWorkTrees(t *testing.T) {
 	root := t.TempDir()
 	for _, path := range []string{
@@ -199,6 +200,8 @@ func TestWalkedGoFilesSkipsBuildWorkTrees(t *testing.T) {
 		"testdata/fixture.go",
 		".hidden/dot.go",
 		"vendor/github.com/x/y.go",
+		"go-build/fixture.go",
+		"go-buildtools/fixture.go",
 		"tmp/go-build123/b001/_testmain.go",
 	} {
 		absolute := filepath.Join(root, filepath.FromSlash(path))
@@ -207,7 +210,10 @@ func TestWalkedGoFilesSkipsBuildWorkTrees(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{"main.go", "pkg/import_test.go", "testdata/fixture.go", ".hidden/dot.go"},
+		[]string{
+			"main.go", "pkg/import_test.go", "testdata/fixture.go", ".hidden/dot.go",
+			"go-build/fixture.go", "go-buildtools/fixture.go",
+		},
 		walkedGoFiles(t, root))
 }
 
@@ -321,11 +327,12 @@ func trackedGoFiles(ctx context.Context, root string) ([]string, bool) {
 }
 
 // walkedGoFiles is the git-unavailable fallback. It skips .git, vendor and
-// go-build* work trees: every other directory, including testdata and
-// dot-directories, holds source that must still be checked for an import. A
-// go-build* directory is where the go command writes its work tree when GOTMPDIR
-// or TMPDIR points inside the module; the generated _testmain.go there imports
-// the package under test and is not production source.
+// go-build<digits> work trees: every other directory, including testdata,
+// dot-directories and packages whose names merely start with go-build, holds
+// source that must still be checked for an import. The skipped directory is where
+// the go command writes its work tree when GOTMPDIR or TMPDIR points inside the
+// module; the generated _testmain.go there imports the package under test and is
+// not production source.
 func walkedGoFiles(t *testing.T, root string) []string {
 	t.Helper()
 	paths := make([]string, 0)
@@ -335,7 +342,7 @@ func walkedGoFiles(t *testing.T, root string) []string {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if path != root && (name == ".git" || name == "vendor" || strings.HasPrefix(name, "go-build")) {
+			if path != root && (name == ".git" || name == "vendor" || isGoBuildWorkTree(name)) {
 				return fs.SkipDir
 			}
 			return nil
@@ -352,6 +359,24 @@ func walkedGoFiles(t *testing.T, root string) []string {
 	})
 	require.NoError(t, walkErr)
 	return paths
+}
+
+// isGoBuildWorkTree reports whether name is a go command work tree directory:
+// "go-build" followed by the non-empty decimal suffix that os.MkdirTemp appends
+// (cmd/go/internal/work creates the directory with os.MkdirTemp(..., "go-build"),
+// and os.nextRandom formats a uint32 in base 10). A package whose name merely
+// starts with go-build, such as go-buildtools, is real source and stays scanned.
+func isGoBuildWorkTree(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "go-build")
+	if !ok || suffix == "" {
+		return false
+	}
+	for _, digit := range suffix {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // fileImportsTestutil parses one production file's import block. A file whose
