@@ -163,7 +163,8 @@ func TestProductionPackagesDoNotImportTestutil(t *testing.T) {
 // invisible to the guard, and without --exclude-standard a generated build tree
 // inside the module (GOTMPDIR or TMPDIR in the checkout) would fail it falsely.
 // The -t status tag keeps an untracked work tree out without dropping a tracked
-// file whose directory is named like one. The stub git records its argv as
+// file, an untracked package whose name merely starts with go-build, or a
+// root-level file named like the work tree. The stub git records its argv as
 // NUL-separated records instead of reading a repository, so the exact argument
 // boundaries are asserted and whitespace can never merge two arguments.
 func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
@@ -174,7 +175,9 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 	argsFile := filepath.Join(stubDir, "args")
 	listFile := filepath.Join(stubDir, "files")
 	require.NoError(t, os.WriteFile(listFile, []byte(
-		"H tracked.go\x00? untracked.go\x00H go-build236/tracked.go\x00? buildtmp/go-build123/b001/_testmain.go\x00"), 0o600))
+		"H tracked.go\x00? untracked.go\x00H go-build236/tracked.go\x00"+
+			"? buildtmp/go-build123/b001/_testmain.go\x00"+
+			"? internal/go-buildtools/fixture.go\x00? go-build123.go\x00"), 0o600))
 	script := "#!/bin/sh\nprintf '%s\\0' \"$@\" > '" + argsFile + "'\ncat '" + listFile + "'\n"
 	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700))
 	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -182,7 +185,10 @@ func TestTrackedGoFilesAsksForUntrackedUnignoredFiles(t *testing.T) {
 	paths, tracked := trackedGoFiles(t.Context(), "/repo")
 	require.True(t, tracked, "a stub git that exits 0 must be treated as available")
 	assert.Equal(t,
-		[]string{"tracked.go", "untracked.go", "go-build236/tracked.go"},
+		[]string{
+			"tracked.go", "untracked.go", "go-build236/tracked.go",
+			"internal/go-buildtools/fixture.go", "go-build123.go",
+		},
 		paths,
 		"an untracked work tree is dropped; a tracked file keeps its name")
 
