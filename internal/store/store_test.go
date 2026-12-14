@@ -259,6 +259,19 @@ func TestKeepNewestBackupsKeepsNewest(t *testing.T) {
 	assert.Len(t, remaining, 2, "keep=0 must never delete")
 }
 
+// TestKeepNewestBackupsKeepExceedsCount pins the keep bound: when fewer
+// backups exist than keep, retention deletes nothing (no slice overflow).
+func TestKeepNewestBackupsKeepExceedsCount(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBackup(t, dir, "config.json", "20260101-000001", "a")
+	writeFakeBackup(t, dir, "config.json", "20260101-000002", "b")
+
+	require.NoError(t, store.KeepNewestBackups(dir, "config.json", 5))
+	remaining, err := filepath.Glob(filepath.Join(dir, "config.json.bak-*"))
+	require.NoError(t, err)
+	assert.Len(t, remaining, 2, "keep=5 over 2 backups must delete nothing")
+}
+
 // TestKeepNewestBackupsIsPrefixScoped pins that the retention only touches
 // backups of ITS prefix (activate backups and geo-base backups can share a
 // directory shape without cross-deleting).

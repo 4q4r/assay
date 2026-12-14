@@ -388,7 +388,10 @@ func KeepNewestBackups(dir, prefix string, keep int) error {
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(backups)))
-	for _, name := range backups[keep:] {
+	// keep may exceed the number of backups present (fresh store, raised
+	// knob): clamp so retention deletes nothing instead of slicing past
+	// the end.
+	for _, name := range backups[min(keep, len(backups)):] {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil {
 			return fmt.Errorf("delete old backup %s (rollback depth must never shrink silently): %w", name, err)
 		}
