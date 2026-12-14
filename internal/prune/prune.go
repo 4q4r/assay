@@ -52,7 +52,7 @@ func Select(
 			report.RemovedDead++
 			report.RemovedTags = append(report.RemovedTags, r.Tag)
 			report.RemovedIdentity = append(report.RemovedIdentity, id)
-		case ruleStaleOrphan(r, filteredIdentities, opts):
+		case ruleStaleOrphan(r, id, filteredIdentities, opts):
 			removed = append(removed, r)
 			report.RemovedStale++
 			report.RemovedTags = append(report.RemovedTags, r.Tag)
@@ -81,8 +81,10 @@ func ruleDead(r *model.GeoRecord, opts Options) bool {
 
 // ruleStaleOrphan: rank's ttl freshness refuses the record AND the node is no
 // longer in the filtered set — rank can never select it again on this data.
-func ruleStaleOrphan(r *model.GeoRecord, filteredIdentities map[string]bool, opts Options) bool {
-	if filteredIdentities[model.GeoIdentity(r)] {
+// id is the record's identity, already extracted by Select: the key is reused
+// here instead of being rebuilt per record (allocation audit F8b).
+func ruleStaleOrphan(r *model.GeoRecord, id string, filteredIdentities map[string]bool, opts Options) bool {
+	if filteredIdentities[id] {
 		return false
 	}
 	return !rank.AliveDataFresh(r.LastProbe, opts.TTL, opts.Now)
