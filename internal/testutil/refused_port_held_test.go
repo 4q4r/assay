@@ -47,11 +47,9 @@ func acquireHeld(t *testing.T) (int, func()) {
 // are distinct endpoints.
 func TestAcquireRefusedEndpointHoldsThePort(t *testing.T) {
 	first, firstRelease := acquireHeld(t)
+	t.Cleanup(firstRelease)
 	second, secondRelease := acquireHeld(t)
-	t.Cleanup(func() {
-		secondRelease()
-		firstRelease()
-	})
+	t.Cleanup(secondRelease)
 
 	require.NotEqualf(t, first, second, "%q arm handed out the same port twice", RefusedArm)
 	for _, port := range []int{first, second} {
@@ -66,13 +64,13 @@ func TestAcquireRefusedEndpointHoldsThePort(t *testing.T) {
 // the hold blocked becomes bindable again exactly once release runs.
 func TestAcquireRefusedEndpointReleaseFreesThePort(t *testing.T) {
 	port, release := acquireHeld(t)
+	var once sync.Once
+	doRelease := func() { once.Do(release) }
+	t.Cleanup(doRelease)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
 	require.Errorf(t, competingBind(addr), "%q arm: held port %d accepted a competing bind", RefusedArm, port)
 
-	var once sync.Once
-	doRelease := func() { once.Do(release) }
-	t.Cleanup(doRelease)
 	doRelease()
 
 	require.NoErrorf(t, competingBind(addr), "%q arm: release must free port %d for a new listener", RefusedArm, port)
@@ -88,19 +86,33 @@ func countDescriptors(t *testing.T) int {
 }
 
 // TestAcquireRefusedEndpointHoldsOneDescriptorEach pins the resource cost of the
-// hold: one descriptor per live acquisition, released with it.
+// hold: one descriptor per live acquisition, and release returns the process to
+// its baseline count. The count is sampled twice — during the holds and after
+// release — because only the after-release sample rejects a release that closes
+// the hold but leaks a replacement descriptor.
 func TestAcquireRefusedEndpointHoldsOneDescriptorEach(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("descriptor counting reads /proc/self/fd, which %s does not provide", runtime.GOOS)
 	}
 	before := countDescriptors(t)
+
 	_, firstRelease := acquireHeld(t)
+	var firstOnce sync.Once
+	releaseFirst := func() { firstOnce.Do(firstRelease) }
+	t.Cleanup(releaseFirst)
+
 	_, secondRelease := acquireHeld(t)
+	var secondOnce sync.Once
+	releaseSecond := func() { secondOnce.Do(secondRelease) }
+	t.Cleanup(releaseSecond)
+
 	held := countDescriptors(t)
-	t.Cleanup(func() {
-		secondRelease()
-		firstRelease()
-	})
+	releaseSecond()
+	releaseFirst()
+	released := countDescriptors(t)
 
 	assert.Equalf(t, 2, held-before, "%q arm: two live holds must cost exactly two descriptors", RefusedArm)
+	assert.Equalf(t, before, released,
+		"%q arm: release must return the descriptor count to the baseline; a release that closes the hold "+
+			"and leaks a replacement descriptor shows up only after release", RefusedArm)
 }
