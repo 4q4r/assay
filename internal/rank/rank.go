@@ -85,7 +85,10 @@ func collectCandidates(
 	for _, g := range geo {
 		geoByKey[model.GeoIdentity(g)] = g
 	}
-	var cands []candidate
+	// Pre-size the admitted-candidate sink: the unbounded default admits the
+	// overwhelming majority of the filtered set, and append's growth copies
+	// were pure garbage (allocation audit F8b).
+	cands := make([]candidate, 0, len(nodes))
 	hijackExcluded := 0
 	now := time.Now()
 	for _, n := range nodes {
@@ -168,15 +171,23 @@ func admitCandidate(
 	if orig.MediaUnlocks.Hijack {
 		return candidate{}, false, true
 	}
-	// Clone GeoRecord ONLY here, on the admission path: the candidate gets
-	// its own writable copy so the evidence stamps below (known-alive rescue
-	// liveness, rescued probe time) mutate the candidate's record, never the
-	// shared record other candidates — and the wave cache — read. Before the
-	// audit-M1 reorder this clone stood BEFORE the cheap gates, charging the
-	// rejected majority for protection only admitted candidates need.
-	gCopy := *orig
-	g := &gCopy
-	applyGeoEvidence(g, aliveEV, freshEV)
+	// Clone GeoRecord ONLY when the collected evidence actually changes it:
+	// a candidate whose admission stamps nothing gets its own writable copy
+	// solely so evidence mutations never reach the shared record — when there
+	// is nothing to stamp, the candidate shares the store record read-only
+	// (allocation audit F8b: this clone dominated the select stage's bytes).
+	// The clone stays mandatory on every stamped path (known-alive rescue
+	// liveness, rescued probe time) and on candidates carrying their own
+	// writable copy. Before the audit-M1 reorder this clone stood BEFORE the
+	// cheap gates, charging the rejected majority for protection only
+	// admitted candidates need. candidate.rec is read-only after admission
+	// (assignTags/sorts only read it), so sharing is behavior-preserving.
+	g := orig
+	if geoEvidenceMutates(orig, aliveEV, freshEV) {
+		gCopy := *orig
+		g = &gCopy
+		applyGeoEvidence(g, aliveEV, freshEV)
+	}
 	c := candidate{node: n, rec: g}
 	applyProbeOutcome(&c, n, probeByKey, ka)
 	return c, true, false
@@ -293,6 +304,27 @@ func applyGeoEvidence(g *model.GeoRecord, evs ...geoEvidence) {
 			g.LastProbe = ev.freshLastProbe
 		}
 	}
+}
+
+// geoEvidenceMutates reports whether applying the collected evidence would
+// change the record at all. It mirrors applyGeoEvidence's exact field order;
+// only a proven no-op lets the candidate share the store record instead of
+// cloning it (allocation audit F8b).
+func geoEvidenceMutates(g *model.GeoRecord, evs ...geoEvidence) bool {
+	alive := g.Alive
+	lastProbe := g.LastProbe
+	for _, ev := range evs {
+		if ev.forceAlive {
+			alive = true
+		}
+		if ev.aliveLastProbe != "" && lastProbe == "" {
+			lastProbe = ev.aliveLastProbe
+		}
+		if ev.freshLastProbe != "" {
+			lastProbe = ev.freshLastProbe
+		}
+	}
+	return alive != g.Alive || lastProbe != g.LastProbe
 }
 
 // probeAllows gates candidates by their OWN latest probe result. The
