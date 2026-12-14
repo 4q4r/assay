@@ -481,6 +481,7 @@ func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 	releaseUpstreamReader(retry)
 
 	retryServed := make(chan struct{})
+	var retryServedOnce sync.Once
 	up := &fakeUpstream{}
 	up.tunnel = func(attempt int, _ net.Conn, br *bufio.Reader, _ string) {
 		if attempt == 0 {
@@ -493,7 +494,10 @@ func TestUpstreamReaderReturnedWhenTunnelReattachFails(t *testing.T) {
 		// The retry tunnel has answered the CONNECT by now, so the relay has
 		// already borrowed the second seed. It closes without reading, so
 		// reattach's replay write fails and the relay never starts a pump on it.
-		close(retryServed)
+		// sync.Once: a transport that keeps dialing retries can enter this arm
+		// more than once (a tcp: true pair outlives the pipe ordering), and the
+		// signal only needs the first.
+		retryServedOnce.Do(func() { close(retryServed) })
 	}
 	cfg := testProxyConfig()
 	cfg.MaxRetries = 2
@@ -815,7 +819,8 @@ func TestUpstreamReaderSupersededOnTunnelRetry(t *testing.T) {
 func TestUpstreamReaderReusedAfterConcurrentTunnels(t *testing.T) {
 	saved := drainUpstreamReaders()
 	t.Cleanup(func() { restoreUpstreamReaders(saved) })
-	releaseUpstreamReader(bufio.NewReaderSize(parkedReader{}, proxyReadBuffer))
+	seeded := bufio.NewReaderSize(parkedReader{}, proxyReadBuffer)
+	releaseUpstreamReader(seeded)
 
 	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
 		return fakeReply{status: 200, body: fmt.Sprintf("body-%d", attempt)}
@@ -828,7 +833,15 @@ func TestUpstreamReaderReusedAfterConcurrentTunnels(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("body-%d", index), string(body),
 			"a borrowed reader carries only the current response")
 	}
+	// The seeded reader must come back out of the reuse path itself: a bare
+	// count is satisfied by the untouched seed even if no request ever borrowed
+	// it. Both requests have answered by now, so no borrow can race the peek; a
+	// release landing between the drain and the restore only delays the
+	// predicate one tick.
 	require.Eventually(t, func() bool {
-		return len(proxyUpstreamReaders) == 1
-	}, 2*time.Second, 5*time.Millisecond)
+		queued := drainUpstreamReaders()
+		restoreUpstreamReaders(queued)
+		return len(queued) == 1 && queued[0] == seeded
+	}, 2*time.Second, 5*time.Millisecond,
+		"the seeded reader was borrowed by the request and returned to the free list")
 }
