@@ -22,12 +22,16 @@ const refusedArm = "closed test-band port"
 // below Linux's default ephemeral start (32768) and below the macOS and
 // Windows ephemeral ranges (49152-65535), and disjoint from the repository's
 // other fixed listener bands (cli 21800-21999, probe 22900-22999, checker
-// 28500-28799) and from the 18500-18999 probe-instance band. No bind to
+// 28500-28799) and from the 18500-18999 probe-instance band. On the platforms
+// this repository ships and gates (linux, darwin, windows) no bind to
 // 127.0.0.1:0 — this package's, another test's, or any other process's — can
 // be handed one of these ports, so the capture class behind the PR #101 flake
-// is impossible by construction rather than merely unlikely. This arm never
-// binds them; it only dials the loopback address and verifies that nothing
-// answers.
+// is impossible by construction rather than merely unlikely. The build tag
+// also selects other GOOS: FreeBSD's default ephemeral range (10000-65535)
+// includes the band, so there the construction is not a guarantee and the
+// per-call refusal check is what keeps it correct — a captured candidate fails
+// the gate and is skipped rather than dialed. This arm never binds these
+// ports; it only dials the loopback address and verifies that nothing answers.
 //
 // A machine service that does occupy a candidate makes it fail the refusal
 // check, so it is skipped; when no candidate refuses, acquisition fails loudly
