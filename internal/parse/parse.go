@@ -340,7 +340,9 @@ func parseUserinfoLink(source, scheme, line string) (*model.Node, error) {
 // linkTarget extracts host/port/params/fragment from a parsed share-link URL
 // with the shared validation and dedupe rules (case-variant spellings keep
 // the lexicographically smaller value so the winner never depends on Go's
-// randomized map iteration — review finding 13).
+// randomized map iteration — review finding 13). The param map is built in a
+// single pass over the raw query — see linkQueryParams for the preserved
+// net/url semantics.
 func linkTarget(u *url.URL) (string, int, map[string]string, string, error) {
 	host := u.Hostname()
 	if host == "" {
@@ -350,20 +352,7 @@ func linkTarget(u *url.URL) (string, int, map[string]string, string, error) {
 	if err != nil || port <= 0 || port > 65535 {
 		return "", 0, nil, "", fmt.Errorf("invalid port %q", u.Port())
 	}
-	params := map[string]string{}
-	for k, v := range u.Query() {
-		if len(v) == 0 {
-			continue
-		}
-		key := strings.ToLower(k)
-		if existing, seen := params[key]; seen {
-			if existing <= v[0] {
-				continue
-			}
-		}
-		params[key] = v[0]
-	}
-	return host, port, params, u.Fragment, nil
+	return host, port, linkQueryParams(u.RawQuery), u.Fragment, nil
 }
 
 // parseSS handles the real-world shadowsocks share-link encodings:
