@@ -31,6 +31,16 @@ package rank
 // vacuously. The scan rejects it loudly instead (wholeRecordAssignments): a
 // wholesale write stamps every field at once and needs a semantic proof, not
 // a field list.
+//
+// The guard also over-reports, loudly. Every selector rooted at the parameter
+// counts as a stamp whether or not it writes: a method call on the record
+// (g.ApplyProbe(…)) is treated as a stamped field, a plain field read inside
+// the applier (if g.Country != "") is treated the same, and a promoted field
+// written unqualified in the applier but reached through its embedded struct
+// in the predicate (g.Hijack vs g.Media.Hijack) fails even though both spell
+// the same location. Those false positives cost a comment or a test update,
+// never correctness, so they stay: guessing which selectors are assignment
+// targets would reopen the fail-open shapes above.
 
 import (
 	"go/ast"
