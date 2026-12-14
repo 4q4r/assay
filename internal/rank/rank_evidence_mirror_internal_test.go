@@ -13,16 +13,24 @@ package rank
 // proof. It sees only selector chains rooted at the applier's first parameter
 // inside its own body, and reports only the leaf of each chain. A stamp
 // written through a local alias (gg := g; gg.Field = …), through a helper
-// function, through a pointer dereference ((*g).Field = …), or under an index
-// expression (g.Fields[i].Field = … records only "Fields", so any mention of
-// Fields in the predicate satisfies it) is invisible and passes vacuously. A
-// wholesale parent assignment (g.Parent = …) is reported and caught on its
-// own, but when the same body also mentions a child, the parent is dropped as
-// a prefix — the parent write then survives a child read. Finally, a matched
-// field NAME only proves mention: a predicate that mentions a field without
-// comparing it correctly still passes. These limits are accepted because the
-// divergence this test exists to catch is a field added on one side alone; a
-// semantic change to the mirror still needs review, not this test.
+// function, through a pointer dereference of a selected field ((*g).Field =
+// …), or under an index expression (g.Fields[i].Field = … records only
+// "Fields", so any mention of Fields in the predicate satisfies it) is
+// invisible and passes vacuously. A wholesale parent assignment
+// (g.Parent = …) is reported and caught on its own, but when the same body
+// also mentions a child, the parent is dropped as a prefix — the parent write
+// then survives a child read. Finally, a matched field NAME only proves
+// mention: a predicate that mentions a field without comparing it correctly
+// still passes. These limits are accepted because the divergence this test
+// exists to catch is a field added on one side alone; a semantic change to
+// the mirror still needs review, not this test.
+//
+// A whole-record assignment through the parameter itself (*g = … or
+// *g = *other) is the opposite shape: it contains no selector at all, so a
+// selector-only scan would report nothing and the subset check would pass
+// vacuously. The scan rejects it loudly instead (wholeRecordAssignments): a
+// wholesale write stamps every field at once and needs a semantic proof, not
+// a field list.
 
 import (
 	"go/ast"
@@ -57,19 +65,32 @@ func TestGeoEvidenceMutatesCoversEveryApplyStamp(t *testing.T) {
 	require.NotEmpty(t, stamps, "the scan must see the applier's record writes")
 	require.NotEmpty(t, checks, "the scan must see the predicate's record reads")
 
+	if n := wholeRecordAssignments(t, applier); n > 0 {
+		assert.Failf(t, "whole-record assignment hides every stamped field",
+			"applyGeoEvidence assigns the whole record through *%s (%d assignment(s)): a wholesale write stamps every field at once, the selector mirror records none of them, and no field list can prove the diff — this shape needs a semantic proof instead",
+			recordParamName(t, applier), n)
+	}
+
 	for _, field := range stamps {
 		assert.Contains(t, checks, field,
 			"applyGeoEvidence stamps %s but geoEvidenceMutates never reads it: a record changed only in %s would be shared instead of cloned", field, field)
 	}
 }
 
+// recordParamName returns the name of the function's first parameter, the
+// *model.GeoRecord both the applier and the predicate take.
+func recordParamName(t *testing.T, fn *ast.FuncDecl) string {
+	t.Helper()
+	require.NotEmpty(t, fn.Type.Params.List, "%s has no parameters", fn.Name.Name)
+	require.NotEmpty(t, fn.Type.Params.List[0].Names, "%s's record parameter is unnamed", fn.Name.Name)
+	return fn.Type.Params.List[0].Names[0].Name
+}
+
 // recordFieldPaths returns the dotted field paths selected off the function's
 // first parameter (the *model.GeoRecord) anywhere in its body.
 func recordFieldPaths(t *testing.T, fn *ast.FuncDecl) []string {
 	t.Helper()
-	require.NotEmpty(t, fn.Type.Params.List, "%s has no parameters", fn.Name.Name)
-	require.NotEmpty(t, fn.Type.Params.List[0].Names, "%s's record parameter is unnamed", fn.Name.Name)
-	root := fn.Type.Params.List[0].Names[0].Name
+	root := recordParamName(t, fn)
 
 	seen := map[string]bool{}
 	var paths []string
@@ -87,6 +108,42 @@ func recordFieldPaths(t *testing.T, fn *ast.FuncDecl) []string {
 		return true
 	})
 	return leafPaths(paths)
+}
+
+// wholeRecordAssignments counts assignment statements whose left-hand side
+// overwrites the whole record through the parameter — *g = … or (*g) = ….
+// Such a statement holds no selector rooted at the parameter, so
+// recordFieldPaths reports nothing for it and the subset check would pass
+// vacuously. The count is asserted separately with a failure message: a
+// wholesale write cannot be proven field by field.
+func wholeRecordAssignments(t *testing.T, fn *ast.FuncDecl) int {
+	t.Helper()
+	root := recordParamName(t, fn)
+	count := 0
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range assign.Lhs {
+			if derefsWholeRecord(lhs, root) {
+				count++
+			}
+		}
+		return true
+	})
+	return count
+}
+
+// derefsWholeRecord reports whether expr is the parameter dereferenced as a
+// whole value: *g, or a parenthesized form such as (*g).
+func derefsWholeRecord(expr ast.Expr, root string) bool {
+	star, ok := ast.Unparen(expr).(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	id, ok := ast.Unparen(star.X).(*ast.Ident)
+	return ok && id.Name == root
 }
 
 // leafPaths drops prefixes of longer paths: the walk sees both g.MediaUnlocks
