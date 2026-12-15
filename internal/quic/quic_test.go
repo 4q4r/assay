@@ -238,6 +238,31 @@ type testClient struct {
 // treating this test seam as an unclosed ordinary HTTP response.
 type testResponse struct{ *http.Response }
 
+const (
+	// testDialContextBudget is the wall-clock budget a test dial gets from its
+	// own context.
+	testDialContextBudget = 10 * time.Second
+	// testHandshakeTimeout overrides quic-go's default handshake idle timeout
+	// (protocol.DefaultHandshakeIdleTimeout, 5 s). CI run 49226795724, job
+	// 151441026194 (test (macos-latest -race)) failed TestTargetValidation/
+	// zero_port at the dial in 5.00 s with "timeout: no recent network
+	// activity" — the library default fired before the test's own 10 s context
+	// could decide. The explicit budget must outlast testDialContextBudget so
+	// the context, not the library default, is the only deadline in play: a
+	// genuinely dead peer still fails the dial, only at 10 s and with the
+	// context's verdict.
+	testHandshakeTimeout = 15 * time.Second
+)
+
+// testQUICConfig is the only QUIC transport config the package's tests hand to
+// quic-go: datagrams vary per case, the handshake budget does not.
+func testQUICConfig(datagrams bool) *quicgo.Config {
+	return &quicgo.Config{
+		EnableDatagrams:      datagrams,
+		HandshakeIdleTimeout: testHandshakeTimeout,
+	}
+}
+
 // dialTestStream opens one extended-CONNECT request stream to the listener
 // with HTTP datagrams negotiated.
 func dialTestStream(t *testing.T, addr, method, proto, path string, headers map[string]string) (*testClient, *testResponse) {
@@ -252,12 +277,12 @@ func dialTestStreamWith(t *testing.T, addr, method, proto, path string, headers 
 	datagrams bool,
 ) (*testClient, *testResponse) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testDialContextBudget)
 	t.Cleanup(cancel)
 	conn, err := quicgo.DialAddr(ctx, addr, &tls.Config{
 		InsecureSkipVerify: true, // the leaf is a throwaway loopback certificate
 		NextProtos:         []string{http3.NextProtoH3},
-	}, &quicgo.Config{EnableDatagrams: datagrams})
+	}, testQUICConfig(datagrams))
 	require.NoError(t, err)
 	transport := &http3.Transport{EnableDatagrams: datagrams}
 	client := transport.NewClientConn(conn)
@@ -297,6 +322,19 @@ func listenAddr(server *Server) string {
 		return ""
 	}
 	return addr.String()
+}
+
+// TestTestQUICConfigHandshakeBudget pins the transport seam: the explicit
+// handshake budget must outlast the test dial context, otherwise quic-go's 5 s
+// default decides a slow -race dial before the context can (CI run 49226795724,
+// job 151441026194). The two constants are independent, so a shrunken handshake
+// budget fails here rather than as a flake on a loaded runner.
+func TestTestQUICConfigHandshakeBudget(t *testing.T) {
+	config := testQUICConfig(true)
+	require.NotNil(t, config)
+	assert.True(t, config.EnableDatagrams, "datagrams follow the per-case flag")
+	assert.GreaterOrEqual(t, config.HandshakeIdleTimeout, testDialContextBudget,
+		"the QUIC handshake budget must not expire before the test dial context")
 }
 
 // TestExtendedConnectOnlyConnectUDP pins §15.8.1: exactly one protocol is

@@ -299,7 +299,7 @@ func dialBenchStream(b *testing.B, addr string) (*http3.RequestStream, *quicgo.C
 	conn, err := quicgo.DialAddr(ctx, addr, &tls.Config{
 		InsecureSkipVerify: true, // throwaway loopback certificate
 		NextProtos:         []string{http3.NextProtoH3},
-	}, &quicgo.Config{EnableDatagrams: true})
+	}, testQUICConfig(true))
 	if err != nil {
 		b.Fatalf("dial: %v", err)
 	}
