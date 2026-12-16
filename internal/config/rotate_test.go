@@ -813,7 +813,8 @@ name = "t"
 
 // TestRotateStrictDecode pins the strict decoder: unknown keys and every
 // retired Revision 4/5 key fail with an error naming the key, and the
-// mandatory extract scope cannot be omitted.
+// mandatory extract scope cannot be omitted. [rotate.mimicry] is no longer a
+// table, so its retired keys are reported as the unknown table itself.
 func TestRotateStrictDecode(t *testing.T) {
 	cases := []struct {
 		name string
@@ -828,9 +829,9 @@ func TestRotateStrictDecode(t *testing.T) {
 		{"unknown predicate key", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nintercept = true\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ { status_in = [429], zzz = 1 } ]\n", "zzz"},
 		{"removed replay_methods", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_methods = [\"GET\"]\n", "replay_methods"},
 		{"removed replay_non_idempotent", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_non_idempotent = false\n", "replay_non_idempotent"},
-		{"removed bind_to_ua", "data_dir = \"d\"\n[rotate.mimicry]\nbind_to_ua = true\n", "bind_to_ua"},
-		{"removed unknown_ua", "data_dir = \"d\"\n[rotate.mimicry]\nunknown_ua = \"chrome\"\n", "unknown_ua"},
-		{"removed internal_fingerprint", "data_dir = \"d\"\n[rotate.mimicry]\ninternal_fingerprint = \"x\"\n", "internal_fingerprint"},
+		{"removed bind_to_ua", "data_dir = \"d\"\n[rotate.mimicry]\nbind_to_ua = true\n", "rotate.mimicry"},
+		{"removed unknown_ua", "data_dir = \"d\"\n[rotate.mimicry]\nunknown_ua = \"chrome\"\n", "rotate.mimicry"},
+		{"removed internal_fingerprint", "data_dir = \"d\"\n[rotate.mimicry]\ninternal_fingerprint = \"x\"\n", "rotate.mimicry"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
