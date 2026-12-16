@@ -453,11 +453,10 @@ enabled = true
 #    <data_dir>/rotate/return-state.json and unlinks the control socket.
 #    The engine, the loopback control surface and the CONNECT-UDP listener are
 #    config-complete here: the §11.1 worked example (return policies, triggers,
-#    MITM, QUIC) is the commented block at the end of this section.
-#    MITM material: the CA is generated on first use at <data_dir>/rotate/
-#    ca.pem (public, 0644) + ca-key.pem (0600). `assay rotate ca path|export`
-#    prints the certificate and trust instructions (the private key is never
-#    printed);
+#    QUIC) is the commented block at the end of this section.
+#    CONNECT-UDP material: the listener's certificate is issued by a CA
+#    generated on first use at <data_dir>/rotate/ca.pem (public, 0644) +
+#    ca-key.pem (0600); the private key is never printed;
 #    `assay rotate status|policies` answer offline from config + state, and
 #    `assay rotate status --json` adds the live daemon view when it is up.
 [rotate]
@@ -470,20 +469,17 @@ internal_port = 10812       # loopback-only Xray inbound `in-rot`; never exposed
 internal_udp_port = 10813   # loopback-only `in-rot-udp`; used only with [rotate.quic].enabled
 acquire_timeout = "5s"      # wait for a free slot
 dial_timeout = "10s"        # TCP + CONNECT to in-rot
-handshake_timeout = "10s"   # client headers / CONNECT / MITM TLS
+handshake_timeout = "10s"   # client headers / CONNECT
 idle_timeout = "2m"         # no bytes in either direction
 max_session_age = "0s"      # 0 = off; hard session lifetime
 max_session_requests = 0    # 0 = off; requests allowed per session
 exhaustion_wait = "0s"      # <= acquire_timeout; wait for a cooling node first
 silent_swap = true          # rotate the exit without the client noticing (per-trigger override below)
-max_retries = 3             # 0..10; per request / per h2 stream
+max_retries = 3             # 0..10; per request
 retry_deadline = "45s"      # per client request (floor 1s)
 max_replay_body = "1MiB"    # <= 16MiB; 0 = replay bodyless requests only
 inspect_body = "64KiB"      # <= max_replay_body
 opaque_retry_buffer = "16KiB"  # CONNECT retry before the first server byte; <= 64KiB
-intercept = false           # MITM opt-in; REQUIRED by the HTTP-layer triggers in the example
-intercept_ports = [443]     # destination ports intercepted when intercept = true
-intercept_bypass = []       # host globs that stay opaque
 allow_non_loopback = false  # a non-loopback bind needs this AND username/password
 username = ""               # listener Basic auth; both or neither
 password = ""
@@ -525,8 +521,8 @@ max_rtt_ms = 0              # 0 = unset
 # ── §11.1 worked example (inert while enabled = false; uncomment and adapt).
 #    It declares a fixed default, an extract policy fed by a triggering header
 #    with a fixed fallback, a probe matcher, a chain, and two triggers (one
-#    overriding the return policy). Body predicates require
-#    intercept = true (and therefore a non-zero http_port).
+#    overriding the return policy). Predicates observe plain-HTTP responses;
+#    an HTTPS CONNECT is an opaque tunnel.
 #
 # [[rotate.return_policy]]
 # name = "short"

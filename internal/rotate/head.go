@@ -13,8 +13,8 @@ import (
 )
 
 // Ordered HTTP/1.1 head limits (§15.4): 64 KiB total, 16 KiB per field line,
-// at most 128 fields. The parser is shared by plain HTTP and MITM so the
-// client's arrival order and casing survive exactly one code path.
+// at most 128 fields. One parser serves every path, so a peer's arrival order
+// and casing survive exactly one code path.
 const (
 	headMaxBytes     = 64 << 10
 	headMaxLineBytes = 16 << 10
@@ -684,30 +684,6 @@ func copyTrailers(dst io.Writer, src *bufio.Reader) error {
 		}
 		if trailer == "" {
 			return nil
-		}
-	}
-}
-
-// copyChunkedDecoded relays only the chunk data (framing removed). Tests use it
-// to decode a scripted chunked response.
-func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
-	for {
-		line, err := readChunkLine(src)
-		if err != nil {
-			return err
-		}
-		size, err := parseChunkSize(line)
-		if err != nil {
-			return err
-		}
-		if size == 0 {
-			return copyTrailers(io.Discard, src)
-		}
-		if _, err = io.CopyN(dst, src, size); err != nil {
-			return err
-		}
-		if err = requireChunkCRLF(src); err != nil {
-			return err
 		}
 	}
 }

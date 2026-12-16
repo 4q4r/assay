@@ -21,10 +21,6 @@ import (
 // 10812/10813).
 const rotateOn = "data_dir = \"d\"\n\n[rotate]\nenabled = true\nhttp_port = 18080\n"
 
-// rotateIntercept is rotateOn plus the MITM opt-in required by every
-// HTTP-layer predicate (§8.3).
-const rotateIntercept = rotateOn + "intercept = true\n"
-
 // TestRotateDefaults pins every default the spec states explicitly. Keys
 // without a stated default keep their type's zero value.
 func TestRotateDefaults(t *testing.T) {
@@ -51,9 +47,6 @@ func TestRotateDefaults(t *testing.T) {
 	assert.Equal(t, uint64(1<<20), r.MaxReplayBody.Bytes)
 	assert.Equal(t, uint64(64<<10), r.InspectBody.Bytes)
 	assert.Equal(t, uint64(16<<10), r.OpaqueRetryBuffer.Bytes)
-	assert.False(t, r.Intercept, "MITM is an explicit opt-in")
-	assert.Equal(t, []int{443}, r.InterceptPorts)
-	assert.Empty(t, r.InterceptBypass)
 	assert.False(t, r.AllowNonLoopback)
 	assert.Empty(t, r.Username)
 	assert.Empty(t, r.Password)
@@ -516,8 +509,8 @@ func TestRotateValidationMatrix(t *testing.T) {
 	assertRotateInvalid(t, cases)
 }
 
-// TestRotateValidationPolicies covers the QUIC, control, interception,
-// expression and policy-reference rows; it carries the expression fixtures.
+// TestRotateValidationPolicies covers the QUIC, control, expression and
+// policy-reference rows; it carries the expression fixtures.
 func TestRotateValidationPolicies(t *testing.T) {
 	longBody := strings.Repeat("a", 4097)
 	longRegex := strings.Repeat("a", 1025)
@@ -556,22 +549,15 @@ func TestRotateValidationPolicies(t *testing.T) {
 		{"control socket as a TCP address", rotateOn + "[rotate.control]\nsocket = \"tcp://127.0.0.1:10820\"\n", "rotate.control.socket"},
 		{"state_file outside the data dir", rotateOn + "state_file = \"/tmp/rotate-state.json\"\n", "rotate.state_file"},
 
-		// Interception.
-		{"intercept without a listener", "data_dir = \"d\"\n[rotate]\nintercept = true\n", "rotate.intercept"},
-		{"empty intercept_ports", rotateIntercept + "intercept_ports = []\n", "rotate.intercept_ports"},
-		{"intercept port out of range", rotateIntercept + "intercept_ports = [70000]\n", "rotate.intercept_ports"},
-		{"invalid intercept bypass glob", rotateIntercept + "intercept_bypass = [\"[\"]\n", "rotate.intercept_bypass"},
-
 		// Predicates and expressions.
-		{"HTTP predicate without intercept", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\n", "rotate.intercept"},
 		{"empty all", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = []\n", "all"},
 		{"all above 16 children", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ " + strings.Join(seventeen, ", ") + " ]\n", "rotate.trigger[0].when.all"},
 		{"not without a child", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nnot = {}\n", "rotate.trigger[0].when.not"},
 		{"expression deeper than 8", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\n" + deepNot + "\n", "depth"},
 		{"expression above 64 nodes", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\n" + sixtyFiveNodes + "\n", "64"},
-		{"invalid RE2", rotateIntercept + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_matches = \"(\"\n", "rotate.trigger[0].when.body_matches"},
-		{"body literal above 4KiB", rotateIntercept + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_contains = \"" + longBody + "\"\n", "4096"},
-		{"regex above 1024 bytes", rotateIntercept + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_matches = \"" + longRegex + "\"\n", "1024"},
+		{"invalid RE2", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_matches = \"(\"\n", "rotate.trigger[0].when.body_matches"},
+		{"body literal above 4KiB", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_contains = \"" + longBody + "\"\n", "4096"},
+		{"regex above 1024 bytes", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nbody_matches = \"" + longRegex + "\"\n", "1024"},
 		{"two predicates in one node", rotateOn + "[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\nrequests_gt = 0\n", "exactly one"},
 
 		// Policy declarations and references.
@@ -751,14 +737,14 @@ kind = "chain"
 steps = ["fx"]
 on_failure = "evict"
 `},
-		{"HTTP predicate with intercept", rotateIntercept + `
+		{"HTTP predicate", rotateOn + `
 [[rotate.trigger]]
 name = "t"
 
 [rotate.trigger.when]
 status_in = [429]
 `},
-		{"connection-level predicate without intercept", rotateOn + `
+		{"connection-level predicate", rotateOn + `
 [[rotate.trigger]]
 name = "t"
 
@@ -788,7 +774,7 @@ func TestRotateMillisecondsCap(t *testing.T) {
 		aboveCap = atCap + 1
 	)
 	body := func(predicate string, value int64) string {
-		return rotateIntercept + fmt.Sprintf(`
+		return rotateOn + fmt.Sprintf(`
 [[rotate.trigger]]
 name = "t"
 
@@ -826,7 +812,7 @@ func TestRotateStrictDecode(t *testing.T) {
 		{"unknown quic key", "data_dir = \"d\"\n[rotate.quic]\nbogus_key = 1\n", "rotate.quic.bogus_key"},
 		{"unknown control key", "data_dir = \"d\"\n[rotate.control]\nbogus_key = 1\n", "rotate.control.bogus_key"},
 		{"unknown trigger key", "data_dir = \"d\"\n[[rotate.trigger]]\nname = \"t\"\nwat = 1\n", "wat"},
-		{"unknown predicate key", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nintercept = true\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ { status_in = [429], zzz = 1 } ]\n", "zzz"},
+		{"unknown predicate key", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ { status_in = [429], zzz = 1 } ]\n", "zzz"},
 		{"removed replay_methods", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_methods = [\"GET\"]\n", "replay_methods"},
 		{"removed replay_non_idempotent", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_non_idempotent = false\n", "replay_non_idempotent"},
 		{"removed bind_to_ua", "data_dir = \"d\"\n[rotate.mimicry]\nbind_to_ua = true\n", "rotate.mimicry"},
@@ -888,13 +874,37 @@ func TestRotateRejectsMimicryKeys(t *testing.T) {
 	assert.NotContains(t, err.Error(), "false", "the error must never echo a document value")
 }
 
+// TestRotateRejectsInterceptKeys pins the interception removal: the [rotate]
+// intercept keys are no longer configuration, so each of them fails the strict
+// decode. The error names the key path and never echoes the document value
+// (§17.2).
+func TestRotateRejectsInterceptKeys(t *testing.T) {
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "opt-in", key: "intercept", value: "true"},
+		{name: "port list", key: "intercept_ports", value: "[443]"},
+		{name: "bypass globs", key: "intercept_bypass", value: `["*.example.com"]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(writeCfg(t, rotateOn+tc.key+" = "+tc.value+"\n"))
+			require.Error(t, err, "%s is no longer a configuration key", tc.key)
+			assert.Contains(t, err.Error(), "rotate."+tc.key, "the error must name the key path")
+			assert.NotContains(t, err.Error(), tc.value, "the error must never echo a document value")
+		})
+	}
+}
+
 // TestRotateDisabledRenderInvariant pins §11.3: a disabled [rotate] section
 // is inert — it must not change any pre-existing config field (the render
 // byte-identity follows from the renderer never reading Rotate while
 // disabled).
 func TestRotateDisabledRenderInvariant(t *testing.T) {
 	base := load(t, w6Base)
-	off := load(t, w6Base+"\n[rotate]\nenabled = false\nhttp_port = 18080\nintercept = true\n")
+	off := load(t, w6Base+"\n[rotate]\nenabled = false\nhttp_port = 18080\n")
 
 	require.False(t, off.Rotate.Enabled)
 	base.Rotate = config.RotateConfig{}

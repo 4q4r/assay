@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -44,14 +43,11 @@ type Trigger struct {
 
 // ServerOptions are the handler seams: Clock drives replay/session decisions,
 // LogOut is the event sink (nil = discard) and Dial opens the upstream tunnel
-// (nil = net.Dialer, tests inject net.Pipe fakes). caDir and originRoots are
-// test seams for the interception CA and the origin trust anchors.
+// (nil = net.Dialer, tests inject net.Pipe fakes).
 type ServerOptions struct {
-	Clock       Clock
-	LogOut      io.Writer
-	Dial        func(ctx context.Context, network, address string) (net.Conn, error)
-	caDir       string
-	originRoots *x509.CertPool
+	Clock  Clock
+	LogOut io.Writer
+	Dial   func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // Server is the client-facing rotation proxy (§4.2). One ServeHTTP call is one
@@ -67,13 +63,11 @@ type Server struct {
 	clock       Clock
 	logOut      io.Writer
 	dial        func(ctx context.Context, network, address string) (net.Conn, error)
-	mitm        *interceptor
 	sessions    *sessionRegistry
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
-// [rotate] block and the compiled triggers. The interception CA is loaded on
-// the first start where MITM or the QUIC listener needs it (§10.2).
+// [rotate] block and the compiled triggers.
 func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts ServerOptions) *Server {
 	if opts.Clock == nil {
 		opts.Clock = realClock{}
@@ -95,21 +89,6 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 			server.inspectBody = true
 			break
 		}
-	}
-	if cfg.Intercept || cfg.QUIC.Enabled {
-		caDir := opts.caDir
-		if caDir == "" && engine != nil {
-			caDir = engine.cfg.StateFileDir
-		}
-		server.mitm = newInterceptor(cfg, caDir, opts.originRoots)
-		if server.mitm.caErr != nil {
-			server.logf("event=intercept_ca_failed err=%v\n", server.mitm.caErr)
-		}
-	}
-	if server.mitm != nil {
-		// The Go TLS baseline: byte-faithful inside the tunnel but fingerprint
-		// hostile outside it (§10.1).
-		server.logf("event=intercept_enabled path=stealth-hostile\n")
 	}
 	return server
 }
@@ -501,13 +480,6 @@ func forwardedFields(fields []HeaderField) []HeaderField {
 	return forwarded
 }
 
-// buildForwardedHead keeps the Head-shaped view the MITM path consumes; the
-// plain path calls forwardedFields and writeForwardedHead directly, so a plain
-// request allocates no Head and no start-line string.
-func buildForwardedHead(method, target, version string, fields []HeaderField) *Head {
-	return &Head{Line: method + " " + target + " " + version, Fields: forwardedFields(fields)}
-}
-
 // attemptOutcome is one received final response and the tunnel it arrived on.
 type attemptOutcome struct {
 	attempt    *plainAttempt
@@ -831,8 +803,7 @@ func (s *Server) silentSwapEffective(trigger *Trigger) bool {
 // A configuration whose trigger trees never read the body prefix does not
 // materialize the window: content-length and close bodies stream straight to
 // the client. Chunked keeps the configured budget because its bounded walk is
-// also the pre-commit framing validation (R40), and h2 passes bodyFraming{}
-// because it carries no chunk framing.
+// also the pre-commit framing validation (R40).
 //
 // A zero budget also moves where an under-delivered Content-Length is noticed:
 // the head is committed before the body is read, so a body shorter than its
@@ -1365,18 +1336,18 @@ func (s *Server) relayUpgrade(
 	}
 }
 
-// attachMeter moves a wrapped connection onto the relay's shared meter. TLS
-// legs carry the tracked connection inside, so the unwrap is mandatory: a
-// meter that registers nothing would make idle_timeout and max_session_age
-// inert.
+// attachMeter moves a wrapped connection onto the relay's shared meter. The
+// unwrap is what lets the meter register the tracked connection: a meter that
+// registers nothing would make idle_timeout and max_session_age inert.
 func attachMeter(conn net.Conn, meter *idleMeter) {
 	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.rebind(meter)
 	}
 }
 
-// unwrapDeadlineConn walks TLS and other wrappers down to the tracked
-// deadlineConn. It gives up after a small bound so a wrapper cycle cannot spin.
+// unwrapDeadlineConn walks wrappers that expose their underlying connection
+// down to the tracked deadlineConn. It gives up after a small bound so a
+// wrapper cycle cannot spin.
 func unwrapDeadlineConn(conn net.Conn) *deadlineConn {
 	for range 8 {
 		if dc, ok := conn.(*deadlineConn); ok {
@@ -1389,13 +1360,6 @@ func unwrapDeadlineConn(conn net.Conn) *deadlineConn {
 		conn = unwrapper.NetConn()
 	}
 	return nil
-}
-
-// setSessionHard applies the absolute session cap through a wrapped leg.
-func setSessionHard(conn net.Conn, deadline time.Time) {
-	if dc := unwrapDeadlineConn(conn); dc != nil {
-		dc.meter.setHard(deadline)
-	}
 }
 
 func (s *Server) clientKeepAlive(requestHead, responseHead *Head, version string) bool {
@@ -1625,8 +1589,8 @@ func (c *deadlineConn) rebind(meter *idleMeter) {
 }
 
 // armHeadRead applies a handshake budget to a deadlineConn, including one
-// wrapped by a capture prefix (R70) or a buffered reader; other conn types
-// (test doubles) keep the raw SetReadDeadline behaviour.
+// wrapped by another connection; other conn types (test doubles) keep the raw
+// SetReadDeadline behaviour.
 func armHeadRead(conn net.Conn, timeout time.Duration) {
 	if dc := unwrapDeadlineConn(conn); dc != nil {
 		dc.armHead(timeout)
@@ -1658,16 +1622,6 @@ func (s *Server) handleConnect(
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "CONNECT requires host:port\n")
 		return
-	}
-	if s.mitm != nil {
-		switch s.mitm.action(hostport) {
-		case interceptTLS:
-			s.handleIntercept(ctx, client, clientBR, hostport, handle)
-			return
-		case interceptBypass:
-			s.logf("event=intercept_bypass host=%s\n", logHost(hostport))
-		case interceptOpaque:
-		}
 	}
 	if !s.ensureSlot(ctx, client, slotPtr) {
 		return
