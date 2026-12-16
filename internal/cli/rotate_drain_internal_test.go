@@ -133,6 +133,21 @@ func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPo
 	return sup, out
 }
 
+// waitRotationReady waits until the supervisor's readiness poller publishes a
+// healthy snapshot. startReadinessPoll publishes it asynchronously after
+// newRotationSupervisor returns, and the listener answers 503 until it lands,
+// so a one-shot dial can be refused before any session registers (CI run
+// 49643842546, TestWatchStopAbortsWedgedSessionAtBound). The wait only reads
+// the published snapshot: a broken poller times out here loudly instead of
+// letting the dial race it.
+func waitRotationReady(t *testing.T, sup *rotationSupervisor) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return sup.listener.ready.Load()
+	}, 5*time.Second, 5*time.Millisecond,
+		"the readiness poller must publish a healthy snapshot before the test dials")
+}
+
 // TestWatchStopDrainsInFlightSession pins design §12.1 step 3: Stop must stop
 // accepting, then WAIT for the sessions already accepted, and the session ctx
 // must stay alive through that wait so an in-flight request still completes.
@@ -157,6 +172,7 @@ func TestWatchStopDrainsInFlightSession(t *testing.T) {
 	gate := &fakeRotationGate{}
 	gate.healthy.Store(true)
 	sup, _ := startRotationTestSupervisor(t, gate, internalPort)
+	waitRotationReady(t, sup)
 
 	client, clientBR := connectRotationProxy(t, sup.listener.Addr().String())
 	defer func() { _ = client.Close() }()
@@ -271,6 +287,7 @@ func TestWatchStopAbortsWedgedSessionAtBound(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	sup, out := startRotationTestSupervisor(t, gate, upstream.Addr().(*net.TCPAddr).Port)
 	sup.grace = 200 * time.Millisecond
+	waitRotationReady(t, sup)
 
 	client, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
 	require.NoError(t, err)
