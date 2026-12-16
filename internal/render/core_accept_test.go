@@ -328,7 +328,7 @@ func TestSpiderXNormalization(t *testing.T) {
 	}
 
 	refused := []string{
-		"?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM", // 91 journal refusals
+		"?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM", // 91 journal refusals on 2026-12-16
 		"?ed=2048HiByeVPNN--HiByeVPNN", // real corpus value
 		"abc",                          // bare path, no leading '/'
 		"/%",                           // invalid escape: PANICS the core
@@ -680,7 +680,7 @@ func TestBatchSurvivesThePoisonedNode(t *testing.T) {
 
 	t.Run("shadowsocks cipher", func(t *testing.T) {
 		poisoned := poison(ssOut, func(out map[string]any) {
-			// Real corpus value: 964 nodes carry this method.
+			// Real corpus value: 39 nodes carry this method.
 			ssServers(out)["method"] = "\ufffd\ufffdt\ufffd\ufffd"
 		})
 		rc, out := runXrayTestConfig(t, bin, []any{poisoned, realityOut})

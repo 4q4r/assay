@@ -346,11 +346,25 @@ func dialControlSample(
 	}, true
 }
 
+// controlDialFunc is the once-dial seam: one endpoint in, its sample plus a
+// completion flag out. ok == false means the parent context was canceled and
+// no sample is recorded.
+type controlDialFunc = func(ctx context.Context, endpoint string) (ControlSample, bool)
+
 // ControlOnce dials every endpoint once for the read-only status
 // diagnostic and returns the completed samples in endpoint order. A dial
 // aborted by a canceled parent context yields no sample (never a zero-value
 // placeholder). It writes nothing and never runs a wave.
 func ControlOnce(ctx context.Context, endpoints []string, timeout, ceiling time.Duration) []ControlSample {
+	return controlOnce(ctx, endpoints, func(ctx context.Context, endpoint string) (ControlSample, bool) {
+		return dialControlSample(ctx, nil, nil, endpoint, timeout, ceiling)
+	})
+}
+
+// controlOnce is the injectable once-dial body: completed samples are
+// returned in endpoint order regardless of dial completion order, and an
+// aborted dial (ok == false) is omitted.
+func controlOnce(ctx context.Context, endpoints []string, dial controlDialFunc) []ControlSample {
 	samples := make([]ControlSample, len(endpoints))
 	collected := make([]bool, len(endpoints))
 	var wg sync.WaitGroup
@@ -358,7 +372,7 @@ func ControlOnce(ctx context.Context, endpoints []string, timeout, ceiling time.
 		wg.Add(1)
 		go func(i int, endpoint string) {
 			defer wg.Done()
-			sample, ok := dialControlSample(ctx, nil, nil, endpoint, timeout, ceiling)
+			sample, ok := dial(ctx, endpoint)
 			if ok {
 				samples[i] = sample
 				collected[i] = true

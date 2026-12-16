@@ -121,7 +121,7 @@ func refusalFixtures() []refusalFixture {
 			render.RefusalAuthMaterial,
 		},
 		{
-			// Real corpus value (964 nodes): the method is a base64-decoded
+			// Real corpus value (39 nodes): the method is a base64-decoded
 			// UUID fragment; the core answers "unknown cipher method".
 			"cipher: binary method from a mislabelled link", "ss", "n.example.com",
 			map[string]string{"type": "tcp", "method": "\ufffd\ufffdt\ufffd\ufffd", "password": "pw", "security": "tls"},
@@ -156,7 +156,7 @@ func refusalFixtures() []refusalFixture {
 			render.RefusalSS2022Key,
 		},
 		{
-			// Real corpus value (91 journal refusals): a bare query string.
+			// Real corpus value (91 journal refusals on 2026-12-16): a bare query string.
 			"reality spiderX: not a path", "vless", "n.example.com",
 			map[string]string{
 				"type": "tcp", "security": "reality", "sni": "donor.example", "pbk": validatePBK, "sid": "b1",

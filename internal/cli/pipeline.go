@@ -3292,6 +3292,10 @@ func printControlDialStatus(out io.Writer, cfg *config.Config, color bool) {
 		outln(out, fmt.Sprintf("  control %s → %s in %.3fms",
 			s.Endpoint, verdict, float64(s.Latency)/float64(time.Millisecond)))
 	}
+	if len(samples) == 0 {
+		outln(out, ui.ChipKV("control verdict: ", "no samples (dials aborted)", color))
+		return
+	}
 	if lanBand {
 		outln(out, ui.ChipKV("control verdict: ",
 			"LAN-BAND REFUSAL — environment is refusing new TCP connections "+
