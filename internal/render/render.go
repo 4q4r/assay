@@ -1410,6 +1410,7 @@ const (
 	RefusalAuthMaterial     RefusalClass = "auth-material"    // credential material missing or unparsable
 	RefusalSpiderX          RefusalClass = "reality-spiderx"  // a REALITY spiderX the core refuses or panics on
 	RefusalCipher           RefusalClass = "cipher-method"    // a shadowsocks method the core does not know
+	RefusalSS2022Key        RefusalClass = "ss2022-key"       // a shadowsocks-2022 key the core refuses
 	RefusalEndpoint         RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
 	RefusalScheme           RefusalClass = "scheme"           // a scheme the builder does not render
 )
@@ -1930,6 +1931,15 @@ func buildSSDial(n *model.Node, consumed *paramSet, emit bool) (map[string]any, 
 			"render: shadowsocks outbound %s: cipher method %s is not one the core accepts (the core fails "+
 				"with \"unknown cipher method\" and the whole probe batch dies with it) — refusing the link (L9)",
 			n.Host, quoteValue(method))
+	}
+	if !ss2022KeyAccepted(method, password) {
+		return nil, refuse(RefusalSS2022Key,
+			"render: shadowsocks outbound %s: 2022-blake3 password %s for method %s is not one the core accepts — "+
+				"each ':'-separated key must be standard padded base64 of the cipher's key size "+
+				"(16 bytes for aes-128-gcm, 32 for aes-256-gcm; chacha20-poly1305 takes one 32-byte key only); "+
+				"the core fails the whole config with \"invalid key\" (chacha multi-key: "+
+				"\"multi-key is not supported for chacha20-poly1305\") and the probe batch dies with it — refusing the link (L9)",
+			n.Host, quoteValue(password), quoteValue(method))
 	}
 	if !emit {
 		return nil, nil

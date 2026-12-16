@@ -25,10 +25,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// anyMethodNode is a minimal shadowsocks link carrying one cipher name.
+// anyMethodNode is a minimal shadowsocks link carrying one cipher name. The
+// 2022 methods carry a core-valid key so the cipher table is tested in
+// isolation; legacy methods keep the arbitrary password "pw".
 func anyMethodNode(method string) *model.Node {
+	password := "pw"
+	switch strings.ToLower(method) {
+	case "2022-blake3-aes-128-gcm":
+		password = ssKey16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		password = ssKey32
+	}
 	return model.NewNode("fix", "ss", "cred-1", "n.example.com", 8388, map[string]string{
-		"type": "tcp", "method": method, "password": "pw", "security": "tls", "sni": "donor.example",
+		"type": "tcp", "method": method, "password": password, "security": "tls", "sni": "donor.example",
 	})
 }
 
@@ -80,6 +89,187 @@ func TestShadowsocksCipherTableMatchesTheCore(t *testing.T) {
 			assert.Contains(t, err.Error(), "n.example.com", "the message names the node")
 			require.Error(t, render.ValidateOutbound(anyMethodNode(method), transportKnobs()),
 				"validation mode refuses exactly what the builder refuses")
+		})
+	}
+}
+
+const (
+	ssKey16 = "AAECAwQFBgcICQoLDA0ODw=="
+	ssKey32 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+)
+
+// ss2022Node is a minimal shadowsocks-2022 link with an explicit password.
+func ss2022Node(method, password string) *model.Node {
+	return model.NewNode("fix", "ss", "cred-1", "n.example.com", 8388, map[string]string{
+		"type": "tcp", "method": method, "password": password, "security": "tls", "sni": "donor.example",
+	})
+}
+
+// rawSSOutbound is the one-outbound config shape buildSSDial renders, for
+// probing a password the renderer refuses to emit.
+func rawSSOutbound(method, password string) map[string]any {
+	return map[string]any{
+		"protocol": "shadowsocks",
+		"settings": map[string]any{"servers": []any{map[string]any{
+			"address": "127.0.0.1", "port": 8388, "method": method, "password": password,
+		}}},
+	}
+}
+
+// emittedSSDial reads the rendered method/password back out of a shadowsocks
+// outbound.
+func emittedSSDial(t *testing.T, out map[string]any) (string, string) {
+	t.Helper()
+	servers, ok := out["settings"].(map[string]any)["servers"].([]any)
+	require.True(t, ok)
+	require.Len(t, servers, 1)
+	server, ok := servers[0].(map[string]any)
+	require.True(t, ok)
+	method, ok := server["method"].(string)
+	require.True(t, ok)
+	password, ok := server["password"].(string)
+	require.True(t, ok)
+	return method, password
+}
+
+// TestSS2022KeyTableMatchesBothCores pins the shadowsocks-2022 password rule:
+// each ':'-separated key must be standard padded base64 decoding to the
+// cipher's key size (16 bytes for aes-128-gcm, 32 for aes-256-gcm and
+// chacha20-poly1305), and chacha20-poly1305 refuses the multi-key form.
+// The production corpus currently carries no 2022-blake3 links, so these values
+// are constructed representatives; every verdict is checked against the live
+// binaries (`xray run -test` on both the system core and the managed core).
+func TestSS2022KeyTableMatchesBothCores(t *testing.T) {
+	const (
+		mA128 = "2022-blake3-aes-128-gcm"
+		mA256 = "2022-blake3-aes-256-gcm"
+		mCha  = "2022-blake3-chacha20-poly1305"
+	)
+	type keyCase struct {
+		name     string
+		method   string
+		password string
+		accepted bool
+		coreErr  string // expected core refusal phrase; empty on accepted rows
+	}
+	cases := []keyCase{
+		{"aes-128-gcm single padded key", mA128, ssKey16, true, ""},
+		{"aes-128-gcm standard base64 + alphabet", mA128, "+++++++++++++++++++++w==", true, ""},
+		{"aes-128-gcm standard base64 / alphabet", mA128, "/////////////////////w==", true, ""},
+		{"aes-128-gcm trailing bits are ignored", mA128, "AAECAwQFBgcICQoLDA0ODx==", true, ""},
+		{"aes-128-gcm multi-key server and client", mA128, ssKey16 + ":" + ssKey16, true, ""},
+		{"aes-128-gcm multi-key three keys", mA128, ssKey16 + ":" + ssKey16 + ":" + ssKey16, true, ""},
+		{"aes-128-gcm newline ignored by the decoder", mA128, "AAECAwQF\nBgcICQoLDA0ODw==", true, ""},
+		{"aes-256-gcm single padded key", mA256, ssKey32, true, ""},
+		{"aes-256-gcm multi-key", mA256, ssKey32 + ":" + ssKey32, true, ""},
+		{"aes-256-gcm multi-key three keys", mA256, ssKey32 + ":" + ssKey32 + ":" + ssKey32, true, ""},
+		{"chacha20-poly1305 single key", mCha, ssKey32, true, ""},
+		{"method case folds like the cipher table", "2022-BLAKE3-AES-128-GCM", ssKey16, true, ""},
+		{"chacha method case folds", "2022-Blake3-Chacha20-Poly1305", ssKey32, true, ""},
+		{"aes-128-gcm 32-byte key", mA128, ssKey32, false, "invalid key"},
+		{"aes-256-gcm 16-byte key", mA256, ssKey16, false, "invalid key"},
+		{"chacha20-poly1305 16-byte key", mCha, ssKey16, false, "invalid key"},
+		{"aes-128-gcm unpadded key", mA128, "AAECAwQFBgcICQoLDA0ODw", false, "invalid key"},
+		{"aes-256-gcm unpadded key", mA256, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", false, "invalid key"},
+		{"aes-128-gcm URL-safe alphabet", mA128, "---------------------w==", false, "invalid key"},
+		{"aes-128-gcm invalid characters", mA128, "!!!!", false, "invalid key"},
+		{"aes-128-gcm space inside key", mA128, "AAECAwQF BgcICQoLDA0ODw==", false, "invalid key"},
+		{"aes-128-gcm tab inside key", mA128, "AAECAwQF\tBgcICQoLDA0ODw==", false, "invalid key"},
+		{"aes-128-gcm extra padding", mA128, ssKey16 + "=", false, "invalid key"},
+		{"aes-128-gcm empty colon part", mA128, ssKey16 + "::" + ssKey16, false, "invalid key"},
+		{"aes-128-gcm trailing colon", mA128, ssKey16 + ":", false, "invalid key"},
+		{"aes-128-gcm leading colon", mA128, ":" + ssKey16, false, "invalid key"},
+		{"aes-256-gcm mixed key sizes", mA256, ssKey32 + ":" + ssKey16, false, "invalid key"},
+		{"aes-256-gcm invalid client key", mA256, ssKey32 + ":!!!!", false, "invalid key"},
+		{"chacha20-poly1305 multi-key refused", mCha, ssKey32 + ":" + ssKey32, false, "multi-key is not supported for chacha20-poly1305"},
+		{"chacha20-poly1305 three keys refused", mCha, ssKey32 + ":" + ssKey32 + ":" + ssKey32, false, "multi-key is not supported for chacha20-poly1305"},
+	}
+	bins := xrayBinaries(t)
+	if len(bins) == 0 {
+		t.Log("no xray binary on this host: running the renderer table only")
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := ss2022Node(tc.method, tc.password)
+			out, _, buildErr := render.BuildOutbound(n, "probe-out-0", transportKnobs())
+			verdict := render.ValidateOutbound(n, transportKnobs())
+			if tc.accepted {
+				require.NoError(t, buildErr, "the core accepts this password — the guard must not drop it")
+				assert.NoError(t, verdict, "validation mode accepts what the builder accepts")
+				method, password := emittedSSDial(t, out)
+				assert.Equal(t, tc.method, method, "the method passes through 1:1")
+				assert.Equal(t, tc.password, password, "the password passes through 1:1")
+			} else {
+				require.Error(t, buildErr, "the core refuses this password — it must never reach a batch")
+				var ref *render.RefusalError
+				require.ErrorAs(t, buildErr, &ref)
+				assert.Equal(t, render.RefusalSS2022Key, ref.Class)
+				assert.Contains(t, buildErr.Error(), "invalid key", "grep-stable: the core's own phrase")
+				require.Error(t, verdict, "validation mode refuses exactly what the builder refuses")
+				var vref *render.RefusalError
+				require.ErrorAs(t, verdict, &vref)
+				assert.Equal(t, ref.Class, vref.Class)
+			}
+			for _, bin := range bins {
+				rc, coreOut := runXrayTestConfig(t, bin, []any{rawSSOutbound(tc.method, tc.password)})
+				if tc.accepted {
+					assert.Zero(t, rc, "%s accepts %s\n%s", bin, tc.name, coreOut)
+				} else {
+					assert.Equal(t, 23, rc, "%s refuses %s with config-build exit 23\n%s", bin, tc.name, coreOut)
+					assert.Contains(t, coreOut, tc.coreErr, "%s: the core's own refusal phrase", bin)
+				}
+			}
+		})
+	}
+}
+
+// TestSS2022KeyRefusalPrecedencePinsGuardOrder pins the order buildSSDial
+// checks run in: plugin (transport-option) first, then missing auth material,
+// then the cipher name, then the 2022 key. A link that violates several rules
+// reports the first one, so existing class precedence is unchanged and the new
+// key guard only runs after every prior check passes.
+func TestSS2022KeyRefusalPrecedencePinsGuardOrder(t *testing.T) {
+	node := func(params map[string]string) *model.Node {
+		return model.NewNode("fix", "ss", "cred-1", "n.example.com", 8388, params)
+	}
+	cases := []struct {
+		name   string
+		params map[string]string
+		class  render.RefusalClass
+	}{
+		{
+			"plugin beats a malformed 2022 key",
+			map[string]string{"type": "tcp", "method": "2022-blake3-aes-128-gcm", "password": "bad", "plugin": "obfs-local"},
+			render.RefusalTransportOption,
+		},
+		{
+			"empty password beats a malformed 2022 key",
+			map[string]string{"type": "tcp", "method": "2022-blake3-aes-128-gcm", "password": ""},
+			render.RefusalAuthMaterial,
+		},
+		{
+			"unknown cipher beats a malformed 2022 password",
+			map[string]string{"type": "tcp", "method": "2022-blake3-unknown", "password": "bad"},
+			render.RefusalCipher,
+		},
+		{
+			"malformed 2022 key is reported once method and cipher are valid",
+			map[string]string{"type": "tcp", "method": "2022-blake3-aes-128-gcm", "password": ssKey32},
+			render.RefusalSS2022Key,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := render.BuildOutbound(node(tc.params), "probe-out-0", transportKnobs())
+			require.Error(t, err)
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref)
+			assert.Equal(t, tc.class, ref.Class)
+
+			verdict := render.ValidateOutbound(node(tc.params), transportKnobs())
+			var vref *render.RefusalError
+			require.ErrorAs(t, verdict, &vref)
+			assert.Equal(t, tc.class, vref.Class, "validation mode reports the same first refusal")
 		})
 	}
 }
@@ -392,24 +582,39 @@ func TestRealityRefusalPrecedencePinsGuardOrder(t *testing.T) {
 // before it ever looks at spiderX.
 const e2eGoodRealityPBK = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
 
-// xrayBinary finds a real core: ASSAY_XRAY_BIN, then the system path the boot
-// smoke uses, then the managed core the daemon boots.
-func xrayBinary(t *testing.T) string {
+// xrayBinaries finds every real core binary on this machine: ASSAY_XRAY_BIN,
+// the system path the boot smoke uses, and the managed core the daemon boots.
+// The parity tables run against every one of them so both shipped binaries are
+// proven to agree; a host with no core binary yields nil, and the renderer-only
+// assertions still run.
+func xrayBinaries(t *testing.T) []string {
 	t.Helper()
 	candidates := []string{os.Getenv("ASSAY_XRAY_BIN"), "/usr/bin/xray"}
 	if home, err := os.UserHomeDir(); err == nil {
 		candidates = append(candidates, filepath.Join(home, ".local", "share", "assay", "bin", "xray"))
 	}
+	var found []string
+	seen := make(map[string]bool, len(candidates))
 	for _, path := range candidates {
-		if path == "" {
+		if path == "" || seen[path] {
 			continue
 		}
+		seen[path] = true
 		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			return path
+			found = append(found, path)
 		}
 	}
-	t.Skip("no xray binary: set ASSAY_XRAY_BIN, install /usr/bin/xray, or run `assay install`")
-	return ""
+	return found
+}
+
+// xrayBinary finds one real core for the single-binary tests.
+func xrayBinary(t *testing.T) string {
+	t.Helper()
+	bins := xrayBinaries(t)
+	if len(bins) == 0 {
+		t.Skip("no xray binary: set ASSAY_XRAY_BIN, install /usr/bin/xray, or run `assay install`")
+	}
+	return bins[0]
 }
 
 // runXrayTestConfig boots the core in config-only mode on one batch config and
@@ -487,6 +692,29 @@ func TestBatchSurvivesThePoisonedNode(t *testing.T) {
 		require.Error(t, err, "the guard refuses the node the core cannot boot")
 		rc, out = runXrayTestConfig(t, bin, []any{realityOut})
 		assert.Zero(t, rc, "the batch without it boots: %s", out)
+	})
+
+	t.Run("shadowsocks 2022 key", func(t *testing.T) {
+		// Constructed value: the production corpus carries no 2022-blake3
+		// links; a 16-byte key is wrong for aes-256-gcm (32 bytes needed).
+		poisoned := poison(ssOut, func(out map[string]any) {
+			ssServers(out)["method"] = "2022-blake3-aes-256-gcm"
+			ssServers(out)["password"] = ssKey16
+		})
+		rc, out := runXrayTestConfig(t, bin, []any{poisoned, realityOut})
+		assert.NotZero(t, rc, "the defect: one malformed 2022 key kills the whole batch")
+		assert.Contains(t, out, "invalid key", "the core's own refusal text")
+
+		keyNode := ss2022Node("2022-blake3-aes-256-gcm", ssKey16)
+		err := render.ValidateOutbound(keyNode, transportKnobs())
+		require.Error(t, err, "the guard refuses the node the core cannot boot")
+		var ref *render.RefusalError
+		require.ErrorAs(t, err, &ref)
+		assert.Equal(t, render.RefusalSS2022Key, ref.Class)
+		valid2022, _, err := render.BuildOutbound(anyMethodNode("2022-blake3-aes-256-gcm"), "good-ss2022", transportKnobs())
+		require.NoError(t, err, "a valid 2022 key renders")
+		rc, out = runXrayTestConfig(t, bin, []any{valid2022, ssOut, realityOut})
+		assert.Zero(t, rc, "the batch with the valid 2022 node and without the poisoned one boots: %s", out)
 	})
 
 	t.Run("reality spiderX", func(t *testing.T) {

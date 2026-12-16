@@ -7,11 +7,12 @@ package render
 // the filter stage drops exactly the offending link with a named reason and the
 // rest of the batch boots.
 //
-// Both predicates are the core's own, not a guess: xray 26.11.9
-// infra/conf/transport_security.go (REALITYConfig.Build, spiderX) and
-// infra/conf/shadowsocks.go (ShadowsocksClientConfig.Build, method). Every
-// entry below was then confirmed against the live binaries with
-// `xray run -test` on a one-outbound config.
+// These predicates are the core's own, not a guess: xray 26.11.9
+// infra/conf/transport_security.go (REALITYConfig.Build, spiderX),
+// infra/conf/shadowsocks.go (ShadowsocksClientConfig.Build, method) and
+// proxy/shadowsocks_2022 password/key validation. Every entry below was then
+// confirmed against the live binaries with `xray run -test` on a one-outbound
+// config.
 
 import (
 	"encoding/base64"
@@ -26,10 +27,10 @@ import (
 // cipherFromString's four AEAD ciphers with their aead_* aliases plus the three
 // shadowsocks-2022 methods shadowsocks_2022.GetCipherMethod knows (the
 // binary's string table carries exactly those three). The 2022 family also
-// needs a base64 key of the cipher's length, but that is auth material the core
-// reports as "invalid key", not as an unknown method, so it is not this table's
-// business. Everything outside this table makes the core fail the whole config
-// with "unknown cipher method: <raw bytes>".
+// needs base64 keys of the cipher's length; the core reports a bad one as
+// "invalid key", not as an unknown method, so that rule is enforced separately
+// by ss2022KeyAccepted below. Everything outside this table makes the core
+// fail the whole config with "unknown cipher method: <raw bytes>".
 var ssCipherMethods = map[string]struct{}{
 	"aes-128-gcm":                   {},
 	"aead_aes_128_gcm":              {},
@@ -51,6 +52,43 @@ var ssCipherMethods = map[string]struct{}{
 func ssCipherSupported(method string) bool {
 	_, ok := ssCipherMethods[strings.ToLower(method)]
 	return ok
+}
+
+// ss2022KeySizes is the key length each shadowsocks-2022 cipher requires,
+// looked up on the same lowercased method name ssCipherSupported matches.
+var ss2022KeySizes = map[string]int{
+	"2022-blake3-aes-128-gcm":       16,
+	"2022-blake3-aes-256-gcm":       32,
+	"2022-blake3-chacha20-poly1305": 32,
+}
+
+// ss2022KeyAccepted mirrors the core's shadowsocks-2022 password validation:
+// each ':'-separated part (a server PSK followed by optional client PSKs; the
+// client config accepts any number of them) must decode with
+// base64.StdEncoding — standard alphabet, padded, non-strict trailing bits and
+// newlines ignored — to exactly the cipher's key size. chacha20-poly1305 takes
+// a single key only and refuses a multi-key password ("multi-key is not
+// supported for chacha20-poly1305"). Any other method (including every legacy
+// cipher) is untouched: its password is arbitrary. A bad key fails the whole
+// config with `proxy/shadowsocks_2022: invalid key: <password>` and exit 23.
+// Measured on both shipped 26.11.9 binaries.
+func ss2022KeyAccepted(method, password string) bool {
+	lower := strings.ToLower(method)
+	size, ok := ss2022KeySizes[lower]
+	if !ok {
+		return true
+	}
+	if lower == "2022-blake3-chacha20-poly1305" {
+		key, err := base64.StdEncoding.DecodeString(password)
+		return err == nil && len(key) == size
+	}
+	for part := range strings.SplitSeq(password, ":") {
+		key, err := base64.StdEncoding.DecodeString(part)
+		if err != nil || len(key) != size {
+			return false
+		}
+	}
+	return true
 }
 
 // spiderXDecodeRounds bounds the nested-percent-decoding of a spiderX. The

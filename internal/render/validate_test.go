@@ -139,6 +139,23 @@ func refusalFixtures() []refusalFixture {
 			render.RefusalCipher,
 		},
 		{
+			// Constructed value: the corpus carries no 2022-blake3 links yet;
+			// a 16-byte key is wrong for aes-256-gcm (32 bytes needed).
+			"ss2022 key: 16-byte key for aes-256-gcm", "ss", "n.example.com",
+			map[string]string{
+				"type": "tcp", "method": "2022-blake3-aes-256-gcm", "password": ssKey16, "security": "tls",
+			},
+			render.RefusalSS2022Key,
+		},
+		{
+			"ss2022 key: chacha20-poly1305 refuses a multi-key password", "ss", "n.example.com",
+			map[string]string{
+				"type": "tcp", "method": "2022-blake3-chacha20-poly1305",
+				"password": ssKey32 + ":" + ssKey32, "security": "tls",
+			},
+			render.RefusalSS2022Key,
+		},
+		{
 			// Real corpus value (91 journal refusals): a bare query string.
 			"reality spiderX: not a path", "vless", "n.example.com",
 			map[string]string{
