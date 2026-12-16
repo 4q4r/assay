@@ -1581,6 +1581,48 @@ func TestMITMSessionMaxAgeUpgradeRelay(t *testing.T) {
 		"the cap is absolute from the session start, not the upgrade")
 }
 
+// TestSessionCapCancelsOriginStall pins R71: an origin that accepts the tunnel
+// and then stalls the TLS handshake is cut by max_session_age even when
+// handshake_timeout is far longer, and the slot is released near the cap.
+func TestSessionCapCancelsOriginStall(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, _ *bufio.Reader, _ string) {
+		// Drain the client hello, answer nothing: only the session deadline can
+		// end this handshake.
+		_, _ = io.Copy(io.Discard, conn)
+	}}
+	cfg := testProxyConfig()
+	cfg.HandshakeTimeout = config.Duration{Duration: 30 * time.Second}
+	cfg.MaxSessionAge = config.Duration{Duration: 400 * time.Millisecond}
+	harness := newMITMHarness(t, cfg, nil, up, nil)
+
+	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
+	start := time.Now()
+	_, err := io.WriteString(tlsConn, "GET /stalled HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	// The absolute session cap can expire while the origin handshake is being
+	// verified, before the request is read: either a classified 502 or a cut
+	// connection is correct. The stall itself must end at the cap, not at the
+	// 30 s handshake_timeout.
+	if _, _, readErr := readRawHead(bufio.NewReader(tlsConn)); readErr != nil {
+		t.Logf("raw head read ended: %v", readErr)
+	}
+	elapsed := time.Since(start)
+
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "the stall lasted until the session cap")
+	assert.Less(t, elapsed, 5*time.Second,
+		"handshake_timeout is 30s; only max_session_age can cut the stall")
+	logs := harness.logs.String()
+	assert.Contains(t, logs, "event=intercept_origin_failed")
+	if !strings.Contains(logs, "i/o timeout") && !strings.Contains(logs, "context deadline exceeded") {
+		assert.Failf(t, "cut classification", "expected a deadline classification, logs:\n%s", logs)
+	}
+
+	require.Eventually(t, func() bool {
+		return harness.engine.counters.Releases.Load() == 1
+	}, 5*time.Second, 10*time.Millisecond, "the capped session released its slot")
+	assert.Less(t, time.Since(start), 5*time.Second, "the slot came back near the cap")
+}
+
 // TestMITMH1RotatesAtRequestBoundary pins the MITM h1.1 row of the §12.2
 // matrix: the pending origin opened at handshake is stale after a bump and is
 // never reused, the first request re-points once and dials under the new exit,
