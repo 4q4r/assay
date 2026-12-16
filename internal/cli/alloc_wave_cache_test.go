@@ -56,8 +56,8 @@ func fixtureNodes(t *testing.T) []*model.Node {
 		mk("plug-b", "vmess", "uuid-0008", "us2.example.com", 443,
 			map[string]string{"type": "ws", "security": "tls", "path": "/ws"}),
 		mk("plug-a", "vless", "uuid-0009", "de1.example.com", 443, reality("AA")),
-		mk("plug-a", "vless", "uuid-0010", "xx1.example.com", 443, reality("AG")),
-		mk("plug-b", "vless", "uuid-0011", "it1.example.com", 443, reality("AH")),
+		mk("plug-a", "vless", "uuid-0010", "xx1.example.com", 443, reality("B0")),
+		mk("plug-b", "vless", "uuid-0011", "it1.example.com", 443, reality("B1")),
 	}
 }
 
@@ -342,6 +342,17 @@ func TestWaveRecordCacheWriteInvalidation(t *testing.T) {
 // wall-clock field rank stamps); provider-history.json and the prune backup
 // name carry wall-clock stamps and are excluded (asserted for existence
 // instead).
+//
+// DELIBERATELY REGENERATED (both reader paths produced identical bytes) when
+// the reality-acceptance guards landed: the fixture nodes n10/n11 carried
+// shortIds "AG"/"AH" — non-hex placeholders the core refuses
+// (`invalid "shortId"`), so the render stage now refuses them. The fixture
+// sids are valid hex ("B0"/"B1") instead; only the artifacts derived from
+// those two nodes changed: filtered.jsonl lines 10-11 with their identity
+// keys, selection.json pool-it-01's key, candidate.json pool-it-01's
+// rendered shortId, and known-alive.jsonl's key. geo-base.jsonl,
+// manifest.json, probe-results.jsonl and every other candidate field stay
+// byte-identical.
 func TestAllocWaveParityAgainstPreChangeGoldens(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

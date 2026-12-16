@@ -171,6 +171,220 @@ func emittedSpiderX(t *testing.T, out map[string]any) string {
 	return got
 }
 
+// realityNode is a minimal vless REALITY link; empty values are omitted from
+// the params so the "no pbk" and "empty sid" cases stay distinct.
+func realityNode(pbk, sid string) *model.Node {
+	params := map[string]string{
+		"type": "tcp", "security": "reality", "sni": "donor.example", "spx": "/",
+	}
+	if pbk != "" {
+		params["pbk"] = pbk
+	}
+	if sid != "" {
+		params["sid"] = sid
+	}
+	return model.NewNode("fix", "vless", "b831381d-6324-4d53-ad4f-8cda48b30811", "n.example.com", 443, params)
+}
+
+// emittedReality reads one rendered realitySettings value.
+func emittedReality(t *testing.T, out map[string]any, key string) string {
+	t.Helper()
+	stream, ok := out["streamSettings"].(map[string]any)
+	require.True(t, ok)
+	reality, ok := stream["realitySettings"].(map[string]any)
+	require.True(t, ok)
+	got, ok := reality[key].(string)
+	require.True(t, ok, "%s is rendered", key)
+	return got
+}
+
+// TestRealityPublicKeyMatchesTheCore pins the publicKey rule: the core decodes
+// with base64.RawURLEncoding (unpadded, URL alphabet) and requires exactly 32
+// bytes. Every accepted value below booted `xray run -test` clean on 26.11.9
+// and must pass through 1:1; every refused one answered
+// `invalid "password": <value>` and must never reach a batch.
+func TestRealityPublicKeyMatchesTheCore(t *testing.T) {
+	accepted := []string{
+		// A real 32-byte key: 43 chars, no padding, URL alphabet.
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0",
+		// The core's decoder is non-strict about the two trailing bits, so all
+		// four final characters decode to the same 32 bytes and boot.
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS1",
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS2",
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS3",
+		// 32 zero bytes, still a decodable 32-byte key.
+		strings.Repeat("A", 43),
+	}
+	for _, pbk := range accepted {
+		t.Run("accepted/"+pbk, func(t *testing.T) {
+			out, _, err := render.BuildOutbound(realityNode(pbk, "0123abcd"), "probe-out-0", transportKnobs())
+			require.NoError(t, err, "the core boots %q — the guard must not drop it", pbk)
+			assert.Equal(t, pbk, emittedReality(t, out, "publicKey"), "the key passes through 1:1")
+			assert.NoError(t, render.ValidateOutbound(realityNode(pbk, "0123abcd"), transportKnobs()))
+		})
+	}
+
+	refused := []string{
+		// Real corpus values (14 nodes): truncated placeholders and invented keys.
+		"cTm0TIKL9qK550XI...", "MrRk...", "5Hzjq…", "zKZeCfrOtFu…",
+		"2v_hf53bV1wMVF6kTkxBM0i1We8LIXhHolb0T…", "hWYW0-N…",
+		"h5kPnRZQNxqZfMfi0OEtXN8y3nCfoKl9y8b0D0…",
+		"BIy6H-jndn24Ukyw83CL8WLBJ1Hf",
+		"XYZ9876543210fedcba9876543210fed",
+		"GHI1234567890abcdef1234567890abcdef",
+		"ABC1234567890abcdef1234567890abcdef",
+		"VWX1234567890abcdef1234567890abcdef",
+		"JKL9876543210fedcba9876543210fed",
+		"DEF9876543210fedcba9876543210fed",
+		// Padding, standard alphabet, wrong lengths, invalid characters.
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0=",
+		"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0A",
+		"+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s",
+		"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw",
+		"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwAA",
+		"zz",
+	}
+	for _, pbk := range refused {
+		t.Run("refused/"+pbk, func(t *testing.T) {
+			_, _, err := render.BuildOutbound(realityNode(pbk, "0123abcd"), "probe-out-0", transportKnobs())
+			require.Error(t, err, "the core refuses %q — it must never reach a batch", pbk)
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref)
+			assert.Equal(t, render.RefusalRealityPublicKey, ref.Class)
+			assert.Contains(t, err.Error(), `invalid "password"`, "grep-stable: the core's own phrase")
+			require.Error(t, render.ValidateOutbound(realityNode(pbk, "0123abcd"), transportKnobs()),
+				"validation mode refuses exactly what the builder refuses")
+		})
+	}
+}
+
+// TestRealityShortIDMatchesTheCore pins the shortId rule: empty or at most 16
+// hex characters (8 bytes), uppercase included. Longer values answer
+// `too long "shortId"`, an odd length or a non-hex character
+// `invalid "shortId"`. Accepted values must pass through byte-identically.
+func TestRealityShortIDMatchesTheCore(t *testing.T) {
+	const pbk = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
+
+	accepted := []string{
+		"", // the core omits an empty shortId
+		"b1",
+		"0123abcd",
+		"0123456789abcdef",
+		"0123456789ABCDEF", // hex.DecodeString accepts uppercase
+	}
+	for _, sid := range accepted {
+		t.Run("accepted/"+sid, func(t *testing.T) {
+			out, _, err := render.BuildOutbound(realityNode(pbk, sid), "probe-out-0", transportKnobs())
+			require.NoError(t, err, "the core boots %q — the guard must not drop it", sid)
+			if sid != "" {
+				assert.Equal(t, sid, emittedReality(t, out, "shortId"), "the shortId passes through 1:1")
+			}
+			assert.NoError(t, render.ValidateOutbound(realityNode(pbk, sid), transportKnobs()))
+		})
+	}
+
+	refused := []string{
+		// Real corpus values (10 nodes): the remark was pasted into shortId.
+		"aa9884f2982b7d3c@freenettir", "3536455aa22609b7@freenettir 🚇",
+		"8051d89749e0d400@meliproxyy", "88f48f30271d@freenettir",
+		"8bc68c5e04d795ec ", "a20d3ed244c76426 ", "4daa022e84f8edf2 ",
+		"8f3c6e2a1b5d…", "8c994df3c4…", "9875366…",
+		// 9, 16 and 17 bytes; odd lengths; non-hex and prefixed values.
+		"0123456789abcdef01",
+		"0123456789abcdef0123456789abcdef",
+		"0123456789abcdef0123456789abcdef01",
+		"0123456789abcde",
+		"0123456789abcdef0",
+		"zz",
+		"0x1234",
+	}
+	for _, sid := range refused {
+		t.Run("refused/"+sid, func(t *testing.T) {
+			_, _, err := render.BuildOutbound(realityNode(pbk, sid), "probe-out-0", transportKnobs())
+			require.Error(t, err, "the core refuses %q — it must never reach a batch", sid)
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref)
+			assert.Equal(t, render.RefusalRealityShortID, ref.Class)
+			assert.Contains(t, err.Error(), `"shortId"`, "grep-stable: the core's own phrase")
+			require.Error(t, render.ValidateOutbound(realityNode(pbk, sid), transportKnobs()),
+				"validation mode refuses exactly what the builder refuses")
+		})
+	}
+}
+
+// TestRealityRefusalPrecedencePinsGuardOrder pins the order the reality
+// guards run in: network first, then the public key (missing, then
+// undecodable), then the shortId, then spiderX. A link that violates several
+// rules reports the first one, so new guard classes take precedence over
+// reality-spiderx; no corpus link hits that overlap, which is why the
+// existing corpus classes are unchanged.
+func TestRealityRefusalPrecedencePinsGuardOrder(t *testing.T) {
+	const goodPBK = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
+	node := func(params map[string]string) *model.Node {
+		return model.NewNode("fix", "vless", "b831381d-6324-4d53-ad4f-8cda48b30811", "n.example.com", 443, params)
+	}
+	cases := []struct {
+		name   string
+		params map[string]string
+		class  render.RefusalClass
+	}{
+		{
+			"reality-network beats bad credentials and spiderX",
+			map[string]string{
+				"type": "ws", "security": "reality", "sni": "donor.example",
+				"pbk": "PBK1", "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityNetwork,
+		},
+		{
+			"no-pbk beats bad shortId and spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityKey,
+		},
+		{
+			"bad pbk beats bad shortId and spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": "PBK1", "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityPublicKey,
+		},
+		{
+			"bad shortId beats bad spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": goodPBK, "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityShortID,
+		},
+		{
+			"bad spiderX is reported once credentials are good",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": goodPBK, "sid": "0123abcd", "spx": "/%",
+			},
+			render.RefusalSpiderX,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := render.BuildOutbound(node(tc.params), "probe-out-0", transportKnobs())
+			require.Error(t, err)
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref)
+			assert.Equal(t, tc.class, ref.Class)
+
+			verdict := render.ValidateOutbound(node(tc.params), transportKnobs())
+			var vref *render.RefusalError
+			require.ErrorAs(t, verdict, &vref)
+			assert.Equal(t, tc.class, vref.Class, "validation mode reports the same first refusal")
+		})
+	}
+}
+
 // e2eGoodRealityPBK is a real 32-byte base64url REALITY key: the fixture keys
 // used elsewhere in this suite are not length-valid, and the core refuses those
 // before it ever looks at spiderX.
@@ -287,6 +501,36 @@ func TestBatchSurvivesThePoisonedNode(t *testing.T) {
 				"sid": "0123abcd", "spx": "/%",
 			})
 		require.Error(t, render.ValidateOutbound(spxNode, transportKnobs()), "the guard refuses it")
+		rc, out = runXrayTestConfig(t, bin, []any{ssOut})
+		assert.Zero(t, rc, "the batch without it boots: %s", out)
+	})
+
+	t.Run("reality public key", func(t *testing.T) {
+		// Real corpus value: a truncated placeholder pasted as the key.
+		poisoned := poison(realityOut, func(out map[string]any) {
+			out["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)["publicKey"] = "MrRk..."
+		})
+		rc, out := runXrayTestConfig(t, bin, []any{poisoned, ssOut})
+		assert.NotZero(t, rc, "the defect: one malformed key kills the whole batch")
+		assert.Contains(t, out, `invalid "password"`, "the core's own refusal text")
+
+		require.Error(t, render.ValidateOutbound(realityNode("MrRk...", "0123abcd"), transportKnobs()),
+			"the guard refuses the node the core cannot boot")
+		rc, out = runXrayTestConfig(t, bin, []any{ssOut})
+		assert.Zero(t, rc, "the batch without it boots: %s", out)
+	})
+
+	t.Run("reality shortId", func(t *testing.T) {
+		// Real corpus value: the remark was pasted into shortId.
+		poisoned := poison(realityOut, func(out map[string]any) {
+			out["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)["shortId"] = "aa9884f2982b7d3c@freenettir"
+		})
+		rc, out := runXrayTestConfig(t, bin, []any{poisoned, ssOut})
+		assert.NotZero(t, rc, "the defect: one malformed shortId kills the whole batch")
+		assert.Contains(t, out, `"shortId"`, "the core's own refusal text")
+
+		require.Error(t, render.ValidateOutbound(realityNode(e2eGoodRealityPBK, "aa9884f2982b7d3c@freenettir"), transportKnobs()),
+			"the guard refuses the node the core cannot boot")
 		rc, out = runXrayTestConfig(t, bin, []any{ssOut})
 		assert.Zero(t, rc, "the batch without it boots: %s", out)
 	})

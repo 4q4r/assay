@@ -46,6 +46,21 @@ func refusalFixtures() []refusalFixture {
 			render.RefusalRealityKey,
 		},
 		{
+			// Real corpus value: a truncated placeholder pasted as the key.
+			"reality public key the core cannot decode", "vless", "n.example.com",
+			map[string]string{"type": "tcp", "security": "reality", "sni": "donor.example", "pbk": "MrRk...", "sid": "b1"},
+			render.RefusalRealityPublicKey,
+		},
+		{
+			// Real corpus value: the remark was pasted into shortId.
+			"reality shortId the core refuses", "vless", "n.example.com",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example", "pbk": validatePBK,
+				"sid": "aa9884f2982b7d3c@freenettir",
+			},
+			render.RefusalRealityShortID,
+		},
+		{
 			"removed transport type=http", "vless", "n.example.com",
 			map[string]string{"type": "http", "path": "/p", "security": "tls"},
 			render.RefusalTransportType,
