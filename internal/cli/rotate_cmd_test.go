@@ -146,7 +146,7 @@ func runRotate(t *testing.T, cfgPath string, args ...string) (string, error) {
 }
 
 // rotateStatusReply is the fake live status object: the documented snake_case
-// shape with one binding and non-zero mimicry counters.
+// shape with one binding and a non-zero request counter.
 func rotateStatusReply() string {
 	return `{"readiness":"ready",` +
 		`"listener":{"enabled":true,"bind":"127.0.0.1","port":8080},` +
@@ -155,8 +155,7 @@ func rotateStatusReply() string {
 		`"sessions":{"active":1,"opaque":0},` +
 		`"slots":[{"index":0,"tag":"de-01","key":"de-01|vless|a.example.com:443"}],` +
 		`"rotation_epoch":4,"gates":[],"next_return":null,` +
-		`"policies":["cool30"],"counters":{"requests":3},` +
-		`"mimicry":{"internal_capture":1,"internal_profile":2}}`
+		`"policies":["cool30"],"counters":{"requests":3}}`
 }
 
 // TestRotateNowCommand pins `rotate now`: one control round trip, the printed

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry"
 )
 
 // Control-surface contract (§12.2): one newline-terminated JSON object per
@@ -361,7 +360,7 @@ func (c *ControlServer) closeFlows(reason string) {
 }
 
 // Status shapes. Field names are documented in the task report; the object
-// never carries the token, slot passwords, captures or probe headers.
+// never carries the token, slot passwords or probe headers.
 type controlStatus struct {
 	Readiness     string                `json:"readiness"`
 	Listener      controlListenerStatus `json:"listener"`
@@ -374,7 +373,6 @@ type controlStatus struct {
 	NextReturn    *time.Time            `json:"next_return"`
 	Policies      []string              `json:"policies"`
 	Counters      controlCounterStatus  `json:"counters"`
-	Mimicry       controlMimicryStatus  `json:"mimicry"`
 }
 
 type controlListenerStatus struct {
@@ -422,21 +420,14 @@ type controlCounterStatus struct {
 	GateHits         uint64 `json:"gate_hits"`
 }
 
-type controlMimicryStatus struct {
-	InternalCapture uint64 `json:"internal_capture"`
-	InternalProfile uint64 `json:"internal_profile"`
-}
-
 // status assembles the live object from engine accessors and the session
 // registry; every value is a copy and secret-free.
 func (c *ControlServer) status() controlStatus {
 	var engine *Engine
 	var sessions *sessionRegistry
-	var shim mimicry.Shim
 	if c.server != nil {
 		engine = c.server.engine
 		sessions = c.server.sessions
-		shim = c.server.mimicry
 	}
 	status := controlStatus{
 		Readiness: controlReadyState,
@@ -495,13 +486,6 @@ func (c *ControlServer) status() controlStatus {
 	if sessions != nil {
 		active, opaque := sessions.Counts()
 		status.Sessions = controlSessionStatus{Active: active, Opaque: opaque}
-	}
-	if shim != nil {
-		captures, profiles := shim.InternalReplayCounts()
-		status.Mimicry = controlMimicryStatus{
-			InternalCapture: captures,
-			InternalProfile: profiles,
-		}
 	}
 	return status
 }

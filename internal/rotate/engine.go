@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry"
 	"assay/internal/model"
 	"assay/internal/pool"
 )
@@ -78,23 +77,17 @@ type EngineConfig struct {
 	PoolReturn       string
 	TriggerReturns   map[string]string
 	ReturnPolicies   []config.ReturnPolicyConfig
-	// MimicryEnabled mirrors [rotate.mimicry].enabled: internal requests must
-	// use the shim's replay/profile ClientHello instead of Go's default (§15.7).
-	MimicryEnabled bool
 }
 
 // EngineDeps are the injected seams. A nil Clock or Random defaults to the
 // real implementation; a nil Core is a constructor error. ProbeDial connects
 // a probe/extract request to the rotation inbound (the wiring task supplies
-// it); Mimicry is the §15.7 internal-request ClientHello source and is
-// required whenever EngineConfig.MimicryEnabled is set; LogOut receives the
-// §6.5.8 key=value event lines.
+// it); LogOut receives the §6.5.8 key=value event lines.
 type EngineDeps struct {
 	Core      CoreAPI
 	Clock     Clock
 	Random    Random
 	ProbeDial func(ctx context.Context, slot *Slot) (net.Conn, error)
-	Mimicry   mimicry.Shim
 	LogOut    io.Writer
 }
 
@@ -158,7 +151,6 @@ type Engine struct {
 
 	dialProbe func(ctx context.Context, slot *Slot) (net.Conn, error)
 	probeDo   func(ctx context.Context, slot *Slot, request ProbeRequest) (ProbeResult, error)
-	mimicry   mimicry.Shim
 	logOut    io.Writer
 }
 
@@ -168,21 +160,7 @@ func validateEngineInputs(cfg *EngineConfig, deps EngineDeps) error {
 	if deps.Core == nil {
 		return errors.New("rotate: EngineDeps.Core is required")
 	}
-	if err := validateEngineConfig(cfg); err != nil {
-		return err
-	}
-	return validateMimicrySeam(*cfg, deps)
-}
-
-// validateMimicrySeam rejects an enabled mimicry configuration without the
-// shim: §15.7 requires internal requests to be shaped, and a missing seam would
-// silently fall back to Go's default ClientHello.
-func validateMimicrySeam(cfg EngineConfig, deps EngineDeps) error {
-	if cfg.MimicryEnabled && deps.Mimicry == nil {
-		return fmt.Errorf(
-			"rotate: %s=true requires EngineDeps.Mimicry for probe/extract requests", mimicry.KeyEnabled)
-	}
-	return nil
+	return validateEngineConfig(cfg)
 }
 
 // validateEngineConfig checks the constructor inputs and fills the default
@@ -305,7 +283,6 @@ func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
 		gates:      make(map[gateKey]time.Time),
 		persisted:  make(map[string]stateNode),
 		dialProbe:  deps.ProbeDial,
-		mimicry:    deps.Mimicry,
 		logOut:     logOut,
 	}
 	engine.scheduler = newScheduler(engine)

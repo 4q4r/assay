@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry"
 
 	"golang.org/x/net/http2"
 )
@@ -64,18 +63,7 @@ type interceptor struct {
 	ca          *CA
 	caErr       error
 	originRoots *x509.CertPool
-
-	// Mimicry counters (§15.5). The labelled family is only touched on the
-	// capture path, so the pool hot path is unaffected.
-	mimicryPassthrough  NamedCounters // mimicry_passthrough_total{reason}
-	mimicryUnknownDrops atomic.Uint64 // mimicry_unknown_ext_dropped_total
 }
-
-// MimicryPassthrough implements mimicry.Counters.
-func (i *interceptor) MimicryPassthrough(reason string) { i.mimicryPassthrough.Add(reason) }
-
-// MimicryUnknownExtensionDropped implements mimicry.Counters.
-func (i *interceptor) MimicryUnknownExtensionDropped() { i.mimicryUnknownDrops.Add(1) }
 
 // newInterceptor loads or creates the CA and records a failure instead of
 // panicking: a broken CA is answered loudly on every intercepted CONNECT.
@@ -181,12 +169,8 @@ type mitmSession struct {
 	// opaque before a 101 relay.
 	handle *sessionHandle
 
-	// replay is the immutable capture-bound replay state (§15.5); deadline is
-	// the absolute session cap (R71) and uaOnce keeps the UA consistency check
-	// to one event per session (§15.6.2).
-	replay   *sessionReplay
+	// deadline is the absolute session cap (R71).
 	deadline time.Time
-	uaOnce   sync.Once
 }
 
 func (m *mitmSession) acquire(ctx context.Context, s *Server) (*Slot, error) {
@@ -325,7 +309,7 @@ func (m *mitmSession) establish(
 	tunnel net.Conn,
 	captured []string,
 ) {
-	attempt, err := s.originAttemptFromTunnel(ctx, tunnel, hostport, captured, m.replay)
+	attempt, err := s.originAttemptFromTunnel(ctx, tunnel, hostport, captured)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -360,7 +344,7 @@ func (m *mitmSession) nextOrigin(
 	if err != nil {
 		return nil, err
 	}
-	return s.openOriginAttempt(ctx, slot, hostport, captured, m.replay)
+	return s.openOriginAttempt(ctx, slot, hostport, captured)
 }
 
 // handleIntercept terminates the client TLS leg, replays the captured ALPN
@@ -416,11 +400,11 @@ func (s *Server) handleIntercept(
 		return
 	}
 	// R70: bytes buffered past the CONNECT head are the ClientHello, not an
-	// error. The capture reads through the buffered reader and the same bytes
-	// are fed back to tls.Server verbatim.
-	tlsSource, proceed := s.captureHandoff(ctx, client, clientBR, tunnel, session, host, sessionStart)
-	if !proceed {
-		return
+	// error: they are served to tls.Server verbatim through the buffered
+	// reader.
+	tlsSource := client
+	if clientBR != nil {
+		tlsSource = &bufferedReaderConn{Conn: client, src: clientBR}
 	}
 	var offered []string
 	// The leaf follows the client's SNI, not the CONNECT host: a CONNECT to an
@@ -486,62 +470,6 @@ func (s *Server) leafForClient(host string, offered *[]string, hello *tls.Client
 	return s.mitm.leafFor(name)
 }
 
-// captureHandoff applies R70 and §15.5 step 0: it consumes the buffered
-// ClientHello, decides the replay action, and either relays a non-replayable
-// session byte-exactly (proceed=false) or hands tls.Server a connection that
-// replays the captured bytes (proceed=true).
-func (s *Server) captureHandoff(
-	ctx context.Context,
-	client net.Conn,
-	clientBR *bufio.Reader,
-	tunnel net.Conn,
-	session *mitmSession,
-	host string,
-	sessionStart time.Time,
-) (net.Conn, bool) {
-	tlsSource := client
-	if clientBR != nil {
-		tlsSource = &bufferedReaderConn{Conn: client, src: clientBR}
-	}
-	if s.mimicry == nil || !s.cfg.Mimicry.Enabled {
-		return tlsSource, true
-	}
-	capture, captureErr := s.mimicry.Capture(tlsSource)
-	if captureErr != nil {
-		s.logf("event=mimicry_capture_failed host=%s err=%v\n", host, captureErr)
-		// The CONNECT 200 has already been sent to the client, so no HTTP
-		// status is possible any more: closing the tunnel makes the client
-		// observe an EOF (or a TLS read failure) instead of a silent hang or a
-		// downgraded connection. This is the designed outcome, not a missing
-		// error path.
-		_ = tunnel.Close()
-		return nil, false
-	}
-	action, _ := mimicry.Decide(capture, s.cfg.Mimicry.OnReplayFailure,
-		s.cfg.Mimicry.Profile != "")
-	session.replay = &sessionReplay{
-		shim:       s.mimicry,
-		capture:    capture,
-		action:     action,
-		policy:     s.cfg.Mimicry.OnReplayFailure,
-		profileSet: s.cfg.Mimicry.Profile != "",
-	}
-	if action == mimicry.ActionPassthrough {
-		// Byte-exact P0 fallback (§15.5 step 0): nothing beyond 200 has been
-		// sent to the client, so relaying the captured bytes into the open
-		// tunnel is exact rather than a downgrade.
-		s.logf("event=mimicry_passthrough reason=%s host=%s\n", capture.Verdict, host)
-		if s.mitm != nil {
-			s.mitm.MimicryPassthrough(capture.Verdict)
-		}
-		s.relayMimicryPassthrough(ctx, client, clientBR, capture, tunnel, sessionStart)
-		return nil, false
-	}
-	// Replay/profile continue to the client handshake and fail at the origin
-	// seam where the answer is a classified 502.
-	return &prefixConn{Conn: tlsSource, prefix: capture.Raw}, true
-}
-
 // bufferedReaderConn serves bytes already buffered past the CONNECT head before
 // touching the socket (R70): a client that pipelines CONNECT and ClientHello
 // must not be dropped.
@@ -560,99 +488,6 @@ func (c *bufferedReaderConn) Read(p []byte) (int, error) {
 
 // NetConn exposes the tracked connection to the deadline unwrapper.
 func (c *bufferedReaderConn) NetConn() net.Conn { return c.Conn }
-
-// prefixConn replays the captured ClientHello into the TLS server and then
-// reads the remaining transported bytes. tls.Server sees exactly the wire
-// bytes the client sent.
-type prefixConn struct {
-	net.Conn
-
-	prefix []byte
-}
-
-func (c *prefixConn) Read(p []byte) (int, error) {
-	if len(c.prefix) > 0 {
-		read := copy(p, c.prefix)
-		c.prefix = c.prefix[read:]
-		return read, nil
-	}
-	return c.Conn.Read(p)
-}
-
-// NetConn exposes the tracked connection to the deadline unwrapper.
-func (c *prefixConn) NetConn() net.Conn { return c.Conn }
-
-// sessionReplay is the immutable capture-bound replay state of one intercepted
-// session (§15.5): the same spec serves every upstream connection, including
-// rotation retries.
-type sessionReplay struct {
-	shim       mimicry.Shim
-	capture    *mimicry.Capture
-	action     mimicry.Action
-	policy     string
-	profileSet bool
-}
-
-// originDecision re-validates the stored action at the origin seam. A
-// passthrough that reaches this point has already completed the client
-// handshake, so it degrades to fail with reason=late (§15.5 step 6).
-func (r *sessionReplay) originDecision() (mimicry.Action, error) {
-	switch r.action {
-	case mimicry.ActionReplay, mimicry.ActionProfile:
-		return r.action, nil
-	case mimicry.ActionPassthrough:
-		return mimicry.DecideAfterHandshake(r.capture, r.policy, r.profileSet)
-	case mimicry.ActionFail:
-		return mimicry.ActionFail, mimicry.FailError(r.capture, r.policy)
-	default:
-		return mimicry.ActionFail, mimicry.FailError(r.capture, r.policy)
-	}
-}
-
-// relayMimicryPassthrough relays a non-replayable session byte-exactly: the
-// captured ClientHello is written into the open tunnel, then both directions
-// stream untouched (P0, §15.5 step 0). The session cap and idle timeout still
-// apply through the shared meter.
-func (s *Server) relayMimicryPassthrough(
-	ctx context.Context,
-	client net.Conn,
-	clientBR *bufio.Reader,
-	capture *mimicry.Capture,
-	tunnel net.Conn,
-	sessionStart time.Time,
-) {
-	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
-	attachMeter(client, meter)
-	attachMeter(tunnel, meter)
-	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
-		meter.setHard(sessionStart.Add(maxAge))
-	}
-	if _, err := tunnel.Write(capture.Raw); err != nil {
-		_ = tunnel.Close()
-		return
-	}
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(tunnel, clientBR)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(client, tunnel)
-		done <- struct{}{}
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-	_ = tunnel.Close()
-	_ = client.Close()
-	timer := time.NewTimer(proxyUpgradeRelayGrace)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-	}
-}
 
 // mitmRequest is one intercepted request in a transport-neutral shape: the
 // ordered head is replayed on an h1.1 origin leg, the header map on an h2 leg.
@@ -848,20 +683,18 @@ func (b *mitmBody) h2Reader() (io.ReadCloser, int64) {
 
 // mitmAttempt is one origin exchange: an h1.1 message or an h2 stream.
 type mitmAttempt struct {
-	conn     net.Conn
-	br       *bufio.Reader
-	alpn     string
-	rawHead  []byte
-	head     *Head
-	status   int
-	header   http.Header
-	framing  bodyFraming
-	prefix   bodyPrefix
-	h2conn   *h2ClientConn
-	h2shaped mimicry.H2Conn
-	h2resp   *http.Response
-	start    time.Time
-	replay   *sessionReplay
+	conn    net.Conn
+	br      *bufio.Reader
+	alpn    string
+	rawHead []byte
+	head    *Head
+	status  int
+	header  http.Header
+	framing bodyFraming
+	prefix  bodyPrefix
+	h2conn  *h2ClientConn
+	h2resp  *http.Response
+	start   time.Time
 }
 
 // close releases the attempt's origin connection and any unread h2 stream.
@@ -871,9 +704,6 @@ func (a *mitmAttempt) close() {
 	}
 	if a.h2conn != nil {
 		_ = a.h2conn.Close()
-	}
-	if a.h2shaped != nil {
-		_ = a.h2shaped.Close()
 	}
 	if a.conn != nil {
 		_ = a.conn.Close()
@@ -902,19 +732,14 @@ func handshakeBudget(ctx context.Context, configured time.Duration) time.Duratio
 
 // originTLSDial performs the origin TLS client handshake over an already-open
 // in-rot tunnel with exactly the client's ALPN list in the client's order
-// (D21). Verification is always on. A replay session replaces only this
-// handshake and never falls back to Go's crypto/tls (§15.5).
+// (D21). Verification is always on.
 func (s *Server) originTLSDial(
 	ctx context.Context,
 	tunnel net.Conn,
 	target string,
 	alpn []string,
-	replay *sessionReplay,
 ) (net.Conn, string, error) {
 	budget := handshakeBudget(ctx, s.cfg.HandshakeTimeout.Duration)
-	if replay != nil {
-		return replayOriginTLSDial(ctx, tunnel, target, replay, budget)
-	}
 	if err := ctx.Err(); err != nil {
 		_ = tunnel.Close()
 		return nil, "", err
@@ -946,62 +771,14 @@ func (s *Server) originTLSDial(
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
 }
 
-// replayOriginTLSDial performs the captured ClientHello replay (§15.5 steps
-// 1-5) with verification always on and ALPN exactly as captured.
-func replayOriginTLSDial(
-	ctx context.Context,
-	tunnel net.Conn,
-	target string,
-	replay *sessionReplay,
-	handshakeTimeout time.Duration,
-) (net.Conn, string, error) {
-	action, decisionErr := replay.originDecision()
-	if decisionErr != nil {
-		_ = tunnel.Close()
-		return nil, "", decisionErr
-	}
-	if err := ctx.Err(); err != nil {
-		_ = tunnel.Close()
-		return nil, "", err
-	}
-	if action != mimicry.ActionReplay && action != mimicry.ActionProfile {
-		_ = tunnel.Close()
-		return nil, "", mimicry.FailError(replay.capture, replay.policy)
-	}
-	armHeadRead(tunnel, handshakeTimeout)
-	conn, err := replay.shim.ReplayDial(ctx, replay.capture, target, tunnel)
-	if err != nil {
-		return nil, "", err
-	}
-	rearmIdle(tunnel)
-	negotiated, ok := conn.(interface{ NegotiatedProtocol() string })
-	if !ok {
-		_ = conn.Close()
-		return nil, "", errors.New("rotate: replay connection does not expose ALPN")
-	}
-	protocol := negotiated.NegotiatedProtocol()
-	if replay.capture != nil {
-		// R68: an origin that selects a non-h2 protocol the client did not
-		// offer alone is a classified failure, never a silent h1.1.
-		if err = mimicry.CheckNegotiatedALPN(replay.capture.ALPN, protocol); err != nil {
-			_ = conn.Close()
-			return nil, "", err
-		}
-	} else if protocol != alpnH2 {
-		protocol = alpnHTTP11
-	}
-	return conn, protocol, nil
-}
-
 // originAttemptFromTunnel builds one attempt around a verified origin leg.
 func (s *Server) originAttemptFromTunnel(
 	ctx context.Context,
 	tunnel net.Conn,
 	hostport string,
 	captured []string,
-	replay *sessionReplay,
 ) (*mitmAttempt, error) {
-	conn, alpn, err := s.originTLSDial(ctx, tunnel, hostport, captured, replay)
+	conn, alpn, err := s.originTLSDial(ctx, tunnel, hostport, captured)
 	if err != nil {
 		return nil, err
 	}
@@ -1010,7 +787,7 @@ func (s *Server) originAttemptFromTunnel(
 	if deadline, ok := ctx.Deadline(); ok {
 		setSessionHard(conn, deadline)
 	}
-	return &mitmAttempt{conn: conn, alpn: alpn, start: s.clock.Now(), replay: replay}, nil
+	return &mitmAttempt{conn: conn, alpn: alpn, start: s.clock.Now()}, nil
 }
 
 // openOriginAttempt opens one fresh in-rot tunnel and verifies the origin leg
@@ -1020,7 +797,6 @@ func (s *Server) openOriginAttempt(
 	slot *Slot,
 	hostport string,
 	captured []string,
-	replay *sessionReplay,
 ) (*mitmAttempt, error) {
 	tunnel, tunnelBR, err := s.openTunnel(ctx, slot, hostport)
 	if err != nil {
@@ -1029,12 +805,11 @@ func (s *Server) openOriginAttempt(
 	// The origin leg is TLS over the raw connection: the CONNECT handshake is the
 	// last read through the buffered reader.
 	releaseUpstreamReader(tunnelBR)
-	return s.originAttemptFromTunnel(ctx, tunnel, hostport, captured, replay)
+	return s.originAttemptFromTunnel(ctx, tunnel, hostport, captured)
 }
 
 // exchangeMITM performs one request on an already-verified origin connection.
 func (s *Server) exchangeMITM(
-	ctx context.Context,
 	attempt *mitmAttempt,
 	hostport string,
 	request *mitmRequest,
@@ -1043,7 +818,7 @@ func (s *Server) exchangeMITM(
 ) error {
 	attempt.start = s.clock.Now()
 	if attempt.alpn == alpnH2 {
-		return s.exchangeMITMH2Origin(ctx, attempt, hostport, request, body)
+		return s.exchangeMITMH2Origin(attempt, hostport, request, body)
 	}
 	attempt.alpn = alpnHTTP11
 	if err := writeHead(attempt.conn, request.h1Head()); err != nil {
@@ -1057,15 +832,11 @@ func (s *Server) exchangeMITM(
 }
 
 func (s *Server) exchangeMITMH2Origin(
-	ctx context.Context,
 	attempt *mitmAttempt,
 	hostport string,
 	request *mitmRequest,
 	body *mitmBody,
 ) error {
-	if s.mimicryH2Enabled() && attempt.replay != nil {
-		return s.exchangeMITMH2Shaped(ctx, attempt, hostport, request, body)
-	}
 	outgoing, err := request.h2Request(hostport)
 	if err != nil {
 		return err
@@ -1091,80 +862,6 @@ func (s *Server) exchangeMITMH2Origin(
 	attempt.h2resp = response
 	attempt.status = response.StatusCode
 	attempt.header = response.Header.Clone()
-	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit(bodyFraming{mode: framingNone}))
-	if err != nil {
-		return err
-	}
-	attempt.prefix = bodyPrefix{facts: prefix, raw: prefix, complete: complete}
-	return nil
-}
-
-// mimicryH2Enabled reports whether the D21 shape is active: h2 is negotiated in
-// MITM regardless, but only an enabled mimicry session with h2 shaping uses the
-// capture-shaped client; otherwise the baseline Task 8 leg runs.
-func (s *Server) mimicryH2Enabled() bool {
-	return s.mimicry != nil && s.cfg.Mimicry.Enabled && s.cfg.Mimicry.H2
-}
-
-// exchangeMITMH2Shaped performs one request on the capture-shaped h2 client
-// built over x/net/http2.Framer + hpack (§15.4.1). It never uses
-// http2.Transport and never downgrades.
-func (s *Server) exchangeMITMH2Shaped(
-	ctx context.Context,
-	attempt *mitmAttempt,
-	hostport string,
-	request *mitmRequest,
-	body *mitmBody,
-) error {
-	client, err := attempt.replay.shim.H2Client(attempt.replay.capture)
-	if err != nil {
-		return err
-	}
-	shaped, err := client.Connect(attempt.conn)
-	if err != nil {
-		return err
-	}
-	attempt.h2shaped = shaped
-	authority := request.host
-	if authority == "" {
-		authority = hostport
-	}
-	shapedRequest := &mimicry.H2Request{
-		Method:        request.method,
-		Scheme:        schemeHTTPS,
-		Authority:     authority,
-		Path:          request.target,
-		ContentLength: -1,
-	}
-	for _, field := range request.fields {
-		if strings.EqualFold(field.Name, "Host") {
-			continue
-		}
-		shapedRequest.Headers = append(shapedRequest.Headers,
-			mimicry.H2Header{Name: field.Name, Value: field.Value})
-	}
-	reader, length := body.h2Reader()
-	if reader != http.NoBody {
-		shapedRequest.Body = reader
-		shapedRequest.ContentLength = length
-	}
-	response, err := shaped.RoundTrip(ctx, shapedRequest)
-	if err != nil {
-		return err
-	}
-	attempt.h2resp = &http.Response{
-		StatusCode:    response.Status,
-		Header:        response.Headers.Clone(),
-		Body:          response.Body,
-		ContentLength: -1,
-	}
-	if encoded := response.Headers.Get("Content-Length"); encoded != "" {
-		if parsed, parseErr := strconv.ParseInt(encoded, 10, 64); parseErr == nil {
-			attempt.h2resp.ContentLength = parsed
-		}
-	}
-	attempt.status = response.Status
-	attempt.header = response.Headers.Clone()
 	prefix, complete, err := readMITMPrefix(response.Body, s.inspectLimit(bodyFraming{mode: framingNone}))
 	if err != nil {
 		return err
@@ -1265,34 +962,6 @@ func (s *Server) mitmFacts(attempt *mitmAttempt, sessionStart time.Time, request
 	}
 }
 
-// checkUAMismatch logs event=mimicry_ua_mismatch at most once per session when
-// the first request's User-Agent claims a family other than the captured one.
-// It never changes the replay, the profile, or the shape (§15.6.2).
-func (s *Server) checkUAMismatch(session *mitmSession, hostport, userAgent string) {
-	if session == nil || session.replay == nil || session.replay.capture == nil {
-		return
-	}
-	capture := session.replay.capture
-	claimed, mismatch := mimicry.UAMismatch(capture, userAgent)
-	if !mismatch {
-		return
-	}
-	session.uaOnce.Do(func() {
-		s.logf("event=mimicry_ua_mismatch host=%s captured=%s ua=%s\n",
-			logHost(hostport), capture.FamilyName(), claimed)
-	})
-}
-
-// headerFieldValue returns the first field with the given name, ignoring case.
-func headerFieldValue(fields []HeaderField, name string) string {
-	for _, field := range fields {
-		if strings.EqualFold(field.Name, name) {
-			return field.Value
-		}
-	}
-	return ""
-}
-
 // serveMITMH1 runs the ordered HTTP/1.1 loop inside the intercepted session.
 func (s *Server) serveMITMH1(
 	ctx context.Context,
@@ -1313,7 +982,6 @@ func (s *Server) serveMITMH1(
 			s.writeMITMStatus(client, http.StatusBadRequest, "malformed request line\n")
 			return
 		}
-		s.checkUAMismatch(session, hostport, headerFieldValue(head.Fields, "User-Agent"))
 		framing, err := requestFraming(head)
 		if err != nil {
 			s.writeMITMStatus(client, http.StatusBadRequest, "invalid request framing\n")
@@ -1355,7 +1023,7 @@ func (s *Server) serveMITMH1Request(
 			s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
 			return false
 		}
-		if err = s.exchangeMITM(ctx, attempt, hostport, request, body, client); err != nil {
+		if err = s.exchangeMITM(attempt, hostport, request, body, client); err != nil {
 			attempt.close()
 			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
 			s.writeMITMStatus(client, mitmOriginStatus(err), mitmOriginBody(err))
@@ -1417,7 +1085,7 @@ func (s *Server) h1OriginAttempt(
 	captured []string,
 ) (*mitmAttempt, error) {
 	if opened != nil {
-		return s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured, session.replay)
+		return s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured)
 	}
 	return session.nextOrigin(ctx, s, hostport, captured)
 }
@@ -1644,14 +1312,13 @@ func (s *Server) handleMITMH2Stream(
 	}
 	_ = request.Body.Close()
 	intercepted := mitmRequestFromHTTP(request)
-	s.checkUAMismatch(session, hostport, request.Header.Get("User-Agent"))
 	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
 	retries := 0
 	var opened *establishedTunnel
 	for {
 		var attempt *mitmAttempt
 		if opened != nil {
-			attempt, err = s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured, session.replay)
+			attempt, err = s.originAttemptFromTunnel(ctx, opened.conn, hostport, captured)
 		} else {
 			attempt, err = session.nextOrigin(ctx, s, hostport, captured)
 		}
@@ -1660,7 +1327,7 @@ func (s *Server) handleMITMH2Stream(
 			w.WriteHeader(mitmOriginStatus(err))
 			return
 		}
-		if err = s.exchangeMITM(ctx, attempt, hostport, intercepted, body, nil); err != nil {
+		if err = s.exchangeMITM(attempt, hostport, intercepted, body, nil); err != nil {
 			attempt.close()
 			s.logf("event=intercept_origin_failed host=%s err=%v\n", logHost(hostport), err)
 			w.WriteHeader(mitmOriginStatus(err))

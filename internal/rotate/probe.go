@@ -2,7 +2,6 @@ package rotate
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -21,12 +20,11 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry"
 )
 
 // Bounded probe/extract request defaults (§6.5.4).
 // schemeHTTP and schemeHTTPS name the two probe transport paths; the ordered
-// writer and the h2 pseudo-header scheme share them.
+// writer shares them.
 const (
 	schemeHTTP  = "http"
 	schemeHTTPS = "https"
@@ -310,13 +308,11 @@ func (e *Engine) probeHTTPS(
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	origin, capture, err := e.probeOriginTLS(ctx, tunnel, hostport)
+	origin, err := e.probeOriginTLS(ctx, tunnel, hostport)
 	if err != nil {
 		return ProbeResult{}, err
 	}
 	switch protocol := probeNegotiatedProtocol(origin); protocol {
-	case alpnH2:
-		return e.probeHTTPSH2(ctx, origin, capture, target, request, start)
 	case "", alpnHTTP11:
 	default:
 		// The ordered h1.1 writer only speaks http/1.1; any other selection is
@@ -366,24 +362,14 @@ func probeReadConnect(conn net.Conn, hostport string) (net.Conn, error) {
 	return &bufferedReaderConn{Conn: conn, src: reader}, nil
 }
 
-// probeOriginTLS performs the origin handshake for an internal request (§15.7).
-// With the mimicry shim enabled the ClientHello is a recent capture for the
-// same host or the configured profile — never Go's default; without it the
-// probe uses Go's verified handshake with the system roots and offers http/1.1
-// only, because no shaped h2 client exists on that path.
+// probeOriginTLS performs the origin handshake for an internal request (§15.7):
+// Go's verified handshake with the system roots, offering http/1.1 only.
 func (e *Engine) probeOriginTLS(
 	ctx context.Context, tunnel net.Conn, hostport string,
-) (net.Conn, *mimicry.Capture, error) {
+) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(hostport)
 	if err != nil {
-		return nil, nil, fmt.Errorf("rotate: probe target %q: %w", hostport, err)
-	}
-	if e.mimicry != nil && e.cfg.MimicryEnabled {
-		origin, capture, dialErr := e.mimicry.InternalReplayDial(ctx, hostport, tunnel)
-		if dialErr != nil {
-			return nil, nil, fmt.Errorf("rotate: probe internal replay: %w", dialErr)
-		}
-		return origin, capture, nil
+		return nil, fmt.Errorf("rotate: probe target %q: %w", hostport, err)
 	}
 	config := &tls.Config{
 		ServerName: host,
@@ -392,75 +378,18 @@ func (e *Engine) probeOriginTLS(
 	}
 	origin := tls.Client(tunnel, config)
 	if err := origin.HandshakeContext(ctx); err != nil {
-		return nil, nil, fmt.Errorf("rotate: probe origin handshake: %w", err)
+		return nil, fmt.Errorf("rotate: probe origin handshake: %w", err)
 	}
-	return origin, nil, nil
+	return origin, nil
 }
 
-// probeNegotiatedProtocol returns the ALPN the origin selected. The replay shim
-// exposes it through NegotiatedProtocol; crypto/tls through ConnectionState.
+// probeNegotiatedProtocol returns the ALPN the origin selected, as exposed by
+// crypto/tls through ConnectionState.
 func probeNegotiatedProtocol(conn net.Conn) string {
-	if negotiated, ok := conn.(interface{ NegotiatedProtocol() string }); ok {
-		return negotiated.NegotiatedProtocol()
-	}
 	if tlsConn, ok := conn.(*tls.Conn); ok {
 		return tlsConn.ConnectionState().NegotiatedProtocol
 	}
 	return ""
-}
-
-// probeHTTPSH2 issues one request on the capture-shaped h2 client (§15.4.1).
-// The capture handed back by InternalReplayDial keeps the h2 shape in the same
-// family as the replayed ClientHello; a nil capture is the profile fallback.
-func (e *Engine) probeHTTPSH2(
-	ctx context.Context, origin net.Conn, capture *mimicry.Capture,
-	target *url.URL, request ProbeRequest, start time.Time,
-) (ProbeResult, error) {
-	if e.mimicry == nil {
-		return ProbeResult{}, errors.New("rotate: probe origin selected h2 without a mimicry client")
-	}
-	client, err := e.mimicry.H2Client(capture)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("rotate: probe h2 client: %w", err)
-	}
-	shaped, err := client.Connect(origin)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("rotate: probe h2 connect: %w", err)
-	}
-	defer func() { _ = shaped.Close() }()
-	shapedRequest := &mimicry.H2Request{
-		Method:        request.Method,
-		Scheme:        schemeHTTPS,
-		Authority:     target.Host,
-		Path:          target.RequestURI(),
-		ContentLength: -1,
-	}
-	for _, field := range probeConfiguredFields(request) {
-		shapedRequest.Headers = append(shapedRequest.Headers,
-			mimicry.H2Header{Name: field.Name, Value: field.Value})
-	}
-	if len(request.Body) > 0 {
-		shapedRequest.Body = bytes.NewReader(request.Body)
-		shapedRequest.ContentLength = int64(len(request.Body))
-	}
-	response, err := shaped.RoundTrip(ctx, shapedRequest)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("rotate: probe h2 round trip: %w", err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	ttfb := e.clock.Now().Sub(start)
-	body, err := readBoundedBody(response.Body, request.MaxResponseBody)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("rotate: probe body: %w", err)
-	}
-	headers := response.Headers.Clone()
-	return ProbeResult{
-		Status:     response.Status,
-		Headers:    headers,
-		Cookies:    (&http.Response{Header: headers}).Cookies(),
-		BodyPrefix: body,
-		TTFB:       ttfb,
-	}, nil
 }
 
 // readProbeResponse reads one bounded h1.1 response from the origin leg.

@@ -31,7 +31,6 @@ import (
 
 	"assay/internal/config"
 	"assay/internal/hotapply"
-	"assay/internal/mimicry"
 	"assay/internal/pool"
 	"assay/internal/quic"
 	"assay/internal/rotate"
@@ -245,18 +244,6 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 		}
 	}
 	engineDeps := rotate.EngineDeps{Core: core, LogOut: s.logWriter(), ProbeDial: s.probeDialer()}
-	if cfg.Rotate.Mimicry.Enabled {
-		engineDeps.Mimicry = mimicry.NewWithOptions(mimicry.Options{
-			Enabled:         true,
-			Profile:         cfg.Rotate.Mimicry.Profile,
-			H2:              cfg.Rotate.Mimicry.H2,
-			OnReplayFailure: cfg.Rotate.Mimicry.OnReplayFailure,
-			BluntMimicry:    cfg.Rotate.Mimicry.BluntMimicry,
-			Logf: func(format string, args ...any) {
-				outf(s.logWriter(), format, args...)
-			},
-		})
-	}
 	engine, err := rotate.New(rotate.EngineConfig{
 		Slots:            cfg.Rotate.Slots,
 		MaxConns:         cfg.Rotate.MaxConns,
@@ -270,7 +257,6 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 		PoolReturn:       cfg.Rotate.Pool.Return,
 		TriggerReturns:   triggerReturns,
 		ReturnPolicies:   cfg.Rotate.ReturnPolicies,
-		MimicryEnabled:   cfg.Rotate.Mimicry.Enabled,
 	}, engineDeps)
 	if err != nil {
 		return nil, fmt.Errorf("rotate: engine: %w", err)
