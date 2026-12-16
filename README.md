@@ -184,6 +184,7 @@ Each wave logs its stages fetch → parse → filter → probe → stats → pru
 
 ```bash
 assay status                        # install state, config provenance, source verdicts
+assay status --control              # dial [probe].tcp_control once: outcome, latency, LAN-band verdict
 assay list                          # pool inventory by country: nodes, alive, median RTT
 assay list --cities --all           # + city sub-rows and the cold base section
 assay check nyaa.si --top 10        # rank the pool by how well each location serves a site
@@ -204,7 +205,7 @@ assay check nyaa.si --top 10        # rank the pool by how well each location se
 | `assay activate` | `-test` gate → backup → atomic replace of `live.json` → core-manager restart → health |
 | `assay apply` | Hot-apply a routing-only delta to the RUNNING core via its API inbound (no restart); `--dry-run` classifies first; loud fallback to the full activate path on any API failure |
 | `assay maintain` | One full maintenance wave end to end (stats poll + prune included) |
-| `assay status` | Install state, config resolution, source-quality dashboard, own-core state |
+| `assay status` | Install state, config resolution, source-quality dashboard, own-core state; `--control` dials the configured control endpoints once (outcome, latency, LAN-band verdict; read-only) |
 | `assay install` | Canonical user deploy: binary + scheduler service + default config (per-OS scheduler — see Cross-platform) |
 | `assay uninstall` | Disable and remove the daemon unit; user data kept unless `--purge` |
 | `assay check` | Site-to-location ranking through the alive pool (default cap 60 nodes; temp xray instances) |

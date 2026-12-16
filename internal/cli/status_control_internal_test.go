@@ -117,6 +117,26 @@ func TestStatusControlReportsLANBandRefusal(t *testing.T) {
 	assert.Contains(t, text, "control verdict: LAN-BAND REFUSAL")
 }
 
+// TestStatusControlAbortedContextPrintsNoZeroRow pins that a control dial
+// aborted by a canceled parent context yields no sample, so no zero-value
+// "control  →  in 0.000ms" row is ever printed.
+func TestStatusControlAbortedContextPrintsNoZeroRow(t *testing.T) {
+	cfgPath, _ := writeControlStatusConfig(t,
+		"tcp_control = [\"192.0.2.1:443\", \"192.0.2.2:443\"]")
+	stubStatusControlDial(t, func(
+		ctx context.Context, endpoints []string, timeout, ceiling time.Duration,
+	) []probe.ControlSample {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return probe.ControlOnce(canceled, endpoints, timeout, ceiling)
+	})
+	text, err := runStatusControl(t, cfgPath, false)
+	require.NoError(t, err)
+	assert.Contains(t, text, "dialing 2 endpoint(s) once")
+	assert.NotContains(t, text, "control  →", "no zero-value sample row is printed")
+	assert.NotContains(t, text, "0.000ms")
+}
+
 // TestStatusControlDisabledGuardNeverDials pins the disable path: an explicit
 // empty tcp_control list reports disabled and makes no dial at all.
 func TestStatusControlDisabledGuardNeverDials(t *testing.T) {

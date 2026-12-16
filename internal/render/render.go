@@ -1607,7 +1607,7 @@ func buildRealitySettings(
 	if !realityPublicKeyAccepted(p["pbk"]) {
 		return nil, refuse(RefusalRealityPublicKey,
 			"render: reality public key %s is not one the core accepts — it must be an unpadded base64url "+
-				"encoding of exactly 32 bytes; the core fails the whole config with \"invalid \"password\"\" "+
+				"encoding of exactly 32 bytes; the core fails the whole config with 'invalid \"password\"' "+
 				"and the probe batch dies with it — refusing the link (L9)", quoteValue(p["pbk"]))
 	}
 	consumed.mark("pbk")
@@ -1618,7 +1618,7 @@ func buildRealitySettings(
 		if !realityShortIDAccepted(v) {
 			return nil, refuse(RefusalRealityShortID,
 				"render: reality shortId %s is not one the core accepts — it must be at most 16 hex characters "+
-					"(8 bytes); the core fails with \"too long \"shortId\"\" or \"invalid \"shortId\"\" and "+
+					"(8 bytes); the core fails with 'too long \"shortId\"' or 'invalid \"shortId\"' and "+
 					"the whole probe batch dies with it — refusing the link (L9)", quoteValue(v))
 		}
 		consumed.mark("sid")
