@@ -69,7 +69,7 @@ func benchTLSConfig(b *testing.B) *tls.Config {
 // datagrams. No HTTP/3, no CONNECT-UDP, no assay package code.
 func startBareQUICPair(b *testing.B) (*quicgo.Conn, *quicgo.Conn) {
 	b.Helper()
-	listener, err := quicgo.ListenAddr("127.0.0.1:0", benchTLSConfig(b), &quicgo.Config{EnableDatagrams: true})
+	listener, err := quicgo.ListenAddr("127.0.0.1:0", benchTLSConfig(b), testQUICConfig(true))
 	if err != nil {
 		b.Fatalf("bare quic listen: %v", err)
 	}
@@ -89,7 +89,7 @@ func startBareQUICPair(b *testing.B) (*quicgo.Conn, *quicgo.Conn) {
 	client, dialErr := quicgo.DialAddr(dialCtx, listener.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true, // throwaway loopback certificate
 		NextProtos:         []string{benchEchoALPN},
-	}, &quicgo.Config{EnableDatagrams: true})
+	}, testQUICConfig(true))
 	if dialErr != nil {
 		stopAccept()
 		_ = listener.Close()
