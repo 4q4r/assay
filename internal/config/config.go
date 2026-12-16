@@ -211,6 +211,30 @@ type ProbeConfig struct {
 	// must parse as min-max with 1 <= min <= max <= 65535; values carry no
 	// range recommendation (the owner's no-floor/ceiling ruling).
 	InstancePortBand string `toml:"instance_port_band"`
+	// TCPControl is the control-dial endpoint list (host:port) the daemon's
+	// wave-independent control sampler dials every tcp_control_interval.
+	// Absent (nil) → the default ["1.1.1.1:443", "8.8.8.8:443"]; an
+	// explicit empty list `tcp_control = []` DISABLES the control guard
+	// entirely, restoring plain ruling «А» semantics (every pre-filter
+	// refusal is a failed verdict again). Non-nil empty vs nil is
+	// distinguished by the TOML decoder, so the disable path needs no
+	// extra flag.
+	TCPControl []string `toml:"tcp_control"`
+	// TCPControlInterval is the sampler cadence: every interval each
+	// control endpoint gets one dial. 0 = unset → DefaultProbeControlInterval.
+	// Negative values are structurally invalid.
+	TCPControlInterval Duration `toml:"tcp_control_interval"`
+	// TCPControlTimeout bounds ONE control dial (DNS resolution included).
+	// 0 = unset → DefaultProbeControlTimeout. Negative values are
+	// structurally invalid.
+	TCPControlTimeout Duration `toml:"tcp_control_timeout"`
+	// TCPControlLANCeiling is the inclusive latency ceiling of a LAN-band
+	// refusal: a refused control dial with latency <= ceiling is treated as
+	// LAN-side rejection (the Q7 measured bands: local RST ~0.14 ms,
+	// gateway RST ~1.7 ms, observed refusal ~2.3-2.5 ms, WAN RTT 49-61 ms).
+	// 0 = unset → DefaultProbeControlLANCeiling. Negative values are
+	// structurally invalid.
+	TCPControlLANCeiling Duration `toml:"tcp_control_lan_ceiling"`
 }
 
 // TCPPrefilterEnabled resolves the tri-state knob: nil (absent) = true — the
@@ -219,6 +243,43 @@ type ProbeConfig struct {
 // loaded configs and hand-built configs agree.
 func (p ProbeConfig) TCPPrefilterEnabled() bool {
 	return p.TCPPrefilter == nil || *p.TCPPrefilter
+}
+
+// ControlEndpoints resolves the control-dial endpoint list. nil (absent —
+// also a hand-built zero struct) returns the default list; a non-nil empty
+// list stays empty and disables the guard entirely.
+func (p ProbeConfig) ControlEndpoints() []string {
+	if p.TCPControl == nil {
+		return DefaultProbeControlEndpoints()
+	}
+	return slices.Clone(p.TCPControl)
+}
+
+// ControlInterval resolves the control sampler cadence (0 = unset → the
+// default; Load already materializes it).
+func (p ProbeConfig) ControlInterval() time.Duration {
+	if p.TCPControlInterval.Duration <= 0 {
+		return DefaultProbeControlInterval
+	}
+	return p.TCPControlInterval.Duration
+}
+
+// ControlTimeout resolves the per-dial control timeout (0 = unset → the
+// default; Load already materializes it).
+func (p ProbeConfig) ControlTimeout() time.Duration {
+	if p.TCPControlTimeout.Duration <= 0 {
+		return DefaultProbeControlTimeout
+	}
+	return p.TCPControlTimeout.Duration
+}
+
+// ControlLANCeiling resolves the inclusive LAN-band refusal ceiling (0 =
+// unset → the default; Load already materializes it).
+func (p ProbeConfig) ControlLANCeiling() time.Duration {
+	if p.TCPControlLANCeiling.Duration <= 0 {
+		return DefaultProbeControlLANCeiling
+	}
+	return p.TCPControlLANCeiling.Duration
 }
 
 // IsSpeedtest resolves the speedtest default: OFF unless explicitly enabled
@@ -596,6 +657,17 @@ const (
 	// DefaultProbePrefilterTimeout bounds ONE pre-filter TCP dial, DNS
 	// resolution included (0 in config → this default).
 	DefaultProbePrefilterTimeout = time.Second
+	// DefaultProbeControlInterval is the [probe].tcp_control_interval
+	// default: each control endpoint is dialed every 2s by the daemon's
+	// wave-independent control sampler.
+	DefaultProbeControlInterval = 2 * time.Second
+	// DefaultProbeControlTimeout bounds ONE control dial (DNS included).
+	DefaultProbeControlTimeout = time.Second
+	// DefaultProbeControlLANCeiling is the inclusive LAN-band refusal
+	// ceiling: refused control dials at or below 10 ms are LAN-side (Q7
+	// measured bands: local RST p50 0.135 ms, gateway RST p50 1.708 ms,
+	// observed refusal p50 2.27-2.54 ms, WAN RTT 49-61 ms).
+	DefaultProbeControlLANCeiling = 10 * time.Millisecond
 	// DefaultProbeInstancePortBand is the temp-instance scan band the probe
 	// stage draws its socks inbound ports from ([probe].instance_port_band
 	// default, verbatim — the production 18xxx scan is unchanged). The knob
@@ -1513,6 +1585,34 @@ func applyProbeDefaults(p *ProbeConfig) {
 		v := true
 		p.TCPPrefilter = &v
 	}
+	applyProbeControlDefaults(p)
+}
+
+// applyProbeControlDefaults materializes the [probe].tcp_control* defaults
+// (extracted to keep applyProbeDefaults under the cyclop limit). TCPControl:
+// absent (nil) materializes the default endpoint list; an explicit
+// `tcp_control = []` decodes as a non-nil empty slice and survives defaults —
+// the documented disable path (nil vs empty is the tri-state, no extra flag).
+func applyProbeControlDefaults(p *ProbeConfig) {
+	if p.TCPControl == nil {
+		p.TCPControl = DefaultProbeControlEndpoints()
+	}
+	if p.TCPControlInterval.Duration == 0 {
+		p.TCPControlInterval.Duration = DefaultProbeControlInterval
+	}
+	if p.TCPControlTimeout.Duration == 0 {
+		p.TCPControlTimeout.Duration = DefaultProbeControlTimeout
+	}
+	if p.TCPControlLANCeiling.Duration == 0 {
+		p.TCPControlLANCeiling.Duration = DefaultProbeControlLANCeiling
+	}
+}
+
+// DefaultProbeControlEndpoints is the default [probe].tcp_control endpoint
+// list (host:port). A fresh slice per call so callers cannot mutate the
+// default.
+func DefaultProbeControlEndpoints() []string {
+	return []string{"1.1.1.1:443", "8.8.8.8:443"}
 }
 
 // applyProbeBandDefault materializes the [probe].instance_port_band default
@@ -1770,7 +1870,37 @@ func validateProbe(p ProbeConfig) error {
 	if err := validateNonNegative("probe.tcp_prefilter_timeout", p.TCPPrefilterTimeout.Duration); err != nil {
 		return err
 	}
+	if err := validateProbeControl(p); err != nil {
+		return err
+	}
 	return validateProbePortBand(p)
+}
+
+// validateProbeControl checks the [probe].tcp_control* surface: sign checks
+// on the three duration knobs (0 = unset → default) and a structural
+// host:port check on every explicit endpoint (the empty list is valid — it
+// disables the guard).
+func validateProbeControl(p ProbeConfig) error {
+	if err := validateNonNegative("probe.tcp_control_interval", p.TCPControlInterval.Duration); err != nil {
+		return err
+	}
+	if err := validateNonNegative("probe.tcp_control_timeout", p.TCPControlTimeout.Duration); err != nil {
+		return err
+	}
+	if err := validateNonNegative("probe.tcp_control_lan_ceiling", p.TCPControlLANCeiling.Duration); err != nil {
+		return err
+	}
+	for i, ep := range p.TCPControl {
+		host, portStr, err := net.SplitHostPort(ep)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("probe.tcp_control[%d] = %q: must be host:port", i, ep)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("probe.tcp_control[%d] = %q: port must be 1-65535", i, ep)
+		}
+	}
+	return nil
 }
 
 // validateProbePortBand checks the [probe].instance_port_band grammar

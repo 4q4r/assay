@@ -16,6 +16,7 @@ import (
 	"assay/internal/config"
 	"assay/internal/core"
 	"assay/internal/plugins"
+	"assay/internal/probe"
 	"assay/internal/render"
 	"assay/internal/sdnotify"
 	"assay/internal/selfwatchdog"
@@ -136,6 +137,11 @@ type watchDeps struct {
 	// lifecycle is asserted without a real engine, listener or socket. Nil on
 	// the zero deps falls back to the production starter.
 	startRotation func(cfg *config.Config, gate rotationCoreGate, out io.Writer) (rotationHandle, error)
+	// startControl builds and starts the daemon's wave-independent control
+	// dial sampler and returns its guard plus the stop func. Nil in custom
+	// test deps = no sampler (no network dials); production wires
+	// startControlSamplerForWatch (nil guard when tcp_control = []).
+	startControl func(cfg *config.Config, out io.Writer) (probe.ControlDialGuard, func())
 }
 
 func defaultWatchDeps() watchDeps {
@@ -159,7 +165,57 @@ func defaultWatchDeps() watchDeps {
 		selfWatch:     productionSelfWatch,
 		selfExit:      os.Exit,
 		startRotation: defaultStartRotation,
+		startControl:  startControlSamplerForWatch,
 	}
+}
+
+// startControlSamplerForWatch starts the daemon's wave-independent control
+// dial sampler from [probe].tcp_control*. An explicit empty endpoint list
+// disables the guard (nil guard, inert stop). The returned stop cancels the
+// sampler and waits for Run to finish — clean shutdown, no goroutine left.
+//
+//nolint:ireturn // ControlDialGuard is the wiring seam; nil guard = disabled
+func startControlSamplerForWatch(cfg *config.Config, _ io.Writer) (probe.ControlDialGuard, func()) {
+	endpoints := cfg.Probe.ControlEndpoints()
+	if len(endpoints) == 0 {
+		return nil, func() {}
+	}
+	sampler := probe.NewControlSampler(probe.ControlOptions{
+		Endpoints:  endpoints,
+		Interval:   cfg.Probe.ControlInterval(),
+		Timeout:    cfg.Probe.ControlTimeout(),
+		LANCeiling: cfg.Probe.ControlLANCeiling(),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sampler.Run(ctx)
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+	return sampler, stop
+}
+
+// startWatchControl starts the daemon's control-dial sampler through the
+// watch deps (a nil starter in test literals keeps the guard disabled) and
+// returns the guard plus an always-safe stop.
+//
+//nolint:ireturn // ControlDialGuard is the wiring seam; nil guard = disabled
+func startWatchControl(deps watchDeps, cfg *config.Config, out io.Writer) (probe.ControlDialGuard, func()) {
+	if deps.startControl == nil {
+		return nil, func() {}
+	}
+	guard, stop := deps.startControl(cfg, out)
+	if stop == nil {
+		return guard, func() {}
+	}
+	return guard, stop
 }
 
 // rotationRunner pairs the supervisor handle with a once-only stop latch: the
@@ -563,6 +619,13 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 	}
 	defer rotation.stop()
 
+	// The daemon's wave-independent control-dial sampler: started with the
+	// daemon (before the READY handshake), stopped on shutdown (the guard is
+	// nil when tcp_control = []). The probe stage closure below captures
+	// controlGuard by reference.
+	controlGuard, stopControl := startWatchControl(deps, cfg, out)
+	defer stopControl()
+
 	stopSdNotify := deps.sdNotify(out)
 	defer stopSdNotify()
 
@@ -618,7 +681,7 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 		stages.probe = func(c *cobra.Command, cc *config.Config) error {
 			// Same streaming gate as the one-shot maintain wave (design
 			// §4.7): the daemon streams only when activation is enabled.
-			return runProbeWith(c, cc, 0, opts.speedtest, beat, stages.cache, !opts.noActivate)
+			return runProbeWith(c, cc, 0, opts.speedtest, beat, stages.cache, !opts.noActivate, controlGuard)
 		}
 		// Bind the daemon's stop channel to the post-activation health
 		// warm-up wait so SIGTERM interrupts the wait promptly without

@@ -101,6 +101,7 @@ type prefilterStats struct {
 	linksBypassed   int            // links kept without dialing (UDP transport / no endpoint)
 	linksPassed     int            // links reaching batching with an alive verdict
 	linksUnchecked  int            // links passing through unchecked (wave torn down mid-dial — no verdict)
+	linksDegraded   int            // refused dials inside a control-refusal window: no verdict (deferred carry-over)
 	drops           map[string]int // drop-reason class → link count (the filter-style drop report)
 }
 
@@ -109,12 +110,19 @@ type prefilterStats struct {
 // links vs unique-endpoints, the verdict split as filtered-dead /
 // bypassed-udp / passed-through, dials interrupted by wave teardown rendered
 // separately (a canceled dial is not a passed-through verdict), and the
-// drop-reason breakdown last.
+// drop-reason breakdown last. The degraded segment appears only when the
+// control guard downgraded at least one refusal — with no degradation the
+// line is byte-identical to the pre-control-guard output.
 func (s *prefilterStats) logLine() string {
+	degraded := ""
+	if s.linksDegraded > 0 {
+		degraded = fmt.Sprintf(", degraded %d", s.linksDegraded)
+	}
 	return fmt.Sprintf(
 		"probe pre-filter: links %d → unique-endpoints %d — "+
-			"filtered-dead %d, bypassed-udp %d, passed-through %d, unchecked %d; drops %v",
-		s.linksTotal, s.uniqueEndpoints, s.linksDead, s.linksBypassed, s.linksPassed, s.linksUnchecked, s.drops,
+			"filtered-dead %d, bypassed-udp %d, passed-through %d, unchecked %d%s; drops %v",
+		s.linksTotal, s.uniqueEndpoints, s.linksDead, s.linksBypassed, s.linksPassed, s.linksUnchecked,
+		degraded, s.drops,
 	)
 }
 
@@ -132,17 +140,20 @@ func prefilterOrdered(ctx context.Context, ordered []*probeJob, opts Options) []
 
 // dialOutcome is one endpoint's pre-filter result: reason is the drop-reason
 // class ("" = alive); checked=false means the wave was torn down mid-dial and
-// the result carries no verdict at all.
+// the result carries no verdict at all. at is the dial completion instant
+// (the control-guard window query timestamp).
 type dialOutcome struct {
 	reason  string
 	checked bool
+	at      time.Time
 }
 
 // dialVerdicts dials each unique endpoint once across a fixed worker pool
 // (capped at the endpoint count, floor 1) and returns endpoint → outcome. The
 // map is filled under a mutex; goroutine count is O(workers), not O(endpoints).
+// now stamps each dial's completion instant (nil = time.Now).
 func dialVerdicts(
-	ctx context.Context, dial dialFunc, eps []string, timeout time.Duration, workers int,
+	ctx context.Context, dial dialFunc, eps []string, timeout time.Duration, workers int, now func() time.Time,
 ) map[string]dialOutcome {
 	if workers > len(eps) {
 		workers = len(eps)
@@ -150,13 +161,17 @@ func dialVerdicts(
 	if workers < 1 {
 		workers = 1
 	}
+	if now == nil {
+		now = time.Now
+	}
 	verdicts := make(map[string]dialOutcome, len(eps))
 	var mu sync.Mutex
 	runIndexedWorkers(workers, len(eps), func(i int) {
 		endpoint := eps[i]
 		reason, checked := dialEndpoint(ctx, dial, endpoint, timeout)
+		at := now()
 		mu.Lock()
-		verdicts[endpoint] = dialOutcome{reason: reason, checked: checked}
+		verdicts[endpoint] = dialOutcome{reason: reason, checked: checked, at: at}
 		mu.Unlock()
 	})
 	return verdicts
@@ -180,19 +195,8 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 	}
 
 	stats := prefilterStats{linksTotal: len(jobs), drops: map[string]int{}}
-	jobEndpoint := make([]string, len(jobs)) // per-job dedup key ("" = bypassed, no dial)
-	unique := make(map[string]struct{})
-	for i, job := range jobs {
-		ep := ""
-		if !isUDPTransport(job.node) {
-			ep = endpointForNode(job.node)
-		}
-		jobEndpoint[i] = ep
-		if ep != "" {
-			unique[ep] = struct{}{}
-		}
-	}
-	stats.uniqueEndpoints = len(unique)
+	jobEndpoint, eps := prefilterJobEndpoints(jobs)
+	stats.uniqueEndpoints = len(eps)
 
 	dial := opts.dialer
 	if dial == nil {
@@ -200,11 +204,19 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 		dial = d.DialContext
 	}
 
-	eps := make([]string, 0, len(unique))
-	for ep := range unique {
-		eps = append(eps, ep)
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
-	verdicts := dialVerdicts(ctx, dial, eps, timeout, workers)
+	verdicts := dialVerdicts(ctx, dial, eps, timeout, workers, nowFn)
+
+	// Control-dial guard: a REFUSED pre-filter dial inside a LAN-band
+	// control-refusal window is environment-degraded — never written as a
+	// node-failure verdict and never counted as a drop/eviction. Evaluated
+	// once per unique endpoint after the dial phase (not per job), and after
+	// any control samples that arrived during the dial phase exist, so the
+	// full ±interval window is visible.
+	degradedByEndpoint := degradedRefusals(opts.ControlGuard, verdicts)
 
 	// Fan the verdicts out in input order: bypassed jobs (no dialable
 	// endpoint), survivors, and dead links assemble into the passing slice
@@ -212,6 +224,7 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 	passing := make([]*probeJob, 0, len(jobs))
 	for i, job := range jobs {
 		ep := jobEndpoint[i]
+		ref, isDegraded := degradedByEndpoint[ep]
 		switch {
 		case ep == "":
 			stats.linksBypassed++
@@ -226,6 +239,13 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 		case verdicts[ep].reason == "":
 			stats.linksPassed++
 			passing = append(passing, job)
+		case isDegraded:
+			// Environment-degraded refusal: no verdict, no drop count, no
+			// batching — settleWave carries this node over without a
+			// verdict (stored state unchanged; next wave re-tries it).
+			stats.linksDegraded++
+			job.degraded = true
+			job.controlRef = controlRefusalKey(ref)
 		default:
 			stats.linksDead++
 			stats.drops[verdicts[ep].reason]++
@@ -243,6 +263,51 @@ func runTCPPrefilter(ctx context.Context, jobs []*probeJob, opts Options) ([]*pr
 		job.order = i
 	}
 	return passing, stats
+}
+
+// prefilterJobEndpoints computes each job's dial endpoint ("" = bypassed, no
+// dial: UDP transports) and the deduplicated non-empty endpoint list (dial
+// order is whatever the unique set yields — the verdict map is keyed by
+// endpoint, not order).
+func prefilterJobEndpoints(jobs []*probeJob) ([]string, []string) {
+	jobEndpoint := make([]string, len(jobs))
+	unique := make(map[string]struct{})
+	for i, job := range jobs {
+		if isUDPTransport(job.node) {
+			continue
+		}
+		ep := endpointForNode(job.node)
+		jobEndpoint[i] = ep
+		if ep != "" {
+			unique[ep] = struct{}{}
+		}
+	}
+	eps := make([]string, 0, len(unique))
+	for ep := range unique {
+		eps = append(eps, ep)
+	}
+	return jobEndpoint, eps
+}
+
+// degradedRefusals resolves the control-dial guard for refused pre-filter
+// dials: an endpoint whose refused dial falls inside a LAN-band
+// control-refusal window maps to that matched control refusal.
+func degradedRefusals(
+	guard ControlDialGuard, verdicts map[string]dialOutcome,
+) map[string]ControlRefusal {
+	if guard == nil {
+		return nil
+	}
+	degraded := map[string]ControlRefusal{}
+	for ep, v := range verdicts {
+		if !v.checked || v.reason != dialClassRefused {
+			continue
+		}
+		if ref, ok := guard.ControlRefusal(v.at); ok {
+			degraded[ep] = ref
+		}
+	}
+	return degraded
 }
 
 // dialEndpoint performs ONE TCP dial bounded by the per-dial timeout (DNS

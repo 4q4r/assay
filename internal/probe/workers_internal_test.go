@@ -40,7 +40,7 @@ func TestDialVerdictsGoroutinesBounded(t *testing.T) {
 			started <- struct{}{}
 			<-release
 			return nil, syscall.ECONNREFUSED
-		}, eps, time.Second, workers)
+		}, eps, time.Second, workers, time.Now)
 	}()
 
 	for range workers {

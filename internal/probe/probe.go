@@ -79,6 +79,13 @@ type Options struct {
 	// TCPPrefilterTimeout bounds ONE TCP dial, DNS resolution included
 	// (0 = default 1s).
 	TCPPrefilterTimeout time.Duration
+	// ControlGuard, when non-nil, is the daemon's wave-independent control
+	// dial sampler (or a test fake): a REFUSED pre-filter dial inside a
+	// LAN-band control-refusal window is environment-degraded — it is
+	// carried over without a verdict (never written as a node failure,
+	// never counted as refusal-for-eviction). Nil (one-shot CLI, guard
+	// disabled, or tests) keeps plain ruling «А» behavior byte-identical.
+	ControlGuard ControlDialGuard
 	// dialer is the test seam for the pre-filter's TCP dials (nil =
 	// net.Dialer; production leaves it nil).
 	dialer dialFunc
@@ -170,6 +177,13 @@ type probeJob struct {
 	// carrying the dial class that dropped it.
 	excluded   bool
 	dropReason string
+	// degraded marks a REFUSED pre-filter dial that fell inside a
+	// LAN-band control-refusal window: it never reaches batching and gets
+	// NO verdict (carried over without a verdict — environment-degraded).
+	// controlRef is the matched control sample's endpoint+timestamp
+	// identity (the summary's M dedup key).
+	degraded   bool
+	controlRef string
 }
 
 // batchJob is a group of probeJobs processed by one batch instance.

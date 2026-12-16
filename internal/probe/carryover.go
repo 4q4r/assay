@@ -37,10 +37,11 @@ import (
 // per-wave summary line prints every class in this order, so the line is
 // greppable and its shape is pinned by test.
 const (
-	carryNoPort       = "no-port"       // the instance port band could not host the batch
-	carryInstanceBoot = "instance-boot" // the temp instance failed to boot for another reason
-	carryWaveEnded    = "wave-ended"    // the wave context ended before the node was probed
-	carryUnclassified = "unclassified"  // an empty outcome slot with no class (engine defect)
+	carryNoPort          = "no-port"          // the instance port band could not host the batch
+	carryInstanceBoot    = "instance-boot"    // the temp instance failed to boot for another reason
+	carryWaveEnded       = "wave-ended"       // the wave context ended before the node was probed
+	carryControlDegraded = "control-degraded" // pre-filter refusal inside a control-dial refusal window (no verdict)
+	carryUnclassified    = "unclassified"     // an empty outcome slot with no class (engine defect)
 )
 
 // carryClassOrder is the print order of the summary line.
@@ -130,10 +131,18 @@ type WaveReport struct {
 	SkippedKnownAlive int            // known-alive inside its TTL: not probed
 	PrefilterDropped  int            // pre-filter verdicts: failed, never probed
 	PrefilterReasons  map[string]int // pre-filter verdicts per drop reason (refused, timeout, dns, unreachable, …)
-	Probed            int            // real probe verdicts (alive or dead)
-	ProbedAlive       int            // real probe verdicts that passed
-	CarriedOver       int            // no verdict (infrastructure); see CarryClasses
-	CarryClasses      map[string]int // carried-over nodes per infrastructure class
+	// PrefilterDegraded counts pre-filter REFUSALS that fell inside a
+	// LAN-band control-refusal window and were therefore NOT written as a
+	// node-failure verdict (carried over without a verdict instead).
+	PrefilterDegraded int
+	// ControlRefused counts the DISTINCT matched control-dial refusal
+	// samples that degraded at least one node refusal in this wave (N > 0
+	// implies ControlRefused > 0).
+	ControlRefused int
+	Probed         int            // real probe verdicts (alive or dead)
+	ProbedAlive    int            // real probe verdicts that passed
+	CarriedOver    int            // no verdict (infrastructure); see CarryClasses
+	CarryClasses   map[string]int // carried-over nodes per infrastructure class
 }
 
 // carry routes ONE infrastructure carry-over through the decision point and
@@ -191,6 +200,10 @@ func (r *WaveReport) carryLine() string {
 		total += n
 		parts = append(parts, class+" "+strconv.Itoa(n))
 	}
+	if n := r.CarryClasses[carryControlDegraded]; n > 0 {
+		total += n
+		parts = append(parts, carryControlDegraded+" "+strconv.Itoa(n))
+	}
 	if n := r.CarryClasses[carryUnclassified]; n > 0 {
 		total += n
 		parts = append(parts, carryUnclassified+" "+strconv.Itoa(n)+
@@ -226,6 +239,7 @@ func settleWave(
 		Candidates: len(nodes), CarryClasses: make(map[string]int, len(carryClassOrder)),
 		PrefilterReasons: make(map[string]int, len(dialClassOrder)),
 	}
+	controlRefs := make(map[string]struct{})
 	out := make([]store.ProbeResult, 0, len(nodes))
 	for _, n := range nodes {
 		switch {
@@ -237,6 +251,20 @@ func settleWave(
 			continue
 		}
 		job := byKey[n.Key]
+		if job.degraded {
+			// Environment-degraded pre-filter refusal: no verdict, no store
+			// record — carried over like any other unprobed node.
+			reason := "TCP pre-filter refusal inside a control-dial refusal window; refusals not written as verdicts"
+			if job.controlRef != "" {
+				reason += " (matched " + job.controlRef + ")"
+				controlRefs[job.controlRef] = struct{}{}
+			}
+			out = append(out, report.carry(opts, NoFreshResult{
+				Key: n.Key, Host: job.host, Class: carryControlDegraded, Reason: reason,
+			})...)
+			report.PrefilterDegraded++
+			continue
+		}
 		if job.excluded {
 			// A pre-filter-excluded job never entered `ordered`: its order
 			// index is stale and it has no outcome slot.
@@ -265,5 +293,6 @@ func settleWave(
 			}
 		}
 	}
+	report.ControlRefused = len(controlRefs)
 	return out, report
 }
