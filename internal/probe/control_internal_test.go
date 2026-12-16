@@ -379,3 +379,73 @@ func TestControlSamplerRunNoEndpointsReturnsImmediately(t *testing.T) {
 		t.Fatal("an endpointless sampler must return immediately")
 	}
 }
+
+// TestControlOnceAllCompleteKeepsEndpointOrder pins the once-dialer's output
+// order: completed samples come back in endpoint order even when their dials
+// finish out of order.
+func TestControlOnceAllCompleteKeepsEndpointOrder(t *testing.T) {
+	endpoints := []string{"a.example:443", "b.example:443", "c.example:443"}
+	cDone := make(chan struct{})
+	dial := func(_ context.Context, endpoint string) (ControlSample, bool) {
+		switch endpoint {
+		case "a.example:443":
+			select {
+			case <-cDone:
+			case <-time.After(2 * time.Second):
+				return ControlSample{}, false
+			}
+			return ControlSample{Endpoint: endpoint, Outcome: ControlOutcomeRefused}, true
+		case "b.example:443":
+			return ControlSample{Endpoint: endpoint, Outcome: ControlOutcomeTimeout}, true
+		case "c.example:443":
+			close(cDone)
+			return ControlSample{Endpoint: endpoint, Outcome: ControlOutcomeOK}, true
+		}
+		return ControlSample{}, false
+	}
+	got := controlOnce(context.Background(), endpoints, dial)
+	require.Len(t, got, 3)
+	assert.Equal(t, []string{"a.example:443", "b.example:443", "c.example:443"},
+		[]string{got[0].Endpoint, got[1].Endpoint, got[2].Endpoint})
+	assert.Equal(t, []string{ControlOutcomeRefused, ControlOutcomeTimeout, ControlOutcomeOK},
+		[]string{got[0].Outcome, got[1].Outcome, got[2].Outcome})
+}
+
+// TestControlOncePartialCancelDropsOnlyAbortedDial pins the cancellation
+// rule: an endpoint whose dial is aborted by the canceled parent context is
+// omitted while the endpoints that completed still return, in endpoint order.
+func TestControlOncePartialCancelDropsOnlyAbortedDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endpoints := []string{"a.example:443", "b.example:443", "c.example:443"}
+	bStarted := make(chan struct{})
+	dial := func(dctx context.Context, endpoint string) (ControlSample, bool) {
+		if endpoint == "b.example:443" {
+			close(bStarted)
+			<-dctx.Done()
+			return ControlSample{}, false
+		}
+		return ControlSample{Endpoint: endpoint, Outcome: ControlOutcomeOK}, true
+	}
+	result := make(chan []ControlSample, 1)
+	go func() {
+		result <- controlOnce(ctx, endpoints, dial)
+	}()
+	select {
+	case <-bStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("b.example:443 dial never started")
+	}
+	cancel()
+	var got []ControlSample
+	select {
+	case got = <-result:
+	case <-time.After(2 * time.Second):
+		t.Fatal("controlOnce did not return after cancel")
+	}
+	require.Len(t, got, 2, "only the aborted dial is dropped")
+	assert.Equal(t, []string{"a.example:443", "c.example:443"},
+		[]string{got[0].Endpoint, got[1].Endpoint})
+	assert.Equal(t, []string{ControlOutcomeOK, ControlOutcomeOK},
+		[]string{got[0].Outcome, got[1].Outcome})
+}

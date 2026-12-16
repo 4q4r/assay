@@ -306,7 +306,7 @@ func TestSSMislabeledLinksRejected(t *testing.T) {
 	_, err := parse.Link("s", "ss://"+b64URL(binary)+"@196.196.204.180:443?security=reality&encryption=none")
 	require.Error(t, err, "a binary userinfo is not a method:password pair")
 
-	// Real corpus value: the top garbage method (964 nodes) once JSON had
+	// Real corpus value: the top garbage method (482 nodes) once JSON had
 	// replaced its invalid UTF-8 bytes.
 	_, err = parse.Link("s", "ss://"+b64URL("k]\ufffd\x7f\ufffd4\ufffdM\ufffds\ufffd:pw")+"@h.example.com:8388")
 	require.Error(t, err, "a non-ASCII method is not a cipher name")
