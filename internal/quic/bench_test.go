@@ -6,6 +6,7 @@ package quic
 // kernel UDP echo floor. Everything is loopback with ephemeral ports.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -339,7 +340,7 @@ func dialBenchStream(b *testing.B, addr string) (*http3.RequestStream, *quicgo.C
 func BenchmarkQUICDatagramRoundTrip(b *testing.B) {
 	_, addr := startBenchServer(b)
 	stream, _ := dialBenchStream(b, addr)
-	payload := make([]byte, 1024)
+	payload := benchEchoPayload()
 	wire := encodeDatagramPayload(nil, payload)
 	samples := make([]time.Duration, 0, 1<<12)
 	b.SetBytes(int64(len(payload)))
@@ -356,8 +357,12 @@ func BenchmarkQUICDatagramRoundTrip(b *testing.B) {
 		if err != nil {
 			b.Fatalf("receive datagram: %v", err)
 		}
-		if _, decodeErr := decodeDatagramPayload(echo, 1400); decodeErr != nil {
+		decoded, decodeErr := decodeDatagramPayload(echo, 1400)
+		if decodeErr != nil {
 			b.Fatalf("decode echo: %v", decodeErr)
+		}
+		if !bytes.Equal(decoded, payload) {
+			b.Fatalf("round-trip echo mismatch: got %d bytes, want %d", len(decoded), len(payload))
 		}
 		samples = append(samples, time.Since(started))
 	}
@@ -421,5 +426,6 @@ func reportBenchPercentiles(b *testing.B, samples []time.Duration) {
 	}
 	b.ReportMetric(at(0.50), "p50-ms")
 	b.ReportMetric(at(0.99), "p99-ms")
+	b.ReportMetric(float64(len(samples)), "samples")
 	b.ReportMetric(float64(len(samples))/b.Elapsed().Seconds(), "roundtrips/s")
 }
