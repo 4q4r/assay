@@ -96,14 +96,14 @@ func fusedFixture(t *testing.T, dir string) *config.Config {
 	p := newPaths(cfg)
 	require.NoError(t, os.MkdirAll(p.cacheDir, 0o750))
 
-	linkL1 := "vless://uuid-1111@de1.example.com:443?security=reality&sni=one.example&pbk=PBK1&sid=0001&fp=chrome#n1"
+	linkL1 := "vless://uuid-1111@de1.example.com:443?security=reality&sni=one.example&pbk=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE&sid=0001&fp=chrome#n1"
 	linkB2 := "vless://uuid-b1@deb1.example.com:443?security=tls&type=ws#b1"
 	linkL14 := vmessFixtureLink(t, "vm1.example.com", "uuid-aaaa", "vm1", "tls")
 	linkL15 := vmessFixtureLink(t, "vm2.example.com", "uuid-bbbb", "vm2", "")
 
 	sourceA := strings.Join([]string{
 		linkL1,
-		"vless://uuid-2222@de2.example.com:443?security=reality&sni=two.example&pbk=PBK2&sid=0002#n2",
+		"vless://uuid-2222@de2.example.com:443?security=reality&sni=two.example&pbk=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI&sid=0002#n2",
 		linkL1, // L3: exact duplicate
 		"vless://uuid-3333@de3.example.com:443?security=none&sni=three.example#n3",
 		"vless://uuid-4444@de4.example.com:443?security=none&security=reality#n4",
@@ -251,6 +251,14 @@ var updateF3Goldens = flag.Bool("update-f3-goldens", false,
 //     written once at parse-stage end, filter still resumes from it, and
 //     the dropped lines are exactly the lines filter would have dropped
 //     (same classes, counted at line level instead).
+//   - nodes.jsonl and f3-filtered.jsonl were DELIBERATELY REGENERATED a second
+//     time when the reality-acceptance guards landed: the fixture links L1/L2
+//     carried placeholder public keys ("PBK1"/"PBK2") the core refuses with
+//     `invalid "password"`, so the filter now drops them (reality-pbk). The
+//     fixtures carry real core-accepted 32-byte base64url keys instead (L1 =
+//     32×0x41, L2 = 32×0x42; both boot `xray run -test` on 26.11.9), keeping
+//     the corpus at 7 kept links. Only L1/L2's param values and identity keys
+//     changed; every other golden line is byte-identical.
 //
 // Any future change to the parse/filter path not accompanied by a deliberate
 // regeneration fails here.

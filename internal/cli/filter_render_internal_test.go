@@ -57,10 +57,10 @@ instance_port_band = "%d-%d"
 	p := newPaths(cfg)
 	require.NoError(t, os.MkdirAll(filepath.Join(p.cacheDir, "src-a"), 0o750))
 	links := []string{
-		"vless://uuid-1@a.example.com:443?security=reality&sni=a.example&pbk=PBK1&sid=0001&fp=chrome#good-reality",
+		"vless://uuid-1@a.example.com:443?security=reality&sni=a.example&pbk=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE&sid=0001&fp=chrome#good-reality",
 		"vless://uuid-b@deb.example.com:443?security=tls&type=ws#good-tls-ws",
 		"vless://uuid-w@w.example.com:443?security=tls&type=tcp&unknownParam=x#warnings-only",
-		"vless://uuid-p@p.example.com:443?security=reality&sni=p.example&pbk=PBK2&sid=0002&type=ws#poison-reality-on-ws",
+		"vless://uuid-p@p.example.com:443?security=reality&sni=p.example&pbk=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI&sid=0002&type=ws#poison-reality-on-ws",
 		"vless://uuid-q@q.example.com:443?security=tls&type=http#poison-type-http",
 		"vless://uuid-r@r.example.com:443?security=reality&sni=r.example&sid=0003#poison-reality-no-pbk",
 	}

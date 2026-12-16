@@ -312,6 +312,79 @@ func TestRealityShortIDMatchesTheCore(t *testing.T) {
 	}
 }
 
+// TestRealityRefusalPrecedencePinsGuardOrder pins the order the reality
+// guards run in: network first, then the public key (missing, then
+// undecodable), then the shortId, then spiderX. A link that violates several
+// rules reports the first one, so new guard classes take precedence over
+// reality-spiderx; no corpus link hits that overlap, which is why the
+// existing corpus classes are unchanged.
+func TestRealityRefusalPrecedencePinsGuardOrder(t *testing.T) {
+	const goodPBK = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
+	node := func(params map[string]string) *model.Node {
+		return model.NewNode("fix", "vless", "b831381d-6324-4d53-ad4f-8cda48b30811", "n.example.com", 443, params)
+	}
+	cases := []struct {
+		name   string
+		params map[string]string
+		class  render.RefusalClass
+	}{
+		{
+			"reality-network beats bad credentials and spiderX",
+			map[string]string{
+				"type": "ws", "security": "reality", "sni": "donor.example",
+				"pbk": "PBK1", "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityNetwork,
+		},
+		{
+			"no-pbk beats bad shortId and spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityKey,
+		},
+		{
+			"bad pbk beats bad shortId and spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": "PBK1", "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityPublicKey,
+		},
+		{
+			"bad shortId beats bad spiderX",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": goodPBK, "sid": "zz", "spx": "/%",
+			},
+			render.RefusalRealityShortID,
+		},
+		{
+			"bad spiderX is reported once credentials are good",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example",
+				"pbk": goodPBK, "sid": "0123abcd", "spx": "/%",
+			},
+			render.RefusalSpiderX,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := render.BuildOutbound(node(tc.params), "probe-out-0", transportKnobs())
+			require.Error(t, err)
+			var ref *render.RefusalError
+			require.ErrorAs(t, err, &ref)
+			assert.Equal(t, tc.class, ref.Class)
+
+			verdict := render.ValidateOutbound(node(tc.params), transportKnobs())
+			var vref *render.RefusalError
+			require.ErrorAs(t, verdict, &vref)
+			assert.Equal(t, tc.class, vref.Class, "validation mode reports the same first refusal")
+		})
+	}
+}
+
 // e2eGoodRealityPBK is a real 32-byte base64url REALITY key: the fixture keys
 // used elsewhere in this suite are not length-valid, and the core refuses those
 // before it ever looks at spiderX.
