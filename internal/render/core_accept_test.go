@@ -225,11 +225,12 @@ func TestRealityPublicKeyMatchesTheCore(t *testing.T) {
 	}
 
 	refused := []string{
-		// Real corpus values (14 nodes): truncated placeholders and invented keys.
+		// Real corpus values (15 nodes): truncated placeholders and invented keys.
 		"cTm0TIKL9qK550XI...", "MrRk...", "5Hzjq…", "zKZeCfrOtFu…",
 		"2v_hf53bV1wMVF6kTkxBM0i1We8LIXhHolb0T…", "hWYW0-N…",
 		"h5kPnRZQNxqZfMfi0OEtXN8y3nCfoKl9y8b0D0…",
 		"BIy6H-jndn24Ukyw83CL8WLBJ1Hf",
+		"fgfdgdfgdfg5etyrtyujyhjtyjyyt", // nodes-only placeholder key
 		"XYZ9876543210fedcba9876543210fed",
 		"GHI1234567890abcdef1234567890abcdef",
 		"ABC1234567890abcdef1234567890abcdef",
@@ -284,10 +285,11 @@ func TestRealityShortIDMatchesTheCore(t *testing.T) {
 	}
 
 	refused := []string{
-		// Real corpus values (10 nodes): the remark was pasted into shortId.
+		// Real corpus values (12 nodes): the remark was pasted into shortId.
 		"aa9884f2982b7d3c@freenettir", "3536455aa22609b7@freenettir 🚇",
 		"8051d89749e0d400@meliproxyy", "88f48f30271d@freenettir",
 		"8bc68c5e04d795ec ", "a20d3ed244c76426 ", "4daa022e84f8edf2 ",
+		"01 ", "8c01e365 ",
 		"8f3c6e2a1b5d…", "8c994df3c4…", "9875366…",
 		// 9, 16 and 17 bytes; odd lengths; non-hex and prefixed values.
 		"0123456789abcdef01",

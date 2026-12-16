@@ -347,10 +347,12 @@ func dialControlSample(
 }
 
 // ControlOnce dials every endpoint once for the read-only status
-// diagnostic and returns samples in endpoint order. It writes nothing and
-// never runs a wave.
+// diagnostic and returns the completed samples in endpoint order. A dial
+// aborted by a canceled parent context yields no sample (never a zero-value
+// placeholder). It writes nothing and never runs a wave.
 func ControlOnce(ctx context.Context, endpoints []string, timeout, ceiling time.Duration) []ControlSample {
 	samples := make([]ControlSample, len(endpoints))
+	collected := make([]bool, len(endpoints))
 	var wg sync.WaitGroup
 	for i, endpoint := range endpoints {
 		wg.Add(1)
@@ -359,9 +361,16 @@ func ControlOnce(ctx context.Context, endpoints []string, timeout, ceiling time.
 			sample, ok := dialControlSample(ctx, nil, nil, endpoint, timeout, ceiling)
 			if ok {
 				samples[i] = sample
+				collected[i] = true
 			}
 		}(i, endpoint)
 	}
 	wg.Wait()
-	return samples
+	out := make([]ControlSample, 0, len(endpoints))
+	for i, sample := range samples {
+		if collected[i] {
+			out = append(out, sample)
+		}
+	}
+	return out
 }
