@@ -185,6 +185,9 @@ func TestSS2022KeyTableMatchesBothCores(t *testing.T) {
 		{"chacha20-poly1305 three keys refused", mCha, ssKey32 + ":" + ssKey32 + ":" + ssKey32, false, "multi-key is not supported for chacha20-poly1305"},
 	}
 	bins := xrayBinaries(t)
+	if len(bins) == 0 {
+		t.Log("no xray binary on this host: running the renderer table only")
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			n := ss2022Node(tc.method, tc.password)
@@ -582,7 +585,8 @@ const e2eGoodRealityPBK = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
 // xrayBinaries finds every real core binary on this machine: ASSAY_XRAY_BIN,
 // the system path the boot smoke uses, and the managed core the daemon boots.
 // The parity tables run against every one of them so both shipped binaries are
-// proven to agree.
+// proven to agree; a host with no core binary yields nil, and the renderer-only
+// assertions still run.
 func xrayBinaries(t *testing.T) []string {
 	t.Helper()
 	candidates := []string{os.Getenv("ASSAY_XRAY_BIN"), "/usr/bin/xray"}
@@ -600,16 +604,17 @@ func xrayBinaries(t *testing.T) []string {
 			found = append(found, path)
 		}
 	}
-	if len(found) == 0 {
-		t.Skip("no xray binary: set ASSAY_XRAY_BIN, install /usr/bin/xray, or run `assay install`")
-	}
 	return found
 }
 
 // xrayBinary finds one real core for the single-binary tests.
 func xrayBinary(t *testing.T) string {
 	t.Helper()
-	return xrayBinaries(t)[0]
+	bins := xrayBinaries(t)
+	if len(bins) == 0 {
+		t.Skip("no xray binary: set ASSAY_XRAY_BIN, install /usr/bin/xray, or run `assay install`")
+	}
+	return bins[0]
 }
 
 // runXrayTestConfig boots the core in config-only mode on one batch config and
