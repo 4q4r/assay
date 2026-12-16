@@ -14,6 +14,8 @@ package render
 // `xray run -test` on a one-outbound config.
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strings"
@@ -90,6 +92,36 @@ func decodeSpiderX(v string) string {
 		v = decoded
 	}
 	return v
+}
+
+// realityPublicKeyAccepted mirrors REALITYConfig.Build's publicKey check: the
+// core decodes with base64.RawURLEncoding — the unpadded URL alphabet, so a
+// padded value or a standard-alphabet '+'/'/' fails — and requires exactly 32
+// decoded bytes. Any other value fails the whole config with
+// `invalid "password": <value>` (the core spells the field "password"). The
+// decoder is the core's own and is non-strict about the two trailing bits, so
+// this predicate calls the same decoder instead of re-implementing it; all four
+// trailing-bit variants boot. Measured on both shipped 26.11.9 binaries.
+func realityPublicKeyAccepted(v string) bool {
+	key, err := base64.RawURLEncoding.DecodeString(v)
+	return err == nil && len(key) == 32
+}
+
+// realityShortIDAccepted mirrors the shortId check: empty is accepted (the core
+// omits the field), otherwise at most 16 hex characters (8 bytes) that decode
+// as hex — uppercase is fine. Longer values fail with `too long "shortId"`; an
+// odd length or a non-hex character fails with `invalid "shortId"`. The length
+// check comes first in the core, which is why a 17-character odd value is
+// reported as too long. Measured on both shipped 26.11.9 binaries.
+func realityShortIDAccepted(v string) bool {
+	if v == "" {
+		return true
+	}
+	if len(v) > 16 {
+		return false
+	}
+	_, err := hex.DecodeString(v)
+	return err == nil
 }
 
 // normalizeSpiderX returns the value to emit and whether the core will boot it.

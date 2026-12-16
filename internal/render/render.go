@@ -1399,17 +1399,19 @@ type RefusalClass string
 
 // The refusal classes, one per builder check that can refuse a link.
 const (
-	RefusalRealityNetwork  RefusalClass = "reality-network"  // security=reality on a network the core refuses
-	RefusalRealityKey      RefusalClass = "reality-no-pbk"   // reality without a public key
-	RefusalMaterialParam   RefusalClass = "material-param"   // a transport-changing param the builder cannot place
-	RefusalTransportType   RefusalClass = "transport-type"   // type= names a transport this core does not render
-	RefusalTransportOption RefusalClass = "transport-option" // a transport option the core cannot express
-	RefusalMKCP            RefusalClass = "mkcp"             // mKCP header/seed: removed from the core
-	RefusalAuthMaterial    RefusalClass = "auth-material"    // credential material missing or unparsable
-	RefusalSpiderX         RefusalClass = "reality-spiderx"  // a REALITY spiderX the core refuses or panics on
-	RefusalCipher          RefusalClass = "cipher-method"    // a shadowsocks method the core does not know
-	RefusalEndpoint        RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
-	RefusalScheme          RefusalClass = "scheme"           // a scheme the builder does not render
+	RefusalRealityNetwork   RefusalClass = "reality-network"  // security=reality on a network the core refuses
+	RefusalRealityKey       RefusalClass = "reality-no-pbk"   // reality without a public key
+	RefusalRealityPublicKey RefusalClass = "reality-pbk"      // a non-empty reality public key the core cannot decode
+	RefusalRealityShortID   RefusalClass = "reality-shortid"  // a reality shortId the core refuses
+	RefusalMaterialParam    RefusalClass = "material-param"   // a transport-changing param the builder cannot place
+	RefusalTransportType    RefusalClass = "transport-type"   // type= names a transport this core does not render
+	RefusalTransportOption  RefusalClass = "transport-option" // a transport option the core cannot express
+	RefusalMKCP             RefusalClass = "mkcp"             // mKCP header/seed: removed from the core
+	RefusalAuthMaterial     RefusalClass = "auth-material"    // credential material missing or unparsable
+	RefusalSpiderX          RefusalClass = "reality-spiderx"  // a REALITY spiderX the core refuses or panics on
+	RefusalCipher           RefusalClass = "cipher-method"    // a shadowsocks method the core does not know
+	RefusalEndpoint         RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
+	RefusalScheme           RefusalClass = "scheme"           // a scheme the builder does not render
 )
 
 // RefusalError is the builder's link-content refusal: the class plus the error
@@ -1602,11 +1604,23 @@ func buildRealitySettings(
 	if p["pbk"] == "" {
 		return nil, refuse(RefusalRealityKey, "render: reality node has no pbk (auth material missing)")
 	}
+	if !realityPublicKeyAccepted(p["pbk"]) {
+		return nil, refuse(RefusalRealityPublicKey,
+			"render: reality public key %s is not one the core accepts — it must be an unpadded base64url "+
+				"encoding of exactly 32 bytes; the core fails the whole config with \"invalid \"password\"\" "+
+				"and the probe batch dies with it — refusing the link (L9)", quoteValue(p["pbk"]))
+	}
 	consumed.mark("pbk")
 	if emit {
 		rs["publicKey"] = p["pbk"]
 	}
 	if v := p["sid"]; v != "" {
+		if !realityShortIDAccepted(v) {
+			return nil, refuse(RefusalRealityShortID,
+				"render: reality shortId %s is not one the core accepts — it must be at most 16 hex characters "+
+					"(8 bytes); the core fails with \"too long \"shortId\"\" or \"invalid \"shortId\"\" and "+
+					"the whole probe batch dies with it — refusing the link (L9)", quoteValue(v))
+		}
 		consumed.mark("sid")
 		if emit {
 			rs["shortId"] = v
