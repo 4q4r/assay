@@ -342,6 +342,9 @@ Configuration is TOML — unknown keys fail loud, there are no env-var overrides
 | `attempts` | `3` | liveness GETs per node through `[probe].url` (default: the Cloudflare trace endpoint) |
 | `tcp_prefilter` | `true` | plain TCP dial per endpoint before any boot (failed dial writes a real `prefilter-dead` verdict; UDP transports bypass) |
 | `tcp_prefilter_workers` / `_timeout` | `256` / `1s` | pre-filter dial concurrency and per-dial cap |
+| `tcp_control` | `["1.1.1.1:443", "8.8.8.8:443"]` | wave-independent control-dial endpoints; a pre-filter refusal inside ±one interval of a LAN-band control refusal becomes `control-degraded` carry-over (no verdict). Explicit `[]` disables the guard |
+| `tcp_control_interval` / `_timeout` | `2s` / `1s` | control sampler cadence (also the degradation window half-width) and per-dial cap |
+| `tcp_control_lan_ceiling` | `10ms` | a refused control dial at or below this latency is a LAN-band refusal (local RST p50 0.135 ms, gateway RST p50 1.708 ms) |
 | `speedtest` | `false` | per-wave speedtest off by default; the weekly wave carries it |
 
 **`[geo]` — classification**

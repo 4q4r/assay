@@ -233,9 +233,9 @@ func TestStreamingWiring(t *testing.T) {
 	require.NoError(t, err)
 	norm := func(b []byte) string { return strings.Join(strings.Fields(string(b)), " ") }
 	assert.Contains(t, norm(maintainSrc),
-		"runProbeWith(c, cfg, 0, opts.speedtest, nil, cache, !opts.noActivate)")
+		"runProbeWith(c, cfg, 0, opts.speedtest, nil, cache, !opts.noActivate, nil)")
 	assert.Contains(t, norm(watchSrc),
-		"runProbeWith(c, cc, 0, opts.speedtest, beat, stages.cache, !opts.noActivate)")
+		"runProbeWith(c, cc, 0, opts.speedtest, beat, stages.cache, !opts.noActivate, controlGuard)")
 	assert.Contains(t, norm(maintainSrc),
 		"runProbe(cmd, res.Config, limit, speedtest, nil, nil)",
 		"standalone `assay probe` stays non-streaming by construction")

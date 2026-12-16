@@ -161,6 +161,28 @@ tcp_prefilter_workers = 256          # concurrent pre-filter dials (a plain SYN 
                                      # invalid.
 tcp_prefilter_timeout = "1s"         # bounds ONE pre-filter dial, DNS resolution included.
                                      # 0 = default 1s. Negative = invalid.
+tcp_control = ["1.1.1.1:443", "8.8.8.8:443"]
+                                     # wave-independent control-dial guard (see
+                                     # docs/specs/control-dial-guard.md): the daemon dials these
+                                     # known-good endpoints every tcp_control_interval and marks
+                                     # a pre-filter REFUSAL that falls within ±one interval of a
+                                     # LAN-band control refusal as environment-degraded
+                                     # (carried over without a verdict, never written as a node
+                                     # failure and never counted as refusal-for-eviction).
+                                     # Absent = the default list above. An EXPLICIT empty list
+                                     # `tcp_control = []` DISABLES the guard entirely (restores
+                                     # plain ruling «А»: every pre-filter refusal is a verdict).
+                                     # host:port entries only; invalid entries fail loud.
+tcp_control_interval = "2s"          # sampler cadence: every interval each control endpoint gets
+                                     # one dial; also half-width of the degradation window.
+                                     # 0 = default 2s. Negative = invalid.
+tcp_control_timeout = "1s"           # bounds ONE control dial (DNS resolution included).
+                                     # 0 = default 1s. Negative = invalid.
+tcp_control_lan_ceiling = "10ms"     # a refused control dial at or below this latency is a
+                                     # LAN-band refusal (the environment refusing new TCP
+                                     # connections). Measured bands: local RST p50 0.135 ms,
+                                     # gateway RST p50 1.708 ms; remote successful connect
+                                     # 18.7-50.2 ms. 0 = default 10ms. Negative = invalid.
 instance_port_band = "18500-18999"   # the 127.0.0.1 port band temp probe instances reserve
                                      # their socks inbound ports from ("min-max", inclusive)
                                      # through one process-wide reservation ledger. Every node

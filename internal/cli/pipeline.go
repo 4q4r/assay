@@ -969,7 +969,7 @@ func openStreamingSession(
 func runProbe(
 	cmd *cobra.Command, cfg *config.Config, limit int, speedtest bool, heartbeat func(), r *waveRecordCache,
 ) error {
-	return runProbeWith(cmd, cfg, limit, speedtest, heartbeat, r, false)
+	return runProbeWith(cmd, cfg, limit, speedtest, heartbeat, r, false, nil)
 }
 
 // runProbeWith is runProbe plus the streaming request. streaming=true is
@@ -980,7 +980,7 @@ func runProbe(
 //nolint:cyclop,gocognit // runProbeWith orchestrates the whole probe stage
 func runProbeWith(
 	cmd *cobra.Command, cfg *config.Config, limit int, speedtest bool, heartbeat func(), r *waveRecordCache,
-	streaming bool,
+	streaming bool, controlGuard probe.ControlDialGuard,
 ) error {
 	classifyStart := time.Now()
 	p := newPaths(cfg)
@@ -1026,6 +1026,10 @@ func runProbeWith(
 	batchFactory := newProbeBatchFactory(cfg, p)
 	opts := probeOptions(cfg, speedtest)
 	opts.Heartbeat = heartbeat // nil on one-shot runs — no feed
+	// The daemon's wave-independent control dial guard (nil on one-shot
+	// runs and when tcp_control = []): a refused pre-filter dial inside a
+	// LAN-band control-refusal window becomes a carry-over, not a verdict.
+	opts.ControlGuard = controlGuard
 	// Apply the wave-start resource budget (CPU/RAM/ports) to probe
 	// concurrency (threads + batch concurrency) — the scarcest resource wins.
 	portBudget := cfg.Probe.Threads
@@ -1146,15 +1150,29 @@ func runProbeWith(
 	// per-reason split on the same line (controller, 2026-12-02): a wave
 	// where the dial refused nearly every candidate must be visible at a
 	// glance from this one line.
-	outf(cmd.OutOrStdout(),
-		"probe complete: %d/%d alive — really probed %d of %d candidates; "+
-			"pre-filter-dropped %d (%s; failed verdict, never probed); "+
-			"carried over without a verdict %d; skipped %d → %s\n",
-		report.ProbedAlive, report.Probed, report.Probed, report.Candidates,
-		report.PrefilterDropped, report.PrefilterDropReasons(),
-		report.CarriedOver,
-		report.SkippedFresh+report.SkippedKnownAlive, p.probeResults)
+	outln(cmd.OutOrStdout(), probeCompleteLine(report, p.probeResults))
 	return nil
+}
+
+// probeCompleteLine renders the one-line wave completion summary. The
+// environment-degraded segment is emitted ONLY when at least one pre-filter
+// refusal was downgraded inside a control-dial refusal window, so a wave with
+// the guard disabled or no control refusal produces the byte-identical line.
+func probeCompleteLine(report probe.WaveReport, probeResultsPath string) string {
+	degraded := ""
+	if report.PrefilterDegraded > 0 {
+		degraded = fmt.Sprintf(
+			"pre-filter-degraded %d (control refused %d× — refusals not written as verdicts); ",
+			report.PrefilterDegraded, report.ControlRefused)
+	}
+	return fmt.Sprintf(
+		"probe complete: %d/%d alive — really probed %d of %d candidates; "+
+			"pre-filter-dropped %d (%s; failed verdict, never probed); %s"+
+			"carried over without a verdict %d; skipped %d → %s",
+		report.ProbedAlive, report.Probed, report.Probed, report.Candidates,
+		report.PrefilterDropped, report.PrefilterDropReasons(), degraded,
+		report.CarriedOver,
+		report.SkippedFresh+report.SkippedKnownAlive, probeResultsPath)
 }
 
 // orphanDisclosureLimit caps the per-node orphan examples in the
@@ -1692,7 +1710,7 @@ func defaultMaintainStages(opts maintainOptions, mgr *core.Manager) *maintainSta
 			// The wave's probe stage requests streaming exactly when the wave
 			// is allowed to touch the live config (design §4.7/§9):
 			// --no-activate keeps its "live config not touched" promise.
-			return runProbeWith(c, cfg, 0, opts.speedtest, nil, cache, !opts.noActivate)
+			return runProbeWith(c, cfg, 0, opts.speedtest, nil, cache, !opts.noActivate, nil)
 		},
 		pluginStatsEnrich: func(c *cobra.Command, cc *config.Config) error {
 			return runPluginStatsEnrichment(c, cc, waveReg, cache)
@@ -3168,6 +3186,7 @@ func newStatusCommand(cfgPath *string) *cobra.Command {
 		unitDir string
 		jsonOut bool
 		overlap bool
+		control bool
 	)
 	cmd := &cobra.Command{
 		Use:   "status",
@@ -3207,6 +3226,10 @@ passing the same values here — assay keeps no state file by design.`,
 		"emit one machine-readable JSON document instead of the dashboard (schema_version 1.1)")
 	cmd.Flags().BoolVarP(&overlap, "overlap", "v", false,
 		"append the pairwise provider-overlap matrix view with pruning recommendations")
+	cmd.Flags().BoolVar(&control, "control", false,
+		"dial the configured [probe].tcp_control endpoints once and print each result "+
+			"with its latency and the current LAN-band verdict "+
+			"(read-only; never writes data)")
 	attachColorFlags(cmd)
 	return cmd
 }
@@ -3225,6 +3248,59 @@ func statusOutputFlags(cmd *cobra.Command) (bool, bool) {
 	return jsonOut, overlap
 }
 
+// statusControlFlag reads the status command's --control flag; direct
+// runStatus callers with a bare cobra command get the zero (off) behavior.
+func statusControlFlag(cmd *cobra.Command) bool {
+	f := cmd.Flags().Lookup("control")
+	if f == nil {
+		return false
+	}
+	v, _ := strconv.ParseBool(f.Value.String())
+	return v
+}
+
+// statusControlDial is the read-only control-dial seam: tests substitute a
+// deterministic fake so no real network dial happens in unit tests.
+var statusControlDial = probe.ControlOnce
+
+// printControlDialStatus dials the configured [probe].tcp_control endpoints
+// ONCE and prints per-endpoint outcome + latency and the current LAN-band
+// verdict. Read-only: it never writes data files and never runs a wave. An
+// explicitly empty tcp_control list (guard disabled) is reported as such and
+// no dial is made.
+func printControlDialStatus(out io.Writer, cfg *config.Config, color bool) {
+	endpoints := cfg.Probe.ControlEndpoints()
+	if len(endpoints) == 0 {
+		outln(out, ui.ChipKV("control:  ", "disabled (tcp_control = [])", color))
+		return
+	}
+	timeout := cfg.Probe.ControlTimeout()
+	ceiling := cfg.Probe.ControlLANCeiling()
+	samples := statusControlDial(context.Background(), endpoints, timeout, ceiling)
+	outln(out, ui.ChipKV("control:  ", fmt.Sprintf(
+		"dialing %d endpoint(s) once (timeout %s, LAN ceiling %s)", len(endpoints), timeout, ceiling), color))
+	lanBand := false
+	for _, s := range samples {
+		verdict := s.Outcome
+		switch {
+		case s.Outcome == probe.ControlOutcomeRefused && s.LANBand:
+			verdict = "refused (LAN-band)"
+			lanBand = true
+		case s.Outcome == probe.ControlOutcomeRefused:
+			verdict = "refused (above LAN ceiling)"
+		}
+		outln(out, fmt.Sprintf("  control %s → %s in %.3fms",
+			s.Endpoint, verdict, float64(s.Latency)/float64(time.Millisecond)))
+	}
+	if lanBand {
+		outln(out, ui.ChipKV("control verdict: ",
+			"LAN-BAND REFUSAL — environment is refusing new TCP connections "+
+				"(pre-filter refusals would not be written as verdicts)", color))
+	} else {
+		outln(out, ui.ChipKV("control verdict: ", "no LAN-band refusal", color))
+	}
+}
+
 func runStatus(cmd *cobra.Command, res *config.Resolved) error {
 	p := newPaths(res.Config)
 	out := cmd.OutOrStdout()
@@ -3233,6 +3309,7 @@ func runStatus(cmd *cobra.Command, res *config.Resolved) error {
 		return err
 	}
 	jsonOut, overlap := statusOutputFlags(cmd)
+	control := statusControlFlag(cmd)
 
 	configSource := res.Source.String()
 	if res.Path != "" {
@@ -3243,6 +3320,9 @@ func runStatus(cmd *cobra.Command, res *config.Resolved) error {
 		return err
 	}
 	if jsonOut {
+		if control {
+			return errors.New("status: --control cannot be combined with --json (the JSON schema is pinned; drop one flag)")
+		}
 		return emitStatusJSON(out, si)
 	}
 
@@ -3252,6 +3332,9 @@ func runStatus(cmd *cobra.Command, res *config.Resolved) error {
 	printFetchStatus(out, p, color)
 	printStageCounts(out, si.stages, color)
 	printProbeStatus(out, p, color)
+	if control {
+		printControlDialStatus(out, res.Config, color)
+	}
 	printGeoStatus(out, p, color)
 	printCalibrationStatus(out, p, res.Config, color)
 	printPipelineFunnel(out, si, color)
