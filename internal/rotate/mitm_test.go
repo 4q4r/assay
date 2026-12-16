@@ -1171,6 +1171,94 @@ func TestMITMLeafFollowsSNI(t *testing.T) {
 	assert.Equal(t, "sni-ok", string(body))
 }
 
+// pipelinedTLSConn writes the CONNECT head and the first client flight in one
+// write and strips the CONNECT response before TLS reads. It reproduces a
+// client that pipelines CONNECT and ClientHello (R70).
+type pipelinedTLSConn struct {
+	net.Conn
+
+	preface   []byte
+	writeOnce sync.Once
+	writeErr  error
+	readOnce  sync.Once
+	status    int
+	readErr   error
+	br        *bufio.Reader
+}
+
+func (c *pipelinedTLSConn) Write(p []byte) (int, error) {
+	first := false
+	c.writeOnce.Do(func() {
+		first = true
+		combined := append(append([]byte(nil), c.preface...), p...)
+		_, c.writeErr = c.Conn.Write(combined)
+	})
+	if !first {
+		// Later flights (the client Finished, application data) are ordinary
+		// writes: only the CONNECT preface was prepended to the first one.
+		return c.Conn.Write(p)
+	}
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return len(p), nil
+}
+
+func (c *pipelinedTLSConn) Read(p []byte) (int, error) {
+	c.readOnce.Do(func() {
+		c.br = bufio.NewReader(c.Conn)
+		var head *Head
+		_, head, c.readErr = readRawHead(c.br)
+		if c.readErr == nil {
+			c.status, c.readErr = headStatus(head.Line)
+		}
+	})
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	if c.status != http.StatusOK {
+		return 0, fmt.Errorf("pipelined CONNECT answered %d", c.status)
+	}
+	return c.br.Read(p)
+}
+
+// TestCaptureConsumesBufferedPreface pins R70: bytes the CONNECT reader
+// buffered past the request head are the ClientHello. They are fed back to
+// tls.Server, never dropped.
+func TestCaptureConsumesBufferedPreface(t *testing.T) {
+	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
+	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
+		func(int, *Head, []byte) (fakeReply, bool) {
+			return fakeReply{status: http.StatusOK, body: "pipelined-ok"}, true
+		})}
+	harness := newMITMHarness(t, testProxyConfig(), nil, up, roots)
+
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", harness.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
+
+	conn := &pipelinedTLSConn{
+		Conn:    raw,
+		preface: []byte("CONNECT mitm.test:443 HTTP/1.1\r\nHost: mitm.test:443\r\n\r\n"),
+	}
+	tlsConn := tls.Client(conn, &tls.Config{
+		RootCAs:    harness.proxyRoots,
+		ServerName: "mitm.test",
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	})
+	t.Cleanup(func() { _ = tlsConn.Close() })
+	require.NoError(t, tlsConn.HandshakeContext(context.Background()),
+		"the buffered ClientHello must be consumed, not dropped")
+
+	_, err = io.WriteString(tlsConn, "GET /pipelined HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	_, status, body := readResponse(t, bufio.NewReader(tlsConn))
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "pipelined-ok", string(body))
+}
+
 // TestMITMClientHandshakeStallCuts pins R64/§7.5: a client that reads the
 // CONNECT 200 and then sends nothing is cut by handshake_timeout, not held for
 // idle_timeout, and its slot is returned.
