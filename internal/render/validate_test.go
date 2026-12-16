@@ -106,6 +106,44 @@ func refusalFixtures() []refusalFixture {
 			render.RefusalAuthMaterial,
 		},
 		{
+			// Real corpus value (964 nodes): the method is a base64-decoded
+			// UUID fragment; the core answers "unknown cipher method".
+			"cipher: binary method from a mislabelled link", "ss", "n.example.com",
+			map[string]string{"type": "tcp", "method": "\ufffd\ufffdt\ufffd\ufffd", "password": "pw", "security": "tls"},
+			render.RefusalCipher,
+		},
+		{
+			// Legacy stream cipher: not in this core's cipherFromString.
+			"cipher: removed legacy stream cipher", "ss", "n.example.com",
+			map[string]string{"type": "tcp", "method": "aes-128-cfb", "password": "pw", "security": "tls"},
+			render.RefusalCipher,
+		},
+		{
+			"cipher: plaintext mode is not a method", "ss", "n.example.com",
+			map[string]string{"type": "tcp", "method": "none", "password": "pw", "security": "tls"},
+			render.RefusalCipher,
+		},
+		{
+			// Real corpus value (91 journal refusals): a bare query string.
+			"reality spiderX: not a path", "vless", "n.example.com",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example", "pbk": validatePBK, "sid": "b1",
+				"spx": "?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM",
+			},
+			render.RefusalSpiderX,
+		},
+		{
+			// The core does not reject this one: url.Parse fails, the error is
+			// discarded and the instance PANICS on the nil URL. Refusing it is
+			// the only way to keep the batch alive.
+			"reality spiderX: invalid percent-escape panics the core", "vless", "n.example.com",
+			map[string]string{
+				"type": "tcp", "security": "reality", "sni": "donor.example", "pbk": validatePBK, "sid": "b1",
+				"spx": "/%",
+			},
+			render.RefusalSpiderX,
+		},
+		{
 			"transport option: shadowsocks SIP003 plugin", "ss", "n.example.com",
 			map[string]string{"type": "tcp", "method": "aes-128-gcm", "password": "pw", "plugin": "obfs-local", "security": "tls"},
 			render.RefusalTransportOption,

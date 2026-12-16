@@ -1406,6 +1406,8 @@ const (
 	RefusalTransportOption RefusalClass = "transport-option" // a transport option the core cannot express
 	RefusalMKCP            RefusalClass = "mkcp"             // mKCP header/seed: removed from the core
 	RefusalAuthMaterial    RefusalClass = "auth-material"    // credential material missing or unparsable
+	RefusalSpiderX         RefusalClass = "reality-spiderx"  // a REALITY spiderX the core refuses or panics on
+	RefusalCipher          RefusalClass = "cipher-method"    // a shadowsocks method the core does not know
 	RefusalEndpoint        RefusalClass = "endpoint"         // the dial endpoint is unusable (empty host)
 	RefusalScheme          RefusalClass = "scheme"           // a scheme the builder does not render
 )
@@ -1612,8 +1614,15 @@ func buildRealitySettings(
 	}
 	if v := p["spx"]; v != "" {
 		consumed.mark("spx")
+		spx, ok := normalizeSpiderX(v)
+		if !ok {
+			return nil, refuse(RefusalSpiderX,
+				"render: reality spiderX %s is not one the core accepts — xray requires a leading '/' and a "+
+					"URL-parseable value (an invalid %% escape PANICS the instance); refusing the link instead of "+
+					"letting it kill its whole probe batch (L9)", quoteValue(v))
+		}
 		if emit {
-			rs["spiderX"] = v
+			rs["spiderX"] = spx
 		}
 	}
 	if v := p["pqv"]; v != "" {
@@ -1901,6 +1910,12 @@ func buildSSDial(n *model.Node, consumed *paramSet, emit bool) (map[string]any, 
 		return nil, refuse(RefusalAuthMaterial,
 			"render: shadowsocks outbound %s: method/password missing from the link record — "+
 				"auth material, refusing to render an empty credential (L9)", n.Host)
+	}
+	if !ssCipherSupported(method) {
+		return nil, refuse(RefusalCipher,
+			"render: shadowsocks outbound %s: cipher method %s is not one the core accepts (the core fails "+
+				"with \"unknown cipher method\" and the whole probe batch dies with it) — refusing the link (L9)",
+			n.Host, quoteValue(method))
 	}
 	if !emit {
 		return nil, nil

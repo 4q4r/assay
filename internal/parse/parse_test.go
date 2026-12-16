@@ -292,6 +292,32 @@ func TestSSSIP002Links(t *testing.T) {
 	})
 }
 
+// TestSSMislabeledLinksRejected pins the ss:// decode guard: aggregators ship
+// whole VLESS links and base64 VMess JSON under an ss:// prefix, and
+// base64-decoding that userinfo yields raw binary. A cipher name is text, so
+// such a link is a parse error instead of a node whose "method" is binary
+// garbage (2,925 such rows in the corpus; each one used to kill a probe batch
+// with the core's "unknown cipher method").
+func TestSSMislabeledLinksRejected(t *testing.T) {
+	// The real corpus shape: a base64 userinfo whose decoded bytes are a
+	// mislabelled UUID fragment with a 0x3a byte inside, so the old
+	// unconditional Cut produced a binary "method".
+	binary := "k]\x7f\xff4\xffM\xffs:random-bytes"
+	_, err := parse.Link("s", "ss://"+b64URL(binary)+"@196.196.204.180:443?security=reality&encryption=none")
+	require.Error(t, err, "a binary userinfo is not a method:password pair")
+
+	// Real corpus value: the top garbage method (964 nodes) once JSON had
+	// replaced its invalid UTF-8 bytes.
+	_, err = parse.Link("s", "ss://"+b64URL("k]\ufffd\x7f\ufffd4\ufffdM\ufffds\ufffd:pw")+"@h.example.com:8388")
+	require.Error(t, err, "a non-ASCII method is not a cipher name")
+
+	// A printable credential still decodes: the guard rejects binary, not base64.
+	n, err := parse.Link("s", "ss://"+b64URL("aes-256-gcm:pw")+"@ss.example.com:8388")
+	require.NoError(t, err)
+	assert.Equal(t, "aes-256-gcm", n.Params["method"])
+	assert.Equal(t, "pw", n.Params["password"])
+}
+
 // TestVMESSHeaderTypePreserved pins the vmess tcp http-obfs datum: the JSON
 // "type" field is the header-obfuscation value (never the network), and it
 // survives parse as headerType so tcp+type=http renders its header block.

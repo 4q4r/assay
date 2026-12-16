@@ -417,9 +417,18 @@ func parseSSBody(source, body, frag string) (*model.Node, error) {
 
 // ssCredential decodes the SIP002 userinfo: base64url(method:password) when
 // it is a clean base64 payload, else plaintext "method:password".
+//
+// A decoded credential is taken only when its method is a printable ASCII
+// token. Aggregators mislabel whole VLESS links
+// ("ss://<uuid>@host:port?security=reality&pbk=…") and base64 VMess JSON
+// payloads as ss://; base64-decoding those userinfos yields raw binary, and the
+// former unconditional Cut turned a binary prefix into the "method" (persisted
+// as U+FFFD once JSON-encoded; 772 "unknown cipher method" refusals in the
+// 2026-12-16 journal, each one killing a whole probe batch). A cipher name is
+// text — binary userinfo is not a method:password pair.
 func ssCredential(userinfo string) (string, string, error) {
 	if decoded, derr := decodeFlexible(userinfo); derr == nil {
-		if m, p, ok := strings.Cut(decoded, ":"); ok && m != "" {
+		if m, p, ok := strings.Cut(decoded, ":"); ok && m != "" && printableASCII(m) {
 			return m, p, nil
 		}
 	}
@@ -428,6 +437,17 @@ func ssCredential(userinfo string) (string, string, error) {
 		return "", "", errors.New("ss userinfo is neither base64(method:password) nor method:password")
 	}
 	return m, p, nil
+}
+
+// printableASCII reports whether s is a non-empty run of printable US-ASCII,
+// i.e. what a cipher name can be.
+func printableASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // parseVMESS handles the two real-world vmess encodings: base64(JSON) (the
