@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry"
 )
 
 const (
@@ -69,7 +68,6 @@ type Server struct {
 	logOut      io.Writer
 	dial        func(ctx context.Context, network, address string) (net.Conn, error)
 	mitm        *interceptor
-	mimicry     mimicry.Shim
 	sessions    *sessionRegistry
 }
 
@@ -108,24 +106,7 @@ func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts
 			server.logf("event=intercept_ca_failed err=%v\n", server.mitm.caErr)
 		}
 	}
-	if cfg.Mimicry.Enabled {
-		// Capture-first replay (§15.5). The shim snapshot is taken here so a
-		// config reload replaces the whole server rather than mutating it.
-		shimOpts := mimicry.Options{
-			Enabled:         true,
-			Profile:         cfg.Mimicry.Profile,
-			H2:              cfg.Mimicry.H2,
-			OnReplayFailure: cfg.Mimicry.OnReplayFailure,
-			BluntMimicry:    cfg.Mimicry.BluntMimicry,
-			SystemRoots:     opts.originRoots,
-			Logf:            server.logf,
-		}
-		if server.mitm != nil {
-			shimOpts.Counters = server.mitm
-		}
-		server.mimicry = mimicry.NewWithOptions(shimOpts)
-		server.logf("event=intercept_enabled path=mimicry h2=%t\n", cfg.Mimicry.H2)
-	} else if server.mitm != nil {
+	if server.mitm != nil {
 		// The Go TLS baseline: byte-faithful inside the tunnel but fingerprint
 		// hostile outside it (§10.1).
 		server.logf("event=intercept_enabled path=stealth-hostile\n")

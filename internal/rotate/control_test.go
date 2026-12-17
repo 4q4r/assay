@@ -591,7 +591,7 @@ func TestStatusJSONShape(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &decoded))
 	for _, key := range []string{
 		"readiness", "listener", "quic", "pool", "sessions", "slots",
-		"rotation_epoch", "gates", "next_return", "policies", "counters", "mimicry",
+		"rotation_epoch", "gates", "next_return", "policies", "counters",
 	} {
 		assert.Contains(t, decoded, key)
 	}
@@ -620,15 +620,6 @@ func TestStatusJSONShape(t *testing.T) {
 	counters, ok := decoded["counters"].(map[string]any)
 	require.True(t, ok)
 	assert.Contains(t, counters, "requests")
-	var typed struct {
-		Mimicry struct {
-			InternalCapture uint64 `json:"internal_capture"`
-			InternalProfile uint64 `json:"internal_profile"`
-		} `json:"mimicry"`
-	}
-	require.NoError(t, json.Unmarshal(body, &typed))
-	assert.Zero(t, typed.Mimicry.InternalCapture)
-	assert.Zero(t, typed.Mimicry.InternalProfile)
 
 	assert.NotContains(t, string(body), fixture.token)
 	assert.NotContains(t, string(body), "password")

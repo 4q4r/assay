@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/mimicry/capability"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,14 +25,8 @@ const rotateOn = "data_dir = \"d\"\n\n[rotate]\nenabled = true\nhttp_port = 1808
 // HTTP-layer predicate (§8.3).
 const rotateIntercept = rotateOn + "intercept = true\n"
 
-// rotateProfile satisfies the "profile is required when any probe/extract
-// policy exists" rule without enabling the mimicry subsystem.
-const rotateProfile = "\n[rotate.mimicry]\nprofile = \"chrome\"\n"
-
 // TestRotateDefaults pins every default the spec states explicitly. Keys
-// without a stated default keep their type's zero value — in particular
-// mimicry.enabled, h2, origin_affinity and blunt_mimicry are NOT defaulted
-// (§15.11: the capture binds, no default browser).
+// without a stated default keep their type's zero value.
 func TestRotateDefaults(t *testing.T) {
 	cfg := load(t, w6Base)
 	r := cfg.Rotate
@@ -66,14 +59,6 @@ func TestRotateDefaults(t *testing.T) {
 	assert.Empty(t, r.Password)
 	assert.Equal(t, 2, r.ProbeMaxParallel)
 	assert.Equal(t, filepath.Join("d", "rotate", "return-state.json"), r.StateFile)
-
-	assert.False(t, r.Mimicry.Enabled)
-	assert.Empty(t, r.Mimicry.Profile, "there is no default profile")
-	assert.False(t, r.Mimicry.H2)
-	assert.Equal(t, "passthrough", r.Mimicry.OnReplayFailure)
-	assert.False(t, r.Mimicry.OriginAffinity)
-	assert.Zero(t, r.Mimicry.AffinityWindow.Duration)
-	assert.False(t, r.Mimicry.BluntMimicry)
 
 	assert.Equal(t, filepath.Join("d", "rotate", "control.sock"), r.Control.Socket)
 	assert.Equal(t, filepath.Join("d", "rotate", "control.token"), r.Control.TokenFile)
@@ -130,7 +115,7 @@ func TestRotateExplicitZerosSurvive(t *testing.T) {
 		assert.Zero(t, cfg.Rotate.ProbeMaxParallel)
 	})
 	t.Run("clock_skew 0 survives", func(t *testing.T) {
-		cfg := load(t, rotateOn+rotateProfile+`
+		cfg := load(t, rotateOn+`
 [[rotate.return_policy]]
 name = "ex"
 kind = "extract"
@@ -317,9 +302,6 @@ SOCKET = "d/custom/control.sock"
 ENABLED = true
 HTTP_PORT = 18080
 
-[Rotate.Mimicry]
-PROFILE = "chrome"
-
 [[Rotate.Return_Policy]]
 NAME = "hp"
 KIND = "probe"
@@ -339,7 +321,7 @@ REQUESTS_GT = 0
 	})
 
 	t.Run("a request headers table keeps its exact keys", func(t *testing.T) {
-		cfg := load(t, rotateOn+rotateProfile+`
+		cfg := load(t, rotateOn+`
 [[rotate.return_policy]]
 name = "hp"
 kind = "probe"
@@ -394,7 +376,7 @@ requests_gt = 0
 // authoritative and an explicit 0 fails the documented 1..10 rule.
 func TestRotateProbeAttemptsDefault(t *testing.T) {
 	probePolicy := func(extra string) string {
-		return rotateOn + rotateProfile + `
+		return rotateOn + `
 [[rotate.return_policy]]
 name = "hp"
 kind = "probe"
@@ -530,25 +512,6 @@ func TestRotateValidationMatrix(t *testing.T) {
 		{"opaque_retry_buffer above 64KiB", rotateOn + "opaque_retry_buffer = \"65KiB\"\n", "rotate.opaque_retry_buffer"},
 		{"negative max_retries", rotateOn + "max_retries = -1\n", "rotate.max_retries"},
 		{"max_retries above 10", rotateOn + "max_retries = 11\n", "rotate.max_retries"},
-
-		// Mimicry.
-		{"mimicry without intercept", rotateOn + "[rotate.mimicry]\nenabled = true\n", "rotate.intercept"},
-		{"unknown mimicry profile", rotateOn + "[rotate.mimicry]\nprofile = \"opera\"\n", "rotate.mimicry.profile"},
-		{"h2 without mimicry enabled", rotateOn + "[rotate.mimicry]\nh2 = true\n", "rotate.mimicry.h2"},
-		{"unknown on_replay_failure", rotateOn + "[rotate.mimicry]\non_replay_failure = \"ignore\"\n", "rotate.mimicry.on_replay_failure"},
-		{"profile fallback without profile", rotateOn + "[rotate.mimicry]\non_replay_failure = \"profile\"\n", "rotate.mimicry.profile"},
-		{"negative affinity_window", rotateOn + "[rotate.mimicry]\naffinity_window = \"-1s\"\n", "rotate.mimicry.affinity_window"},
-		{"probe policy without profile", rotateOn + `
-[[rotate.return_policy]]
-name = "hp"
-kind = "probe"
-attempts = 3
-on_exhausted = "evict"
-[rotate.return_policy.request]
-url = "https://example.com/health"
-[rotate.return_policy.match]
-requests_gt = 0
-`, "rotate.mimicry.profile"},
 	}
 	assertRotateInvalid(t, cases)
 }
@@ -625,7 +588,7 @@ func TestRotateValidationPolicies(t *testing.T) {
 		{"unknown chain step", rotateOn + "[[rotate.return_policy]]\nname = \"ch\"\nkind = \"chain\"\nsteps = [\"missing\"]\non_failure = \"evict\"\n", "missing"},
 		{"chain inside a chain", rotateOn + "[[rotate.return_policy]]\nname = \"a\"\nkind = \"chain\"\nsteps = [\"b\"]\non_failure = \"evict\"\n[[rotate.return_policy]]\nname = \"b\"\nkind = \"chain\"\nsteps = [\"cycle\"]\non_failure = \"evict\"\n", "chain"},
 		{"chain cycle", rotateOn + "[[rotate.return_policy]]\nname = \"a\"\nkind = \"chain\"\nsteps = [\"b\"]\non_failure = \"evict\"\n[[rotate.return_policy]]\nname = \"b\"\nkind = \"chain\"\nsteps = [\"a\"]\non_failure = \"evict\"\n", "chain"},
-		{"fixed fallback referencing a chain", rotateOn + rotateProfile + `
+		{"fixed fallback referencing a chain", rotateOn + `
 [[rotate.return_policy]]
 name = "ch"
 kind = "chain"
@@ -665,7 +628,7 @@ url = "https://example.com/quota"
 // TestRotateValidationProbeExtract covers the probe and extract knob rows;
 // those rows are built from the shared policy bases.
 func TestRotateValidationProbeExtract(t *testing.T) {
-	extractBase := rotateOn + rotateProfile + `
+	extractBase := rotateOn + `
 [[rotate.return_policy]]
 name = "ex"
 kind = "extract"
@@ -681,7 +644,7 @@ scope = "node"
 [rotate.return_policy.request]
 url = "https://example.com/quota"
 `
-	probeBase := rotateOn + rotateProfile + `
+	probeBase := rotateOn + `
 [[rotate.return_policy]]
 name = "hp"
 kind = "probe"
@@ -746,8 +709,7 @@ func TestRotateValidConfigurations(t *testing.T) {
 		{"disabled section with inert values", "data_dir = \"d\"\n[rotate]\nenabled = false\nhttp_port = 18080\nslots = 4\n"},
 		{"non-loopback bind with opt-in and auth", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nbind = \"0.0.0.0\"\nallow_non_loopback = true\nusername = \"u\"\npassword = \"p\"\n"},
 		{"quic enabled", rotateOn + "\n[rotate.quic]\nenabled = true\nport = 18443\nhost = \"localhost\"\n"},
-		{"mimicry enabled with intercept", rotateIntercept + "\n[rotate.mimicry]\nenabled = true\n"},
-		{"probe policy", rotateOn + rotateProfile + `
+		{"probe policy", rotateOn + `
 [[rotate.return_policy]]
 name = "hp"
 kind = "probe"
@@ -760,7 +722,7 @@ url = "https://example.com/health"
 [rotate.return_policy.match]
 all = [ { requests_gt = 0 } ]
 `},
-		{"extract policy", rotateOn + rotateProfile + `
+		{"extract policy", rotateOn + `
 [[rotate.return_policy]]
 name = "ex"
 kind = "extract"
@@ -851,7 +813,8 @@ name = "t"
 
 // TestRotateStrictDecode pins the strict decoder: unknown keys and every
 // retired Revision 4/5 key fail with an error naming the key, and the
-// mandatory extract scope cannot be omitted.
+// mandatory extract scope cannot be omitted. [rotate.mimicry] is no longer a
+// table, so its retired keys are reported as the unknown table itself.
 func TestRotateStrictDecode(t *testing.T) {
 	cases := []struct {
 		name string
@@ -866,9 +829,9 @@ func TestRotateStrictDecode(t *testing.T) {
 		{"unknown predicate key", "data_dir = \"d\"\n[rotate]\nenabled = true\nhttp_port = 18080\nintercept = true\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nall = [ { status_in = [429], zzz = 1 } ]\n", "zzz"},
 		{"removed replay_methods", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_methods = [\"GET\"]\n", "replay_methods"},
 		{"removed replay_non_idempotent", "data_dir = \"d\"\n[rotate]\nenabled = false\nreplay_non_idempotent = false\n", "replay_non_idempotent"},
-		{"removed bind_to_ua", "data_dir = \"d\"\n[rotate.mimicry]\nbind_to_ua = true\n", "bind_to_ua"},
-		{"removed unknown_ua", "data_dir = \"d\"\n[rotate.mimicry]\nunknown_ua = \"chrome\"\n", "unknown_ua"},
-		{"removed internal_fingerprint", "data_dir = \"d\"\n[rotate.mimicry]\ninternal_fingerprint = \"x\"\n", "internal_fingerprint"},
+		{"removed bind_to_ua", "data_dir = \"d\"\n[rotate.mimicry]\nbind_to_ua = true\n", "rotate.mimicry"},
+		{"removed unknown_ua", "data_dir = \"d\"\n[rotate.mimicry]\nunknown_ua = \"chrome\"\n", "rotate.mimicry"},
+		{"removed internal_fingerprint", "data_dir = \"d\"\n[rotate.mimicry]\ninternal_fingerprint = \"x\"\n", "rotate.mimicry"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -879,7 +842,7 @@ func TestRotateStrictDecode(t *testing.T) {
 	}
 
 	t.Run("extract scope is mandatory", func(t *testing.T) {
-		body := rotateOn + rotateProfile + `
+		body := rotateOn + `
 [[rotate.return_policy]]
 name = "ex"
 kind = "extract"
@@ -913,22 +876,16 @@ func TestRotateStrictDecodeHidesSource(t *testing.T) {
 	assert.NotContains(t, err.Error(), "password", "no surrounding line may leak")
 }
 
-// TestRotateMimicryBuildGate pins the D20 build gate: the config layer
-// accepts mimicry only in a build that contains the wrapper (the default
-// build) and fails loud naming rotate.mimicry.enabled under -tags nomimicry.
-func TestRotateMimicryBuildGate(t *testing.T) {
-	body := rotateIntercept + "\n[rotate.mimicry]\nenabled = true\n"
-
-	if capability.Supported {
-		cfg, err := config.Load(writeCfg(t, body))
-		require.NoError(t, err, "the default build carries the mimicry wrapper")
-		assert.True(t, cfg.Rotate.Mimicry.Enabled)
-		return
-	}
+// TestRotateRejectsMimicryKeys pins the mimicry removal: [rotate.mimicry] is
+// no longer a configuration table, so any of its keys fails the strict decode.
+// The error names the key path and never echoes the document value (§17.2).
+func TestRotateRejectsMimicryKeys(t *testing.T) {
+	body := rotateOn + "[rotate.mimicry]\nenabled = false\n"
 
 	_, err := config.Load(writeCfg(t, body))
-	require.Error(t, err, "the nomimicry build must reject an enabled mimicry block")
-	assert.Contains(t, err.Error(), "rotate.mimicry.enabled")
+	require.Error(t, err, "[rotate.mimicry] is no longer a configuration table")
+	assert.Contains(t, err.Error(), "rotate.mimicry", "the error must name the key path")
+	assert.NotContains(t, err.Error(), "false", "the error must never echo a document value")
 }
 
 // TestRotateDisabledRenderInvariant pins §11.3: a disabled [rotate] section

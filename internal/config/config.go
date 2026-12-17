@@ -21,7 +21,6 @@ import (
 
 	toml "github.com/pelletier/go-toml/v2"
 
-	"assay/internal/mimicry/capability"
 	"assay/internal/platform"
 )
 
@@ -2254,10 +2253,6 @@ const (
 
 	rotateOnFailureEvict = "evict"
 
-	rotateReplayPassthrough = "passthrough"
-	rotateReplayProfile     = "profile"
-	rotateReplayFail        = "fail"
-
 	rotateSourceHeader = "header"
 	rotateSourceBody   = "body"
 
@@ -2325,14 +2320,6 @@ var rotateTransportErrors = map[string]bool{
 	"eof":     true,
 }
 
-// rotateProfiles is the closed mimicry profile set (§15.11).
-var rotateProfiles = map[string]bool{
-	"chrome":  true,
-	"firefox": true,
-	"safari":  true,
-	"edge":    true,
-}
-
 // RotateConfig is the [rotate] table: the client-facing rotation proxy that
 // runs inside `assay watch`. Every switch is a plain bool — false is a
 // meaningful, safe value and there is no hidden third state; only a
@@ -2366,24 +2353,11 @@ type RotateConfig struct {
 	Password           string               `toml:"password"`
 	ProbeMaxParallel   int                  `toml:"probe_max_parallel"`
 	StateFile          string               `toml:"state_file"`
-	Mimicry            RotateMimicryConfig  `toml:"mimicry"`
 	Control            RotateControlConfig  `toml:"control"`
 	QUIC               RotateQUICConfig     `toml:"quic"`
 	Pool               RotatePoolConfig     `toml:"pool"`
 	ReturnPolicies     []ReturnPolicyConfig `toml:"return_policy"`
 	Triggers           []TriggerConfig      `toml:"trigger"`
-}
-
-// RotateMimicryConfig is the [rotate.mimicry] block: browser-faithful TLS/h2
-// on assay-originated flows. profile has NO default (§15.11).
-type RotateMimicryConfig struct {
-	Enabled         bool     `toml:"enabled"`
-	Profile         string   `toml:"profile"`
-	H2              bool     `toml:"h2"`
-	OnReplayFailure string   `toml:"on_replay_failure"`
-	OriginAffinity  bool     `toml:"origin_affinity"`
-	AffinityWindow  Duration `toml:"affinity_window"`
-	BluntMimicry    bool     `toml:"blunt_mimicry"`
 }
 
 // RotateControlConfig is the loopback Unix-socket control surface (§12.2).
@@ -2813,12 +2787,9 @@ func applyRotateFileDefaults(c *Config, r *RotateConfig) {
 	}
 }
 
-// applyRotateProtocolDefaults seeds the mimicry fallback, the QUIC listener
-// limits and the pool selector.
+// applyRotateProtocolDefaults seeds the QUIC listener limits and the pool
+// selector.
 func applyRotateProtocolDefaults(r *RotateConfig, raw map[string]any) {
-	if !rotateHas(rotateSubTable(raw, "mimicry"), "on_replay_failure") {
-		r.Mimicry.OnReplayFailure = rotateReplayPassthrough
-	}
 	rawQUIC := rotateSubTable(raw, "quic")
 	if !rotateHas(rawQUIC, "max_flows") {
 		r.QUIC.MaxFlows = rotateDefaultMaxFlows
@@ -2881,8 +2852,8 @@ func applyRotatePolicyDefaults(p *ReturnPolicyConfig, raw map[string]any) {
 	}
 }
 
-// rotateHasProbeExtract reports whether any return policy needs the mimicry
-// profile or the reserved probe capacity (§11.2).
+// rotateHasProbeExtract reports whether any return policy needs the reserved
+// probe capacity (§11.2).
 func rotateHasProbeExtract(r *RotateConfig) bool {
 	for i := range r.ReturnPolicies {
 		switch r.ReturnPolicies[i].Kind {
@@ -2941,7 +2912,7 @@ func validateRotateStatic(c *Config) error {
 	if err := validateRotateTriggers(r, names); err != nil {
 		return err
 	}
-	return validateRotateMimicry(r, rotateHasProbeExtract(r))
+	return nil
 }
 
 // validateRotateActivation carries the listener checks that only matter for
@@ -3528,37 +3499,6 @@ func validateRotateTriggers(r *RotateConfig, names map[string]int) error {
 		if _, ok := names[t.Return]; !ok {
 			return fmt.Errorf("%s.return: unknown return policy %q", base, t.Return)
 		}
-	}
-	return nil
-}
-
-// validateRotateMimicry carries the mimicry rules (§11.2, §15.11).
-func validateRotateMimicry(r *RotateConfig, hasProbeExtract bool) error {
-	m := &r.Mimicry
-	if m.Profile != "" && !rotateProfiles[m.Profile] {
-		return errors.New("rotate.mimicry.profile must be chrome, firefox, safari or edge (or empty for capture-only)")
-	}
-	if (hasProbeExtract || m.OnReplayFailure == rotateReplayProfile) && m.Profile == "" {
-		return errors.New("rotate.mimicry.profile must be set when a probe or extract return policy exists " +
-			"or rotate.mimicry.on_replay_failure = \"profile\"")
-	}
-	if m.Enabled && !r.Intercept {
-		return errors.New("rotate.mimicry.enabled = true requires rotate.intercept = true")
-	}
-	if m.Enabled && !capability.Supported {
-		return errors.New("rotate.mimicry.enabled = true requires a build with the mimicry wrapper " +
-			"(-tags nomimicry rejects it)")
-	}
-	if m.H2 && !m.Enabled {
-		return errors.New("rotate.mimicry.h2 = true requires rotate.mimicry.enabled = true")
-	}
-	switch m.OnReplayFailure {
-	case rotateReplayPassthrough, rotateReplayProfile, rotateReplayFail:
-	default:
-		return errors.New("rotate.mimicry.on_replay_failure must be passthrough, profile or fail")
-	}
-	if m.AffinityWindow.Duration < 0 {
-		return errors.New("rotate.mimicry.affinity_window must be >= 0")
 	}
 	return nil
 }

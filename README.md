@@ -123,7 +123,7 @@ assay/
 ├── config.example.toml           every knob with its default, schema comments
 ├── LICENSE                       MIT
 ├── .golangci.yml                 strict lint gate
-└── go.mod / go.sum               Go 1.27, cobra, gopher-lua, fsnotify, lipgloss v2, quic-go (+masque-go), uTLS
+└── go.mod / go.sum               Go 1.27, cobra, gopher-lua, fsnotify, lipgloss v2, quic-go (+masque-go)
 ```
 
 ## 🚀 Quick Start
@@ -224,7 +224,7 @@ Every command accepts optional `-c <path>`; without it the config resolution ord
 - **Triggers decide rotation.** `[[rotate.trigger]]` predicates cover status codes, headers/cookies, body prefixes, TTFB/total time, session age, request count and classified transport errors, combined with `all`/`any`/`not` (64 nodes, depth 8). Any HTTP-layer predicate requires `intercept = true`; without MITM only the counters and transport errors are observable.
 - **Replay is bounded and honest.** A trigger decided before any response byte reaches the client can replay the buffered request on the next exit without touching the client connection (`silent_swap`, per-trigger override). `max_replay_body` bounds the buffer; `max_retries` and `retry_deadline` bound the attempts. A response whose bytes already reached the client is never replayed; at exhaustion the last complete response is returned unchanged when nothing was committed, and a classified `502` appears only when no complete response ever arrived.
 - **Return policies shape reuse.** `fixed` (cooldown ± jitter), `extract` (a deadline read from a header, JSON body or regex, scoped per node/pool/global with a gate where the scope requires one), `probe` (bounded health probing with backoff before reuse) and `chain` (AND steps); `on_missing`/`on_failure` choose fallback vs eviction, and the built-in `cycle` release is the default.
-- **MITM is opt-in and narrow.** `intercept = true` enables TLS interception only on `intercept_ports`, with `intercept_bypass` host globs. The CA certificate and its 0600 private key are created under `<data>/rotate/`; `assay rotate ca export` prints the path, SHA-256 fingerprint and trust instructions and never the key. Mimicry (`[rotate.mimicry]`) ships in the default build; a `-tags nomimicry` build refuses to enable it.
+- **MITM is opt-in and narrow.** `intercept = true` enables TLS interception only on `intercept_ports`, with `intercept_bypass` host globs. The CA certificate and its 0600 private key are created under `<data>/rotate/`; `assay rotate ca export` prints the path, SHA-256 fingerprint and trust instructions and never the key.
 - **QUIC is a separate opt-in.** `[rotate.quic]` adds an HTTP/3 CONNECT-UDP (RFC 9298) listener for MASQUE-capable clients; each flow holds one slot.
 
 Disabled (`enabled = false`, the default) the block changes nothing: the render is byte-identical to a build without rotation. Every knob, the return-policy grammar and the complete worked example are in [`config.example.toml`](config.example.toml).
@@ -234,9 +234,8 @@ Disabled (`enabled = false`, the default) the block changes nothing: the render 
 1. **L3/L4 traits belong to the exit host.** TTL, TCP window, MSS and timestamps are the exit machine's stack; a userspace proxy cannot make them match the client's OS. An observer correlating layers sees the exit host.
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
 3. **Certificate pinning and mTLS break MITM.** Interception fails loudly; pass-through traffic is unaffected, and pinning is not defeated.
-4. **ECH/ESNI is not replayed.** A ClientHello carrying ECH takes the opaque pass-through branch unless `on_replay_failure` is `profile` or `fail`; pass-through is unaffected.
-5. **The outer HTTP/3 handshake is quic-go's, not a browser's.** The inner QUIC handshake is the client's end to end; uTLS covers TLS over TCP, not QUIC transport parameters, so no browser-identical QUIC is claimed. The outer connection is visible only to the local client (loopback by default).
-6. **Direct QUIC bypasses an HTTP proxy.** A client that sends UDP straight to a QUIC origin does not traverse rotation; only CONNECT-UDP clients in `[rotate.quic]` mode do. This is a protocol boundary stated honestly, not a hidden gap.
+4. **The outer HTTP/3 handshake is quic-go's, not a browser's.** The inner QUIC handshake is the client's end to end, so no browser-identical QUIC is claimed. The outer connection is visible only to the local client (loopback by default).
+5. **Direct QUIC bypasses an HTTP proxy.** A client that sends UDP straight to a QUIC origin does not traverse rotation; only CONNECT-UDP clients in `[rotate.quic]` mode do. This is a protocol boundary stated honestly, not a hidden gap.
 
 ## 🖥 Cross-platform
 

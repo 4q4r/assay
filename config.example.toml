@@ -492,20 +492,6 @@ state_file = ""             # default <data_dir>/rotate/return-state.json. The F
                             # fixed (the engine writes return-state.json inside this directory);
                             # `assay rotate status` reads exactly this path.
 
-[rotate.mimicry]
-# Browser-faithful TLS/h2 on assay-originated flows (D20/D21). There is no UA
-# binding and no UA fallback: the client's captured ClientHello binds the
-# session and a User-Agent is only a consistency check.
-enabled = false             # requires intercept = true AND a build WITHOUT `-tags nomimicry`
-profile = ""                # "" = capture-only; chrome | firefox | safari | edge.
-                            # REQUIRED (no default) once a probe/extract return policy exists
-                            # or on_replay_failure = "profile"
-h2 = false                  # capture-shaped h2 when the origin selects it; requires enabled = true
-on_replay_failure = "passthrough"  # passthrough | profile | fail
-origin_affinity = false     # bind concurrent sessions of one origin to one exit (D23)
-affinity_window = "0s"      # 0 = while any session to that origin is active
-blunt_mimicry = false       # pass unknown ClientHello extensions through (uTLS warns)
-
 [rotate.quic]
 # Opt-in CONNECT-UDP / MASQUE listener (D22/D24). TCP clients never need it.
 enabled = false             # requires [rotate].enabled = true
@@ -539,8 +525,7 @@ max_rtt_ms = 0              # 0 = unset
 # ── §11.1 worked example (inert while enabled = false; uncomment and adapt).
 #    It declares a fixed default, an extract policy fed by a triggering header
 #    with a fixed fallback, a probe matcher, a chain, and two triggers (one
-#    overriding the return policy). Uncommenting a probe or extract policy also
-#    requires [rotate.mimicry].profile; body_* predicates require
+#    overriding the return policy). Body predicates require
 #    intercept = true (and therefore a non-zero http_port).
 #
 # [[rotate.return_policy]]
