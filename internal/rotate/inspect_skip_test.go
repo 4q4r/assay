@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -232,7 +231,7 @@ func TestProxyEarlyResponseNoBodyTriggerByteIdentical(t *testing.T) {
 }
 
 // TestZeroInspectLimitLeavesOriginBodyUnread pins the zero-limit contract of
-// both prefix readers: nothing is consumed, the caller streams the whole body,
+// the prefix reader: nothing is consumed, the caller streams the whole body,
 // and a bodyless framing stays complete.
 func TestZeroInspectLimitLeavesOriginBodyUnread(t *testing.T) {
 	payload := bytes.Repeat([]byte("p"), 64<<10)
@@ -277,14 +276,6 @@ func TestZeroInspectLimitLeavesOriginBodyUnread(t *testing.T) {
 		assert.True(t, prefix.complete,
 			"a bodyless response is complete regardless of the inspection limit")
 	})
-	t.Run("mitm h2 prefix", func(t *testing.T) {
-		reader := bytes.NewReader(payload)
-		prefix, complete, err := readMITMPrefix(reader, 0)
-		require.NoError(t, err)
-		assert.Nil(t, prefix)
-		assert.False(t, complete)
-		assert.Equal(t, len(payload), reader.Len(), "the zero limit consumes no body byte")
-	})
 }
 
 // TestProxyBodyTriggerFiresBeforeCommit is the over-skip guard for the plain
@@ -323,73 +314,4 @@ func TestProxyBodyTriggerFiresBeforeCommit(t *testing.T) {
 		attempts, _, _ := up.counters()
 		assert.Equal(t, 1, attempts, "a non-matching body never replays")
 	})
-}
-
-// TestMITMNoBodyTriggerDeliversBodyByteIdentically pins the MITM h1.1 response
-// equality contract: with only a body-blind trigger configured, the 64 KiB
-// origin response crosses the intercepted session byte for byte.
-func TestMITMNoBodyTriggerDeliversBodyByteIdentically(t *testing.T) {
-	payload := strings.Repeat("m", 64<<10)
-	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
-	reply := fakeReply{status: http.StatusOK, body: payload}
-	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
-		func(int, *Head, []byte) (fakeReply, bool) { return reply, true })}
-	harness := newMITMHarness(t, testProxyConfig(), []Trigger{neverFires(t)}, up, roots)
-
-	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
-	_, err := io.WriteString(tlsConn, "GET /big HTTP/1.1\r\nHost: mitm.test\r\n\r\n")
-	require.NoError(t, err)
-	_ = tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	want := reply.raw()
-	got := make([]byte, len(want))
-	_, err = io.ReadFull(bufio.NewReader(tlsConn), got)
-	require.NoError(t, err)
-	assert.Equal(t, sha256.Sum256(want), sha256.Sum256(got), "the MITM response hash is unchanged")
-	assert.Equal(t, want, got, "the MITM response bytes are unchanged")
-}
-
-// TestMITMBodyTriggerFiresBeforeCommit is the over-skip guard for the MITM
-// path: a body predicate must still fire before the commit point.
-func TestMITMBodyTriggerFiresBeforeCommit(t *testing.T) {
-	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"http/1.1"})
-	up := &fakeUpstream{tunnel: h1Tunnel(originConfig, nil,
-		func(attempt int, _ *Head, _ []byte) (fakeReply, bool) {
-			if attempt == 0 {
-				return fakeReply{status: http.StatusOK, body: "challenge captcha page"}, true
-			}
-			return fakeReply{status: http.StatusOK, body: "ok"}, true
-		})}
-	harness := newMITMHarness(t, testProxyConfig(), []Trigger{bodyPredicate(t)}, up, roots)
-	harness.engine.Update(engineSelection(testNodes(2)...), nil, nil)
-
-	tlsConn := harness.dialMITM(t, []string{"http/1.1"})
-	_, err := io.WriteString(tlsConn, "GET /x HTTP/1.1\r\nHost: mitm.test\r\nConnection: close\r\n\r\n")
-	require.NoError(t, err)
-	_ = tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, status, body := readResponse(t, bufio.NewReader(tlsConn))
-	require.Equal(t, http.StatusOK, status)
-	assert.Equal(t, "ok", string(body), "the matching body caused one replay")
-	assert.Equal(t, uint64(1), harness.engine.counters.TriggerByName.Load("body"))
-	attempts, _, _ := up.counters()
-	assert.Equal(t, 2, attempts)
-}
-
-// TestMITMH2NoBodyTriggerDeliversBodyIntact pins the MITM h2 origin prefix path
-// with a body-blind trigger: the 64 KiB origin body crosses the intercepted
-// session unchanged.
-func TestMITMH2NoBodyTriggerDeliversBodyIntact(t *testing.T) {
-	payload := strings.Repeat("h", 64<<10)
-	originConfig, roots, _ := newOriginTLS(t, []string{"mitm.test"}, []string{"h2"})
-	up := &fakeUpstream{tunnel: h2Tunnel(originConfig, http.HandlerFunc(
-		func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-			_, _ = io.WriteString(w, payload)
-		}))}
-	harness := newMITMHarness(t, testProxyConfig(), []Trigger{neverFires(t)}, up, roots)
-
-	tlsConn := harness.dialMITM(t, []string{"h2"})
-	clientConn := newH2ClientConn(t, tlsConn)
-	status, body := h2Request(t, clientConn, "/big")
-	assert.Equal(t, http.StatusOK, status)
-	assert.Equal(t, payload, body, "the h2 origin body is relayed intact")
 }

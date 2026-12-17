@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,12 +32,12 @@ const (
 )
 
 // newRotateCommand is the §12.2 control surface: `now` and live `status`
-// speak to the daemon over the loopback Unix socket; `status` without --live,
-// `policies` and the `ca` helpers work offline from config alone.
+// speak to the daemon over the loopback Unix socket; `status` without --live
+// and `policies` work offline from config alone.
 func newRotateCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rotate",
-		Short: "Rotation control surface: rotate now, live status, compiled policies, interception CA",
+		Short: "Rotation control surface: rotate now, live status, compiled policies",
 		Args:  rotateNoArgs,
 		// Runnable parent: Cobra only validates Args on a runnable command,
 		// so this RunE is what turns an unknown subcommand into a usage
@@ -52,7 +51,6 @@ func newRotateCommand(cfgPath *string) *cobra.Command {
 		newRotateNowCommand(cfgPath),
 		newRotateStatusCommand(cfgPath),
 		newRotatePoliciesCommand(cfgPath),
-		newRotateCACommand(cfgPath),
 	)
 	return cmd
 }
@@ -335,75 +333,6 @@ func compilePolicies(cfg *config.Config) ([]policyRow, error) {
 type policyRandom struct{}
 
 func (policyRandom) Float64() float64 { return 0.5 }
-
-// newRotateCACommand exposes Task 8's interception CA: the certificate path
-// and the safe export (fingerprint + trust instructions, never the key).
-func newRotateCACommand(cfgPath *string) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "ca",
-		Short: "Interception CA helpers: certificate path and safe export",
-		Args:  rotateNoArgs,
-		// Runnable parent for the same reason as `rotate`: unknown `ca`
-		// subcommands are usage errors; bare `ca` prints help.
-		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	cmd.AddCommand(
-		newRotateCAPathCommand(cfgPath),
-		newRotateCAExportCommand(cfgPath),
-	)
-	return cmd
-}
-
-// rotateCADir derives the CA directory from the same state-file location the
-// daemon uses (the CA and return-state.json share one data directory).
-func rotateCADir(cfg *config.Config) string {
-	return filepath.Dir(config.ExpandHome(cfg.Rotate.StateFile))
-}
-
-// newRotateCAPathCommand prints the CA certificate path.
-func newRotateCAPathCommand(cfgPath *string) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "path",
-		Short: "Print the interception CA certificate path",
-		Args:  rotateNoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := resolveCommand(*cfgPath)
-			if err != nil {
-				return usageWrap(err)
-			}
-			ca, err := rotate.LoadOrCreateCA(rotateCADir(res.Config))
-			if err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), ca.CertPath())
-			return nil
-		},
-	}
-	return cmd
-}
-
-// newRotateCAExportCommand prints the safe export: path, SHA-256 fingerprint
-// and per-platform trust instructions.
-func newRotateCAExportCommand(cfgPath *string) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "export",
-		Short: "Print the CA path, SHA-256 fingerprint and trust instructions (never the key)",
-		Args:  rotateNoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := resolveCommand(*cfgPath)
-			if err != nil {
-				return usageWrap(err)
-			}
-			ca, err := rotate.LoadOrCreateCA(rotateCADir(res.Config))
-			if err != nil {
-				return err
-			}
-			_, _ = fmt.Fprint(cmd.OutOrStdout(), ca.Export().String())
-			return nil
-		},
-	}
-	return cmd
-}
 
 // controlCall performs one control round trip: read the token, connect the
 // Unix socket, send the verb, decode the reply. Errors never include the token.

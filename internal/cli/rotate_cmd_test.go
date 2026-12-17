@@ -253,8 +253,6 @@ func TestRotateCmdNoSecrets(t *testing.T) {
 		"live-json": {"status", "--live", "--json"},
 		"offline":   {"status"},
 		"policies":  {"policies"},
-		"ca-path":   {"ca", "path"},
-		"ca-export": {"ca", "export"},
 	} {
 		out, err := runRotate(t, cfgPath, args...)
 		require.NoError(t, err, "%s: %s", name, out)
@@ -262,9 +260,6 @@ func TestRotateCmdNoSecrets(t *testing.T) {
 	}
 	require.NotEmpty(t, fake.seen())
 
-	export := outputs["ca-export"]
-	assert.Contains(t, export, "SHA-256 fingerprint:")
-	assert.NotContains(t, export, "PRIVATE KEY")
 	for name, out := range outputs {
 		assert.NotContains(t, out, fake.token, "%s must not print the control token", name)
 		assert.NotContains(t, out, "password", "%s must not print slot passwords", name)
@@ -292,24 +287,19 @@ return = "cool30"
 	assert.Contains(t, out, "pool")
 }
 
-// TestRotateCAPathCommand pins the Task 8 delegation: the certificate path is
-// printed and the export carries the fingerprint without the key.
-func TestRotateCAPathCommand(t *testing.T) {
+// TestRotateCACommandRemoved pins the removal of the `rotate ca` subtree:
+// `assay rotate ca path` is a usage error that names the unknown command, it
+// prints no certificate path, and it creates no CA under the data directory.
+func TestRotateCACommandRemoved(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
 
 	out, err := runRotate(t, cfgPath, "ca", "path")
-	require.NoError(t, err)
-	certPath := strings.TrimSpace(out)
-	assert.Equal(t, filepath.Join(dir, "rotate", "ca.pem"), certPath)
-	_, statErr := os.Stat(certPath)
-	require.NoError(t, statErr, "the CA certificate must exist after `ca path`")
-
-	export, err := runRotate(t, cfgPath, "ca", "export")
-	require.NoError(t, err)
-	assert.Contains(t, export, certPath)
-	assert.Contains(t, export, "SHA-256 fingerprint:")
-	assert.NotContains(t, export, "PRIVATE KEY")
+	require.Error(t, err, "the ca commands are gone; output: %s", out)
+	assert.NotZero(t, cli.RotateExitCode(err))
+	assert.Contains(t, out, "unknown command")
+	assert.NotContains(t, out, dir, "no certificate path is printed")
+	assert.NoFileExists(t, filepath.Join(dir, "rotate", "ca.pem"))
 }
 
 // TestRotateExitCodes pins the documented mapping: 0 success, 1 runtime
@@ -355,15 +345,10 @@ func TestRotateUsageFailuresExitTwo(t *testing.T) {
 		{name: "unknown flag on now", args: []string{"now", "--bogus"}},
 		{name: "unknown flag on status", args: []string{"status", "--bogus"}},
 		{name: "unknown flag on policies", args: []string{"policies", "--bogus"}},
-		{name: "unknown flag on ca path", args: []string{"ca", "path", "--bogus"}},
-		{name: "unknown flag on ca export", args: []string{"ca", "export", "--bogus"}},
 		{name: "unexpected arg on now", args: []string{"now", "extra"}},
 		{name: "unexpected arg on status", args: []string{"status", "extra"}},
 		{name: "unexpected arg on policies", args: []string{"policies", "extra"}},
-		{name: "unexpected arg on ca path", args: []string{"ca", "path", "extra"}},
-		{name: "unexpected arg on ca export", args: []string{"ca", "export", "extra"}},
 		{name: "unknown rotate subcommand", args: []string{"bogus"}},
-		{name: "unknown ca subcommand", args: []string{"ca", "bogus"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			out, err := runRotate(t, cfgPath, row.args...)

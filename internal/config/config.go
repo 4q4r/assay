@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -2187,7 +2186,6 @@ const (
 	rotateDefaultMaxRetries        = 3
 	rotateDefaultInternalPort      = 10812
 	rotateDefaultInternalUDPPort   = 10813
-	rotateDefaultInterceptPort     = 443
 	rotateDefaultAcquireTimeout    = 5 * time.Second
 	rotateDefaultDialTimeout       = 10 * time.Second
 	rotateDefaultHandshakeTimeout  = 10 * time.Second
@@ -2345,9 +2343,6 @@ type RotateConfig struct {
 	MaxReplayBody      ByteSize             `toml:"max_replay_body"`
 	InspectBody        ByteSize             `toml:"inspect_body"`
 	OpaqueRetryBuffer  ByteSize             `toml:"opaque_retry_buffer"`
-	Intercept          bool                 `toml:"intercept"`
-	InterceptPorts     []int                `toml:"intercept_ports"`
-	InterceptBypass    []string             `toml:"intercept_bypass"`
 	AllowNonLoopback   bool                 `toml:"allow_non_loopback"`
 	Username           string               `toml:"username"`
 	Password           string               `toml:"password"`
@@ -2731,9 +2726,6 @@ func applyRotateListenerDefaults(r *RotateConfig, raw map[string]any) {
 	if !rotateHas(raw, "probe_max_parallel") {
 		r.ProbeMaxParallel = rotateDefaultProbeMaxParallel
 	}
-	if !rotateHas(raw, "intercept_ports") {
-		r.InterceptPorts = []int{rotateDefaultInterceptPort}
-	}
 }
 
 // applyRotateSessionDefaults seeds the §7.5 session and retry deadlines.
@@ -2919,9 +2911,6 @@ func validateRotateStatic(c *Config) error {
 // an enabled section (§11.3: a disabled [rotate] is inert).
 func validateRotateActivation(c *Config) error {
 	r := &c.Rotate
-	if r.Intercept && r.HTTPPort == 0 {
-		return errors.New("rotate.intercept = true requires rotate.http_port != 0 (there is no listener to intercept)")
-	}
 	if r.QUIC.Enabled && !r.Enabled {
 		return errors.New("rotate.quic.enabled = true requires rotate.enabled = true")
 	}
@@ -3226,7 +3215,7 @@ func validateRotateProbe(base string, p *ReturnPolicyConfig, r *RotateConfig) er
 	if p.Match == nil {
 		return fmt.Errorf("%s.match is required for kind = \"probe\"", base)
 	}
-	if err := validateRawExpr(base+".match", p.Match, r.Intercept); err != nil {
+	if err := validateRawExpr(base+".match", p.Match); err != nil {
 		return err
 	}
 	if p.Attempts < 1 || p.Attempts > rotateMaxProbeAttempts {
@@ -3490,7 +3479,7 @@ func validateRotateTriggers(r *RotateConfig, names map[string]int) error {
 	for i := range r.Triggers {
 		t := &r.Triggers[i]
 		base := fmt.Sprintf("rotate.trigger[%d]", i)
-		if err := validateRawExpr(base+".when", t.When, r.Intercept); err != nil {
+		if err := validateRawExpr(base+".when", t.When); err != nil {
 			return err
 		}
 		if t.Return == "" || t.Return == rotateKindCycle {
@@ -3503,13 +3492,9 @@ func validateRotateTriggers(r *RotateConfig, names map[string]int) error {
 	return nil
 }
 
-// validateRotateListener carries the active-listener rules (§11.2 Listener,
-// Interception).
+// validateRotateListener carries the active-listener rules (§11.2 Listener).
 func validateRotateListener(c *Config) error {
-	if err := validateRotateListenerPort(c); err != nil {
-		return err
-	}
-	return validateRotateIntercept(&c.Rotate)
+	return validateRotateListenerPort(c)
 }
 
 // validateRotateListenerPort validates the client-facing port and every
@@ -3538,27 +3523,6 @@ func validateRotateListenerPort(c *Config) error {
 		return err
 	}
 	return validateRotateInternalPorts(c)
-}
-
-// validateRotateIntercept validates the MITM opt-in surface.
-func validateRotateIntercept(r *RotateConfig) error {
-	if !r.Intercept {
-		return nil
-	}
-	if len(r.InterceptPorts) == 0 {
-		return errors.New("rotate.intercept_ports must be non-empty when rotate.intercept = true")
-	}
-	for _, port := range r.InterceptPorts {
-		if !rotateInRange(port) {
-			return fmt.Errorf("rotate.intercept_ports entries must be within %d..%d", rotatePortMin, rotatePortMax)
-		}
-	}
-	for _, glob := range r.InterceptBypass {
-		if _, err := path.Match(glob, ""); err != nil {
-			return errors.New("rotate.intercept_bypass entries must be valid host globs")
-		}
-	}
-	return nil
 }
 
 // validateRotateInternalPorts keeps the loopback in-rot ports distinct.
@@ -3710,14 +3674,14 @@ func rotateValidHost(host string) bool {
 // validateRawExpr validates one decoded §8.2 tree: exactly one operator or
 // predicate per node, 1..16 children for all/any, 64 nodes, depth 8, and
 // every RE2 pattern compiled at load.
-func validateRawExpr(name string, e *RawExpr, intercept bool) error {
+func validateRawExpr(name string, e *RawExpr) error {
 	nodes := 0
-	return walkRawExpr(name, e, 1, &nodes, intercept)
+	return walkRawExpr(name, e, 1, &nodes)
 }
 
 // walkRawExpr is the recursive node walk shared by triggers and probe
 // matchers.
-func walkRawExpr(name string, e *RawExpr, depth int, nodes *int, intercept bool) error {
+func walkRawExpr(name string, e *RawExpr, depth int, nodes *int) error {
 	*nodes++
 	if *nodes > rotateExprMaxNodes {
 		return fmt.Errorf("%s: expression exceeds %d nodes", name, rotateExprMaxNodes)
@@ -3730,22 +3694,22 @@ func walkRawExpr(name string, e *RawExpr, depth int, nodes *int, intercept bool)
 	}
 	switch {
 	case e.All != nil:
-		return walkRawChildren(name+".all", e.All, depth, nodes, intercept)
+		return walkRawChildren(name+".all", e.All, depth, nodes)
 	case e.Any != nil:
-		return walkRawChildren(name+".any", e.Any, depth, nodes, intercept)
+		return walkRawChildren(name+".any", e.Any, depth, nodes)
 	case e.Not != nil:
-		return walkRawExpr(name+".not", e.Not, depth+1, nodes, intercept)
+		return walkRawExpr(name+".not", e.Not, depth+1, nodes)
 	}
-	return validateRawPredicate(name, e, intercept)
+	return validateRawPredicate(name, e)
 }
 
 // walkRawChildren validates an all/any child list and recurses.
-func walkRawChildren(name string, children []RawExpr, depth int, nodes *int, intercept bool) error {
+func walkRawChildren(name string, children []RawExpr, depth int, nodes *int) error {
 	if len(children) < 1 || len(children) > rotateExprMaxChildren {
 		return fmt.Errorf("%s must have 1..%d children, got %d", name, rotateExprMaxChildren, len(children))
 	}
 	for i := range children {
-		if err := walkRawExpr(fmt.Sprintf("%s[%d]", name, i), &children[i], depth+1, nodes, intercept); err != nil {
+		if err := walkRawExpr(fmt.Sprintf("%s[%d]", name, i), &children[i], depth+1, nodes); err != nil {
 			return err
 		}
 	}
@@ -3753,22 +3717,22 @@ func walkRawChildren(name string, children []RawExpr, depth int, nodes *int, int
 }
 
 // validateRawPredicate validates the single predicate a leaf node carries.
-func validateRawPredicate(name string, e *RawExpr, intercept bool) error {
+func validateRawPredicate(name string, e *RawExpr) error {
 	switch {
 	case e.StatusIn != nil:
-		return validateStatusIn(name+".status_in", e.StatusIn, intercept)
+		return validateStatusIn(name+".status_in", e.StatusIn)
 	case e.Header != nil:
-		return validatePredicate(name+".header", e.Header, intercept)
+		return validatePredicate(name+".header", e.Header)
 	case e.Cookie != nil:
-		return validatePredicate(name+".cookie", e.Cookie, intercept)
+		return validatePredicate(name+".cookie", e.Cookie)
 	case e.BodyContains != nil:
-		return validateBodyContains(name+".body_contains", *e.BodyContains, intercept)
+		return validateBodyContains(name+".body_contains", *e.BodyContains)
 	case e.BodyMatches != nil:
-		return validateBodyMatches(name+".body_matches", *e.BodyMatches, intercept)
+		return validateBodyMatches(name+".body_matches", *e.BodyMatches)
 	case e.TTFBMSGT != nil:
-		return validatePositiveGT(name+".ttfb_ms_gt", *e.TTFBMSGT, intercept)
+		return validatePositiveGT(name+".ttfb_ms_gt", *e.TTFBMSGT)
 	case e.TotalMSGT != nil:
-		return validatePositiveGT(name+".total_ms_gt", *e.TotalMSGT, intercept)
+		return validatePositiveGT(name+".total_ms_gt", *e.TotalMSGT)
 	case e.SessionAgeGT != nil:
 		if e.SessionAgeGT.Duration < 0 {
 			return fmt.Errorf("%s.session_age_gt must be >= 0", name)
@@ -3783,20 +3747,8 @@ func validateRawPredicate(name string, e *RawExpr, intercept bool) error {
 	return nil
 }
 
-// requireRotateIntercept enforces §8.3: every HTTP-layer predicate needs the
-// explicit MITM opt-in, even for plain-HTTP-only deployments.
-func requireRotateIntercept(name string, intercept bool) error {
-	if !intercept {
-		return fmt.Errorf("%s requires rotate.intercept = true", name)
-	}
-	return nil
-}
-
 // validateStatusIn validates the status_in predicate (§8.2).
-func validateStatusIn(name string, values []int, intercept bool) error {
-	if err := requireRotateIntercept(name, intercept); err != nil {
-		return err
-	}
+func validateStatusIn(name string, values []int) error {
 	if len(values) == 0 {
 		return fmt.Errorf("%s must not be empty", name)
 	}
@@ -3809,10 +3761,7 @@ func validateStatusIn(name string, values []int, intercept bool) error {
 }
 
 // validatePredicate validates a header/cookie predicate (§8.2).
-func validatePredicate(name string, p *PredicateConfig, intercept bool) error {
-	if err := requireRotateIntercept(name, intercept); err != nil {
-		return err
-	}
+func validatePredicate(name string, p *PredicateConfig) error {
 	if p.Name == "" {
 		return fmt.Errorf("%s.name must be non-empty", name)
 	}
@@ -3841,10 +3790,7 @@ func validatePredicate(name string, p *PredicateConfig, intercept bool) error {
 }
 
 // validateBodyContains validates the body_contains literal cap (§8.2).
-func validateBodyContains(name, value string, intercept bool) error {
-	if err := requireRotateIntercept(name, intercept); err != nil {
-		return err
-	}
+func validateBodyContains(name, value string) error {
 	if len(value) > rotateExprMaxBodyLiteral {
 		return fmt.Errorf("%s must be <= %d bytes", name, rotateExprMaxBodyLiteral)
 	}
@@ -3852,10 +3798,7 @@ func validateBodyContains(name, value string, intercept bool) error {
 }
 
 // validateBodyMatches validates the body_matches pattern cap and RE2 syntax.
-func validateBodyMatches(name, pattern string, intercept bool) error {
-	if err := requireRotateIntercept(name, intercept); err != nil {
-		return err
-	}
+func validateBodyMatches(name, pattern string) error {
 	if len(pattern) > rotateExprMaxRegexBytes {
 		return fmt.Errorf("%s must be <= %d bytes", name, rotateExprMaxRegexBytes)
 	}
@@ -3866,10 +3809,7 @@ func validateBodyMatches(name, pattern string, intercept bool) error {
 }
 
 // validatePositiveGT validates the integer-greater-than predicates.
-func validatePositiveGT(name string, value int, intercept bool) error {
-	if err := requireRotateIntercept(name, intercept); err != nil {
-		return err
-	}
+func validatePositiveGT(name string, value int) error {
 	if value <= 0 {
 		return fmt.Errorf("%s must be > 0", name)
 	}

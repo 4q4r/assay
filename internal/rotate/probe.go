@@ -30,6 +30,9 @@ const (
 	schemeHTTPS = "https"
 )
 
+// alpnHTTP11 is an ALPN protocol identifier, not an HTTP version.
+const alpnHTTP11 = "http/1.1"
+
 const (
 	probeDefaultTimeout      = 10 * time.Second
 	probeDefaultResponseBody = 64 << 10
@@ -361,6 +364,24 @@ func probeReadConnect(conn net.Conn, hostport string) (net.Conn, error) {
 	}
 	return &bufferedReaderConn{Conn: conn, src: reader}, nil
 }
+
+// bufferedReaderConn serves the bytes a buffered reader already holds past the
+// CONNECT answer before touching the socket.
+type bufferedReaderConn struct {
+	net.Conn
+
+	src *bufio.Reader
+}
+
+func (c *bufferedReaderConn) Read(p []byte) (int, error) {
+	if c.src != nil {
+		return c.src.Read(p)
+	}
+	return c.Conn.Read(p)
+}
+
+// NetConn exposes the tracked connection to the deadline unwrapper.
+func (c *bufferedReaderConn) NetConn() net.Conn { return c.Conn }
 
 // probeOriginTLS performs the origin handshake for an internal request (§15.7):
 // Go's verified handshake with the system roots, offering http/1.1 only.

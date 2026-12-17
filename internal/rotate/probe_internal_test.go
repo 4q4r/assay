@@ -3,9 +3,15 @@ package rotate
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"testing"
@@ -179,7 +185,7 @@ func TestProbeHTTPAbsoluteFormOrdered(t *testing.T) {
 // tunnels with CONNECT, then verifies the origin with Go's crypto/tls system
 // roots instead of accepting the unverified test certificate.
 func TestProbeHTTPSVerifiesWithSystemRoots(t *testing.T) {
-	certificate, _ := mitmOriginCertificate(t, "provider.test")
+	certificate, _ := probeOriginCertificate(t, "provider.test")
 	originAddress := newProbeListener(t, func(raw net.Conn) {
 		defer func() { _ = raw.Close() }()
 		conn := tls.Server(raw, &tls.Config{
@@ -210,6 +216,51 @@ func TestProbeHTTPSVerifiesWithSystemRoots(t *testing.T) {
 	connect := inbound.nextHead(t)
 	assert.Equal(t, "CONNECT provider.test:443 HTTP/1.1", connect.Line)
 	assert.NotEmpty(t, fieldValue(connect, "Proxy-Authorization"))
+}
+
+// probeOriginCertificate builds an origin CA and one server leaf for hosts.
+func probeOriginCertificate(t *testing.T, hosts ...string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "origin test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: hosts[0]},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	for _, host := range hosts {
+		if address := net.ParseIP(host); address != nil {
+			leafTemplate.IPAddresses = append(leafTemplate.IPAddresses, address)
+			continue
+		}
+		leafTemplate.DNSNames = append(leafTemplate.DNSNames, host)
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	return tls.Certificate{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}, roots
 }
 
 // probeBasicAuth is the slot credential the fake inbound expects.

@@ -102,7 +102,7 @@ assay/
 │   ├── probe/                    real-xray probe engine: pre-filter, batches, halving
 │   ├── geo/                      classification battery: gate, ladder, consensus, hijack, media, risk
 │   ├── checker/                  site-check engine: temp instances, blockpage classifier, socks5h client, DNS/STUN
-│   ├── rotate/                   rotating proxy: exact-exit slots, trigger tree, replay/silent swap, return policies, MITM CA
+│   ├── rotate/                   rotating proxy: exact-exit slots, trigger tree, replay/silent swap, return policies, CONNECT-UDP CA
 │   ├── quic/                     opt-in HTTP/3 CONNECT-UDP listener + SOCKS5 UDP relay with bounded queues
 │   ├── rank/                     selection: ranking, unbounded caps, hijack exclusion
 │   ├── render/                   own-config renderer: transports, balancers, observatory
@@ -211,7 +211,7 @@ assay check nyaa.si --top 10        # rank the pool by how well each location se
 | `assay check` | Site-to-location ranking through the alive pool (default cap 60 nodes; temp xray instances) |
 | `assay list` | Pool inventory by country/city, `--json` machine-readable twin |
 | `assay watch` | The daemon: plugin watchdog + scheduled waves + the supervised own core (what install enables) |
-| `assay rotate` | Rotation control surface: `now` (rotate every session at its next boundary), `status` (offline state, `--live` over the control socket, `--json`), `policies` (compiled return policies), `ca path` / `ca export` (trust instructions; never the key) |
+| `assay rotate` | Rotation control surface: `now` (rotate every session at its next boundary), `status` (offline state, `--live` over the control socket, `--json`), `policies` (compiled return policies) |
 | `assay xray-update` | Managed-core update: latest release, sha256-verify, `-test`, atomic replace with rollback |
 
 Every command accepts optional `-c <path>`; without it the config resolution order is the local-share default `~/.local/share/assay/config.toml`, then the deprecated legacy home location `~/.config/assay/config.toml` when it exists (still honored, with a loud move warning), then `./config.toml`, then configless built-in defaults — one file wins whole, nothing is ever merged, and the resolved source prints as a `config:` line.
@@ -221,10 +221,9 @@ Every command accepts optional `-c <path>`; without it the config resolution ord
 `[rotate]` turns assay into a client-facing **rotating HTTP proxy** that runs inside `assay watch`. A session (slot) is pinned to one exact pool exit; when a configured trigger fires, the session releases that node and acquires the next one from the pool. The local application keeps one proxy address while the remote service sees a rotating client identity.
 
 - **Exact exit through the slot balancer.** `slots` (1..64) sessions each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node (design §5.2: session → slot → user → rule → balancer → override → node tag); the shared pool and service balancers are never in the path.
-- **Triggers decide rotation.** `[[rotate.trigger]]` predicates cover status codes, headers/cookies, body prefixes, TTFB/total time, session age, request count and classified transport errors, combined with `all`/`any`/`not` (64 nodes, depth 8). Any HTTP-layer predicate requires `intercept = true`; without MITM only the counters and transport errors are observable.
+- **Triggers decide rotation.** `[[rotate.trigger]]` predicates cover status codes, headers/cookies, body prefixes, TTFB/total time, session age, request count and classified transport errors, combined with `all`/`any`/`not` (64 nodes, depth 8). Triggers observe plain-HTTP responses only: an HTTPS `CONNECT` is always an opaque tunnel, so no predicate sees inside it.
 - **Replay is bounded and honest.** A trigger decided before any response byte reaches the client can replay the buffered request on the next exit without touching the client connection (`silent_swap`, per-trigger override). `max_replay_body` bounds the buffer; `max_retries` and `retry_deadline` bound the attempts. A response whose bytes already reached the client is never replayed; at exhaustion the last complete response is returned unchanged when nothing was committed, and a classified `502` appears only when no complete response ever arrived.
 - **Return policies shape reuse.** `fixed` (cooldown ± jitter), `extract` (a deadline read from a header, JSON body or regex, scoped per node/pool/global with a gate where the scope requires one), `probe` (bounded health probing with backoff before reuse) and `chain` (AND steps); `on_missing`/`on_failure` choose fallback vs eviction, and the built-in `cycle` release is the default.
-- **MITM is opt-in and narrow.** `intercept = true` enables TLS interception only on `intercept_ports`, with `intercept_bypass` host globs. The CA certificate and its 0600 private key are created under `<data>/rotate/`; `assay rotate ca export` prints the path, SHA-256 fingerprint and trust instructions and never the key.
 - **QUIC is a separate opt-in.** `[rotate.quic]` adds an HTTP/3 CONNECT-UDP (RFC 9298) listener for MASQUE-capable clients; each flow holds one slot.
 
 Disabled (`enabled = false`, the default) the block changes nothing: the render is byte-identical to a build without rotation. Every knob, the return-policy grammar and the complete worked example are in [`config.example.toml`](config.example.toml).
@@ -233,9 +232,8 @@ Disabled (`enabled = false`, the default) the block changes nothing: the render 
 
 1. **L3/L4 traits belong to the exit host.** TTL, TCP window, MSS and timestamps are the exit machine's stack; a userspace proxy cannot make them match the client's OS. An observer correlating layers sees the exit host.
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
-3. **Certificate pinning and mTLS break MITM.** Interception fails loudly; pass-through traffic is unaffected, and pinning is not defeated.
-4. **The outer HTTP/3 handshake is quic-go's, not a browser's.** The inner QUIC handshake is the client's end to end, so no browser-identical QUIC is claimed. The outer connection is visible only to the local client (loopback by default).
-5. **Direct QUIC bypasses an HTTP proxy.** A client that sends UDP straight to a QUIC origin does not traverse rotation; only CONNECT-UDP clients in `[rotate.quic]` mode do. This is a protocol boundary stated honestly, not a hidden gap.
+3. **The outer HTTP/3 handshake is quic-go's, not a browser's.** The inner QUIC handshake is the client's end to end, so no browser-identical QUIC is claimed. The outer connection is visible only to the local client (loopback by default).
+4. **Direct QUIC bypasses an HTTP proxy.** A client that sends UDP straight to a QUIC origin does not traverse rotation; only CONNECT-UDP clients in `[rotate.quic]` mode do. This is a protocol boundary stated honestly, not a hidden gap.
 
 ## 🖥 Cross-platform
 
@@ -415,7 +413,7 @@ Activation drives the own core: `-test` gate → dated backup → atomic replace
 | `memory_gate_min_avail` | `1.5Gi` | heavy stages (fetch/parse/filter) hold while host `MemAvailable` is below this — the anti-swap-thrash gate |
 | `memory_gate_max_wait` | `30m` | per-stage gate wait budget; expired under the floor = the wave skips its remaining heavy stages loudly; `"0s"` disables the gate |
 
-**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): `enabled = false` keeps the render byte-identical; `http_port` is required when enabled; `slots`/`max_conns` bound sessions and accepted connections; `intercept = true` opts into MITM for the HTTP-layer triggers; `[rotate.quic]` adds the CONNECT-UDP listener; `[[rotate.return_policy]]` and `[[rotate.trigger]]` carry the return and rotation grammar. A non-loopback bind additionally requires `allow_non_loopback = true` plus the listener `username`/`password`.
+**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): `enabled = false` keeps the render byte-identical; `http_port` is required when enabled; `slots`/`max_conns` bound sessions and accepted connections; `[rotate.quic]` adds the CONNECT-UDP listener; `[[rotate.return_policy]]` and `[[rotate.trigger]]` carry the return and rotation grammar. A non-loopback bind additionally requires `allow_non_loopback = true` plus the listener `username`/`password`.
 
 ## 🔒 Security
 
@@ -428,7 +426,7 @@ Activation drives the own core: `-test` gate → dated backup → atomic replace
 - **Evidence discipline is per-node and through its own tunnel.** Exit geo is keyed on the exit IP observed through the node's connection (never the advertised host), each candidate's verdict rides its own battery record, and provenance markers (`self-report`, `self-report-https`, `doh-fallback`) stay next to the fields they describe.
 - **Byte-stability is pinned, not promised.** Color-off output, legacy verdict chips, and the machine-readable JSON twins are golden-pinned; probe-classification changes that must not alter output are proven byte-identical by tests.
 - **The rotation listener is closed by default.** It binds loopback; a non-loopback bind requires `allow_non_loopback = true` AND listener `username`/`password` (HTTP Basic). Every upstream leg authenticates per slot against the loopback-only `in-rot` inbound; the client never sees upstream credentials.
-- **MITM and control material stay private.** The interception CA, its 0600 private key, the control socket and its bearer-token file (both 0600) live under the data dir; `assay rotate ca export` prints the certificate path, SHA-256 fingerprint and trust instructions, never the key. Rotation events and counters carry classifications, not payloads.
+- **CA and control material stay private.** The CONNECT-UDP listener's CA, its 0600 private key, the control socket and its bearer-token file (both 0600) live under the data dir; no command prints the private key. Rotation events and counters carry classifications, not payloads.
 - **Rotation retries are bounded, and exhaustion is classified.** `max_replay_body`, `max_retries` and `retry_deadline` cap every attempt, and the four exhaustion outcomes are distinct: a stream whose bytes already reached the client is finished, never replayed and never error-injected; with nothing committed and a complete response in hand, that response is delivered unchanged (`forwardPlain` → `finishPlain`); with nothing committed and no complete response, the listener answers a classified `502`; and pool exhaustion — no node available and no cooling deadline within `exhaustion_wait` — answers `503` with `Retry-After: 1` (`writeAcquireFailure`, design §22.7/§22.17).
 
 ## 📊 Observability

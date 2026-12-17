@@ -375,6 +375,30 @@ func (h *proxyHarness) send(t *testing.T, raw string) {
 	require.NoError(t, err)
 }
 
+// copyChunkedDecoded relays only the chunk data (framing removed). Tests use it
+// to decode a scripted chunked response.
+func copyChunkedDecoded(dst io.Writer, src *bufio.Reader) error {
+	for {
+		line, err := readChunkLine(src)
+		if err != nil {
+			return err
+		}
+		size, err := parseChunkSize(line)
+		if err != nil {
+			return err
+		}
+		if size == 0 {
+			return copyTrailers(io.Discard, src)
+		}
+		if _, err = io.CopyN(dst, src, size); err != nil {
+			return err
+		}
+		if err = requireChunkCRLF(src); err != nil {
+			return err
+		}
+	}
+}
+
 // readResponse reads one full response: the parsed head, status and the
 // Content-Length/chunked/close body. Chunked bodies are decoded for assertions.
 func readResponse(t *testing.T, br *bufio.Reader) (*Head, int, []byte) {
@@ -506,6 +530,57 @@ func TestConnectTunnel(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(auth, "Basic "))
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(string(decoded), "rot-0:"), "slot user is the inbound account")
+}
+
+// TestHTTPSConnectIsOpaqueTunnel pins the interception removal: a CONNECT to
+// port 443 is an opaque tunnel. Client bytes reach the upstream and upstream
+// bytes reach the client byte for byte, no interception event is logged, and
+// the state directory that used to receive the interception CA gets no ca.pem.
+func TestHTTPSConnectIsOpaqueTunnel(t *testing.T) {
+	stateDir := t.TempDir()
+	clientBytes := make([]byte, 4096)
+	for i := range clientBytes {
+		clientBytes[i] = byte(i*7 + 3)
+	}
+	originBytes := make([]byte, 8192)
+	for i := range originBytes {
+		originBytes[i] = byte(i*13 + 11)
+	}
+	received := make(chan []byte, 1)
+	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		got := make([]byte, len(clientBytes))
+		_, _ = io.ReadFull(br, got)
+		received <- got
+		_, _ = conn.Write(originBytes)
+	}}
+	harness := newProxyHarness(t, testProxyConfig(), nil, nil, up, ServerOptions{})
+	// The interception CA was created in the engine's state directory. The
+	// harness engine starts without one, so the test points it at an empty
+	// directory before the first byte.
+	harness.engine.cfg.StateFileDir = stateDir
+
+	harness.send(t, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	harness.send(t, string(clientBytes))
+	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, len(originBytes))
+	_, err := io.ReadFull(harness.clientBR, got)
+	require.NoError(t, err)
+	assert.Equal(t, originBytes, got, "upstream bytes reach the client unchanged")
+
+	select {
+	case relayed := <-received:
+		assert.Equal(t, clientBytes, relayed, "client bytes reach the upstream unchanged")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client bytes never reached the upstream")
+	}
+
+	assert.NotContains(t, harness.logs.String(), "event=intercept")
+	entries, err := os.ReadDir(stateDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "the state directory receives no ca.pem")
 }
 
 // wireRecorder tees every byte the proxy writes into the upstream tunnel, so a
@@ -1049,12 +1124,11 @@ func TestProxyUpgradeForwardedAnd101Relayed(t *testing.T) {
 }
 
 // TestForwardedHeadByteIdentity pins the bytes the plain forwarding path
-// emits. Every expected string below was captured from the pre-change
-// buildForwardedHead+writeHead path in a clean checkout, so the test compares
-// today's bytes against the previous implementation rather than against a
-// reimplementation of it. Both the retained buildForwardedHead view (the MITM
-// path still uses it) and the plain path's forwardedFields+writeForwardedHead
-// must reproduce the same literals.
+// emits. Every expected string below was captured from the previous Head-based
+// writer (writeHead) in a clean checkout, so the test compares today's bytes
+// against the previous implementation rather than against a reimplementation
+// of it. The plain path's forwardedFields+writeForwardedHead must reproduce
+// the same literals.
 func TestForwardedHeadByteIdentity(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1103,10 +1177,6 @@ func TestForwardedHeadByteIdentity(t *testing.T) {
 			var plain bytes.Buffer
 			require.NoError(t, writeForwardedHead(&plain, method, target, version, forwardedFields(head.Fields)))
 			assert.Equal(t, tc.want, plain.String())
-
-			var mitm bytes.Buffer
-			require.NoError(t, writeHead(&mitm, buildForwardedHead(method, target, version, head.Fields)))
-			assert.Equal(t, tc.want, mitm.String(), "the Head-shaped path stays byte-identical")
 		})
 	}
 
