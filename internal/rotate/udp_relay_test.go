@@ -216,7 +216,7 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 	}
-	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
+	dial := func(ctx context.Context, _ string, _ *Slot) (UDPRelay, error) { return relay, ctx.Err() }
 	done := make(chan struct{})
 	go func() {
 		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters)
@@ -243,7 +243,7 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 	}
-	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
+	dial := func(ctx context.Context, _ string, _ *Slot) (UDPRelay, error) { return relay, ctx.Err() }
 	done := make(chan struct{})
 	go func() {
 		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 50*time.Millisecond, time.Now, dial, counters)
