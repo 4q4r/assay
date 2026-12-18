@@ -221,8 +221,7 @@ type liveStatus struct {
 	Readiness string `json:"readiness"`
 	Listener  struct {
 		Enabled bool   `json:"enabled"`
-		Bind    string `json:"bind"`
-		Port    int    `json:"port"`
+		Address string `json:"address"`
 	} `json:"listener"`
 	Pool struct {
 		Available int `json:"available"`
@@ -247,8 +246,8 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	}
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
-	_, _ = fmt.Fprintln(w, ui.Chip("listener:", fmt.Sprintf("enabled=%t bind=%s port=%d",
-		status.Listener.Enabled, status.Listener.Bind, status.Listener.Port), color))
+	_, _ = fmt.Fprintln(w, ui.Chip("listener:", fmt.Sprintf("enabled=%t address=%s",
+		status.Listener.Enabled, status.Listener.Address), color))
 	_, _ = fmt.Fprintln(w, ui.Chip("pool:", fmt.Sprintf(
 		"available=%d in_use=%d cooling=%d removed=%d",
 		status.Pool.Available, status.Pool.InUse, status.Pool.Cooling, status.Pool.Removed), color))

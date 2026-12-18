@@ -603,6 +603,9 @@ func TestStatusJSONShape(t *testing.T) {
 	counters, ok := decoded["counters"].(map[string]any)
 	require.True(t, ok)
 	assert.Contains(t, counters, "requests")
+	assert.Contains(t, counters, "udp_flows_open")
+	assert.Contains(t, counters, "udp_flows_total")
+	assert.Contains(t, counters, "udp_drops")
 
 	assert.NotContains(t, string(body), fixture.token)
 	assert.NotContains(t, string(body), "password")

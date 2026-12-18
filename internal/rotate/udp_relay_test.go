@@ -75,7 +75,7 @@ func TestUDPRelayRoundTrip(t *testing.T) {
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 	}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{User: "rot-0", Pass: "p"}, maxDatagram, 2*time.Second, time.Now, dial)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{User: "rot-0", Pass: "p"}, maxDatagram, 2*time.Second, time.Now, dial, nil)
 
 	// Send one datagram from "client" side.
 	frame := encodeSOCKS5UDPDatagram(echoAddr, []byte("ping"))
@@ -112,7 +112,7 @@ func TestUDPRelayReplySourcePreserved(t *testing.T) {
 		},
 	}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil)
 
 	client := mustUDPListener(t)
 	// Tell server where replies should go by first sending from client.
@@ -143,7 +143,7 @@ func TestUDPRelayOneUpstreamPerDestination(t *testing.T) {
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil)
 
 	client := mustUDPListener(t)
 	for range 2 {
@@ -162,19 +162,21 @@ func TestUDPRelayDropsOversize(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var sent atomic.Int32
+	counters := &Counters{}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) {
 		return &fakeUDPRelay{
 			sendFn: func(_ []byte, _ *net.UDPAddr) error { sent.Add(1); return nil },
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, 8, 2*time.Second, time.Now, dial)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, 8, 2*time.Second, time.Now, dial, counters)
 
 	client := mustUDPListener(t)
 	_, err := client.WriteToUDP(encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, []byte("123456789")), serverUDP.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
 	assert.EqualValues(t, 0, sent.Load())
+	assert.EqualValues(t, 1, counters.UDPDrops.Load())
 }
 
 func TestUDPRelayDropsFragments(t *testing.T) {
@@ -185,13 +187,14 @@ func TestUDPRelayDropsFragments(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var sent atomic.Int32
+	counters := &Counters{}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) {
 		return &fakeUDPRelay{
 			sendFn: func(_ []byte, _ *net.UDPAddr) error { sent.Add(1); return nil },
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters)
 
 	client := mustUDPListener(t)
 	frame := encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, []byte("x"))
@@ -200,6 +203,7 @@ func TestUDPRelayDropsFragments(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
 	assert.EqualValues(t, 0, sent.Load())
+	assert.EqualValues(t, 1, counters.UDPDrops.Load())
 }
 
 func TestUDPAssociationEndsWithControlConn(t *testing.T) {
@@ -207,6 +211,7 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 	controlServer, controlClient := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	counters := &Counters{}
 	relay := &fakeUDPRelay{
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
@@ -214,7 +219,7 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
 	done := make(chan struct{})
 	go func() {
-		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial)
+		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters)
 		close(done)
 	}()
 	_ = controlClient.Close()
@@ -223,6 +228,8 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("association did not end when control conn closed")
 	}
+	assert.EqualValues(t, 1, counters.FlowsTotal.Load())
+	assert.EqualValues(t, 0, counters.FlowsOpen.Load())
 }
 
 func TestUDPAssociationIdleTimeout(t *testing.T) {
@@ -231,6 +238,7 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	defer func() { _ = controlClient.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	counters := &Counters{}
 	relay := &fakeUDPRelay{
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
@@ -238,7 +246,7 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
 	done := make(chan struct{})
 	go func() {
-		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 50*time.Millisecond, time.Now, dial)
+		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 50*time.Millisecond, time.Now, dial, counters)
 		close(done)
 	}()
 	select {
@@ -246,6 +254,8 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("association did not end on idle timeout")
 	}
+	assert.EqualValues(t, 1, counters.FlowsTotal.Load())
+	assert.EqualValues(t, 0, counters.FlowsOpen.Load())
 }
 
 func TestUDPNoRetry(_ *testing.T) {

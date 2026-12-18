@@ -380,6 +380,9 @@ type controlCounterStatus struct {
 	ProbeFailures    uint64 `json:"probe_failures"`
 	ExtractFailures  uint64 `json:"extract_failures"`
 	GateHits         uint64 `json:"gate_hits"`
+	UDPFlowsOpen     int64  `json:"udp_flows_open"`
+	UDPFlowsTotal    uint64 `json:"udp_flows_total"`
+	UDPDrops         uint64 `json:"udp_drops"`
 }
 
 // status assembles the live object from engine accessors and the session
@@ -438,6 +441,9 @@ func (c *ControlServer) status() controlStatus {
 			ProbeFailures:    engine.counters.ProbeFailures.Load(),
 			ExtractFailures:  engine.counters.ExtractFailures.Load(),
 			GateHits:         engine.counters.GateHits.Load(),
+			UDPFlowsOpen:     engine.counters.FlowsOpen.Load(),
+			UDPFlowsTotal:    engine.counters.FlowsTotal.Load(),
+			UDPDrops:         engine.counters.UDPDrops.Load(),
 		}
 	}
 	if sessions != nil {

@@ -75,7 +75,9 @@ type Counters struct {
 	GateHits        atomic.Uint64 // rotation_gate_hits_total
 
 	// UDP association counters. FlowsOpen is the live association gauge;
-	// FlowsTotal counts every established association.
+	// FlowsTotal counts every established association. UDPDrops counts
+	// datagrams dropped by the association relay (oversize or FRAG != 0).
 	FlowsOpen  atomic.Int64  // rotation_quic_flows: live UDP associations (gauge)
 	FlowsTotal atomic.Uint64 // rotation_quic_flows_total: established UDP associations
+	UDPDrops   atomic.Uint64 // rotation_udp_drops_total: oversized/fragmented datagrams dropped
 }

@@ -149,8 +149,7 @@ func runRotate(t *testing.T, cfgPath string, args ...string) (string, error) {
 // shape with one binding and a non-zero request counter.
 func rotateStatusReply() string {
 	return `{"readiness":"ready",` +
-		`"listener":{"enabled":true,"bind":"127.0.0.1","port":8080},` +
-		`"quic":{"enabled":false,"port":0,"active_flows":0},` +
+		`"listener":{"enabled":true,"address":"127.0.0.1:8080"},` +
 		`"pool":{"available":2,"in_use":1,"cooling":0,"removed":0},` +
 		`"sessions":{"active":1,"opaque":0},` +
 		`"slots":[{"index":0,"tag":"de-01","key":"de-01|vless|a.example.com:443"}],` +
@@ -184,6 +183,7 @@ func TestStatusLiveCommand(t *testing.T) {
 	out, err := runRotate(t, cfgPath, "status", "--live")
 	require.NoError(t, err)
 	assert.Contains(t, out, "readiness: ready")
+	assert.Contains(t, out, "enabled=true address=127.0.0.1:8080")
 	assert.Contains(t, out, "active=1 opaque=0")
 	assert.Contains(t, out, "epoch: 4")
 	assert.Contains(t, out, "slot 0 -> de-01")

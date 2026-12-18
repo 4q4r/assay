@@ -208,7 +208,11 @@ func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ str
 	if idle <= 0 {
 		idle = 2 * time.Minute
 	}
-	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idle, s.clock.Now, s.upstreamUDPDialer())
+	var counters *Counters
+	if s.engine != nil {
+		counters = &s.engine.counters
+	}
+	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idle, s.clock.Now, s.upstreamUDPDialer(), counters)
 }
 
 func (s *Server) upstreamUDPDialer() func(context.Context, string, *Slot) (UDPRelay, error) {
