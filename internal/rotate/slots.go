@@ -109,6 +109,25 @@ func deriveSlotPassword(secret []byte, index int) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))[:slotPasswordLen]
 }
 
+// DeriveSlotAccounts returns the rendered in-rot inbound account map
+// (rot-0..rot-(slots-1) -> derived password) for the given slot-secret path.
+// It creates the secret file (0600 inside 0700) on first use if absent, so
+// one-shot `assay render` and the live daemon derive identical credentials.
+func DeriveSlotAccounts(secretFile string, slots int) (map[string]string, error) {
+	if slots < 1 {
+		return nil, fmt.Errorf("rotate: slots must be >= 1, got %d", slots)
+	}
+	secret, err := loadOrCreateSlotSecret(secretFile)
+	if err != nil {
+		return nil, err
+	}
+	accounts := make(map[string]string, slots)
+	for i := range slots {
+		accounts[slotUser(i)] = deriveSlotPassword(secret, i)
+	}
+	return accounts, nil
+}
+
 // loadOrCreateSlotSecret returns the 32-byte slot secret at path, creating it
 // (0600 file inside a 0700 directory) on first use and tightening any looser
 // pre-existing modes. The rotation engine is a singleton per SecretFile

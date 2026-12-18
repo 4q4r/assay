@@ -1,14 +1,14 @@
 package cli
 
-// The rotation supervisor (design §12.1, §12.3, §18.5): one owner for the
-// engine, the client-facing proxy, the control socket, the optional QUIC
-// listener and the pipeline sink. `assay watch` starts it after the core
-// manager's bootstrap phase and stops it BEFORE the core:
+// The rotation supervisor (design §12.1, §12.3): one owner for the
+// engine, the client-facing mixed proxy, the control socket and the pipeline
+// sink. `assay watch` starts it after the core manager's bootstrap phase and
+// stops it BEFORE the core.
 //
 //	start : engine (+secret/state) → triggers → proxy → control socket →
-//	        readiness listener (+ its poller) → optional QUIC → pipeline sink → live line
-//	stop  : stop accepting → control socket → QUIC flows/GOAWAY → bounded TCP
-//	        session drain → root ctx → engine ctx (state flush inside Run) → sink
+//	        readiness listener (+ its poller) → pipeline sink → live line
+//	stop  : stop accepting → control socket → bounded TCP session drain →
+//	        root ctx → engine ctx (state flush inside Run) → sink
 //
 // The readiness gate answers 503 + Retry-After from a cached snapshot until the
 // core reports healthy, so a rotation listener never proxies into a dead core
@@ -16,14 +16,11 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
-	"net/http"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -32,7 +29,6 @@ import (
 	"assay/internal/config"
 	"assay/internal/hotapply"
 	"assay/internal/pool"
-	"assay/internal/quic"
 	"assay/internal/rotate"
 )
 
@@ -40,10 +36,10 @@ const (
 	// rotationRetryAfter is the Retry-After hint on a 503 readiness refusal.
 	rotationRetryAfter = "1"
 	// rotationShutdownGrace bounds every drain step of Stop: a wedged session
-	// or QUIC flow never blocks the daemon's shutdown indefinitely. It must
-	// stay below the unit's TimeoutStopSec (1800s) and WatchdogSec (300s): the
-	// watchdog ping keeps running during Stop, so a step that outlived either
-	// bound would turn a bounded stop into a watchdog restart or a SIGKILL.
+	// never blocks the daemon's shutdown indefinitely. It must stay below the
+	// unit's TimeoutStopSec (1800s) and WatchdogSec (300s): the watchdog ping
+	// keeps running during Stop, so a step that outlived either bound would turn
+	// a bounded stop into a watchdog restart or a SIGKILL.
 	rotationShutdownGrace = 5 * time.Second
 	// readinessPollInterval is how often the ONE readiness poller refreshes
 	// the cached snapshot. It matches the 503 Retry-After hint.
@@ -71,10 +67,6 @@ const (
 	// that streams more is abandoned at the cap, because an oversized request
 	// must not hold the refusal goroutine.
 	readinessDrainLimit = 8 << 10
-	// rotateStateFileName is the engine's fixed persistence file name
-	// (internal/rotate/stateFileName). rotate.state_file carries the DIRECTORY
-	// plus this name; the config default spells exactly this path.
-	rotateStateFileName = "return-state.json"
 	// rotateBalancerPrefix is the renderer's slot balancer prefix (§3.3). The
 	// engine pins one balancer per slot.
 	rotateBalancerPrefix = "rot_"
@@ -121,13 +113,10 @@ type rotationSupervisor struct {
 	server   *rotate.Server
 	control  *rotate.ControlServer
 	listener *readinessListener
-	flows    rotate.FlowRegistry
 
-	quicServer *quic.Server
-
-	// The roots are the supervisor's lifetime: the listener, the control
-	// surface and the QUIC loop must observe ONE cancel, so they are held for
-	// the struct's whole life by design (not request-scoped).
+	// The roots are the supervisor's lifetime: the listener and the control
+	// surface must observe ONE cancel, so they are held for the struct's whole
+	// life by design (not request-scoped).
 	//
 	//nolint:containedctx // the daemon roots ARE the owner's lifetime, not a call scope.
 	rootCtx    context.Context
@@ -195,10 +184,6 @@ func newRotationSupervisor(
 		sup.Stop()
 		return nil, err
 	}
-	if err := sup.startQUIC(); err != nil {
-		sup.Stop()
-		return nil, err
-	}
 
 	installRotationState(sup.state)
 	engineDone := make(chan struct{})
@@ -208,12 +193,12 @@ func newRotationSupervisor(
 		engine.Run(sup.engineCtx)
 	}()
 
-	port := cfg.Rotate.HTTPPort
-	if addr, ok := sup.listener.Addr().(*net.TCPAddr); ok {
-		port = addr.Port
+	addr := cfg.RotateListenAddress()
+	if laddr, ok := sup.listener.Addr().(*net.TCPAddr); ok {
+		addr = laddr.String()
 	}
-	outf(sup.logWriter(), "rotation: supervisor live on %s:%d (slots=%d, quic=%t, control=%s)\n",
-		cfg.Rotate.Bind, port, cfg.Rotate.Slots, cfg.Rotate.QUIC.Enabled, sup.control.SocketPath())
+	outf(sup.logWriter(), "rotation: supervisor live on %s (slots=%d, control=%s)\n",
+		addr, cfg.Rotate.Slots, sup.control.SocketPath())
 	return sup, nil
 }
 
@@ -230,13 +215,7 @@ func (s *rotationSupervisor) logWriter() io.Writer {
 // predicates the render uses (design §11.1).
 func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, error) {
 	cfg := s.cfg
-	statePath := config.ExpandHome(cfg.Rotate.StateFile)
-	if base := filepath.Base(statePath); base != rotateStateFileName {
-		return nil, fmt.Errorf(
-			"rotate: state_file %s must be named %q — the engine writes that fixed file and "+
-				"relative readiness/persistence assume it (design §6.5.6)", statePath, rotateStateFileName)
-	}
-	stateDir := filepath.Dir(statePath)
+	stateDir := rotate.StateDir(cfg.DataDir)
 	triggerReturns := make(map[string]string, len(cfg.Rotate.Triggers))
 	for _, trigger := range cfg.Rotate.Triggers {
 		if trigger.Return != "" {
@@ -246,12 +225,11 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 	engineDeps := rotate.EngineDeps{Core: core, LogOut: s.logWriter(), ProbeDial: s.probeDialer()}
 	engine, err := rotate.New(rotate.EngineConfig{
 		Slots:            cfg.Rotate.Slots,
-		MaxConns:         cfg.Rotate.MaxConns,
 		AcquireTimeout:   cfg.Rotate.AcquireTimeout.Duration,
 		ExhaustionWait:   cfg.Rotate.ExhaustionWait.Duration,
 		BalancerPrefix:   rotateBalancerPrefix,
 		Selector:         rotateSelector(cfg.Rotate.Pool),
-		SecretFile:       filepath.Join(stateDir, "slot-secret"),
+		SecretFile:       rotate.SlotSecretFile(cfg.DataDir),
 		ProbeMaxParallel: cfg.Rotate.ProbeMaxParallel,
 		StateFileDir:     stateDir,
 		PoolReturn:       cfg.Rotate.Pool.Return,
@@ -268,13 +246,7 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 		live:   core.ListOutbounds,
 		out:    s.logWriter(),
 	}
-	// The CONNECT-UDP flow registry is built HERE (before the control socket)
-	// so the control surface can install its rotate fan-out during Start and the
-	// QUIC listener later consumes the same registry (§15.8.4).
-	if cfg.Rotate.QUIC.Enabled {
-		s.flows = rotate.NewFlowRegistry(engine, cfg.Rotate.QUIC.MaxFlows, s.logWriter())
-		s.state.flows = s.flows
-	}
+
 	return engine, nil
 }
 
@@ -282,7 +254,7 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 // inbound. The renderer binds it on the core loopback address (render emits
 // 127.0.0.1), and the proxy's own upstream dial uses the same address.
 func (s *rotationSupervisor) probeDialer() func(ctx context.Context, _ *rotate.Slot) (net.Conn, error) {
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.Rotate.InternalPort))
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(rotate.InternalHTTPPort))
 	dialer := &net.Dialer{Timeout: s.cfg.Rotate.DialTimeout.Duration}
 	return func(ctx context.Context, _ *rotate.Slot) (net.Conn, error) {
 		return dialer.DialContext(ctx, "tcp", address)
@@ -309,6 +281,21 @@ func (s *rotationSupervisor) newProxy(engine *rotate.Engine) (*rotate.Server, er
 	return server, nil
 }
 
+// serverDialForTest exposes the server dial seam for hermetic internal tests.
+func (s *rotationSupervisor) serverDialForTest() func(context.Context, string, string) (net.Conn, error) {
+	if s.server == nil {
+		return (&net.Dialer{}).DialContext
+	}
+	return s.server.DialForTest()
+}
+
+// setServerDialForTest replaces the server dial seam for hermetic internal tests.
+func (s *rotationSupervisor) setServerDialForTest(dial func(context.Context, string, string) (net.Conn, error)) {
+	if s.server != nil {
+		s.server.SetDialForTest(dial)
+	}
+}
+
 // startControl binds the loopback Unix socket. The socket appears only after the
 // token is loaded or generated (NewControlServer owns that ordering) and the
 // parent directory is 0700.
@@ -317,7 +304,7 @@ func (s *rotationSupervisor) startControl(server *rotate.Server) error {
 	for _, policy := range s.cfg.Rotate.ReturnPolicies {
 		policies = append(policies, policy.Name)
 	}
-	control, err := rotate.NewControlServer(server, s.cfg.Rotate, policies, s.logWriter())
+	control, err := rotate.NewControlServer(server, s.cfg.DataDir, s.cfg.RotateListenAddress(), policies, s.logWriter())
 	if err != nil {
 		return fmt.Errorf("rotate: control socket: %w", err)
 	}
@@ -325,30 +312,25 @@ func (s *rotationSupervisor) startControl(server *rotate.Server) error {
 		return fmt.Errorf("rotate: control socket: %w", err)
 	}
 	s.control = control
-	if s.flows != nil {
-		control.SetFlowCloser(s.flows.CloseAll)
-	}
 	return nil
 }
 
 // startListener binds the client-facing TCP listener behind the readiness gate
 // and launches the ONE goroutine that refreshes its snapshot.
 func (s *rotationSupervisor) startListener(server *rotate.Server) error {
-	address := net.JoinHostPort(s.cfg.Rotate.Bind, strconv.Itoa(s.cfg.Rotate.HTTPPort))
+	address := s.cfg.RotateListenAddress()
 	listen := net.ListenConfig{}
 	raw, err := listen.Listen(s.rootCtx, "tcp", address)
 	if err != nil {
 		return fmt.Errorf("rotate: listen on %s: %w", address, err)
 	}
 	logf := func(format string, args ...any) { outf(s.logWriter(), format, args...) }
-	s.listener = newReadinessListener(raw, logf)
+	s.listener = newReadinessListener(raw, server, logf)
 	s.startReadinessPoll()
 	serveDone := make(chan struct{})
 	s.serveDone = serveDone
 	go func() {
 		defer close(serveDone)
-		// acceptCtx ends the accept loop alone; sessionCtx (the root) stays
-		// alive until Stop's drain has joined the sessions it accepted.
 		if serveErr := server.Serve(s.acceptCtx, s.rootCtx, s.listener); serveErr != nil && s.acceptCtx.Err() == nil {
 			outf(s.logWriter(), "rotation: listener serve failed: %v\n", serveErr)
 		}
@@ -400,59 +382,12 @@ func (s *rotationSupervisor) startReadinessPoll() {
 	}()
 }
 
-// startQUIC wires the opt-in CONNECT-UDP listener when [rotate.quic] is enabled:
-// the rotation CA issues the leaf for the configured host, and the flow registry
-// is the engine's only slot seam for datagrams.
-func (s *rotationSupervisor) startQUIC() error {
-	if !s.cfg.Rotate.QUIC.Enabled {
-		return nil
-	}
-	stateDir := filepath.Dir(config.ExpandHome(s.cfg.Rotate.StateFile))
-	ca, err := rotate.LoadOrCreateCA(stateDir)
-	if err != nil {
-		return fmt.Errorf("rotate: quic CA: %w", err)
-	}
-	leaf, err := ca.Leaf(s.cfg.Rotate.QUIC.Host)
-	if err != nil {
-		return fmt.Errorf("rotate: quic leaf for %q: %w", s.cfg.Rotate.QUIC.Host, err)
-	}
-	server, err := quic.New(quic.Options{
-		Bind:            s.cfg.Rotate.QUIC.Bind,
-		Port:            s.cfg.Rotate.QUIC.Port,
-		TLS:             &tls.Config{Certificates: []tls.Certificate{*leaf}, MinVersion: tls.VersionTLS13},
-		InternalUDPPort: s.cfg.Rotate.InternalUDPPort,
-		MaxUDPPayload:   s.cfg.Rotate.QUIC.MaxUDPPayload,
-		IdleTimeout:     s.cfg.Rotate.IdleTimeout.Duration,
-		MaxSessionAge:   s.cfg.Rotate.MaxSessionAge.Duration,
-		RequireAuth:     s.cfg.Rotate.Username != "",
-		Username:        s.cfg.Rotate.Username,
-		Password:        s.cfg.Rotate.Password,
-		Flows:           s.flows,
-		LogOut:          s.logWriter(),
-	})
-	if err != nil {
-		return fmt.Errorf("rotate: quic listener: %w", err)
-	}
-	packet, err := server.Listen()
-	if err != nil {
-		return fmt.Errorf("rotate: quic listener: %w", err)
-	}
-	s.quicServer = server
-	go func() {
-		if serveErr := server.Serve(packet); serveErr != nil {
-			outf(s.logWriter(), "rotation: quic serve failed: %v\n", serveErr)
-		}
-	}()
-	return nil
-}
-
 // Stop unwinds the supervisor in the design's fixed order and is idempotent
 // (§12.1 step 3): stop accepting → close the control socket and unlink it →
-// close the QUIC flows with a bounded drain → drain the active TCP sessions up
-// to the stop bound → flush return-state.json → stop the scheduler (the
-// pipeline sink). The session context stays alive until the drain has joined
-// every accepted session, so closing the listener never aborts an in-flight
-// request.
+// drain the active TCP sessions up to the stop bound → flush return-state.json
+// → stop the scheduler (the pipeline sink). The session context stays alive
+// until the drain has joined every accepted session, so closing the listener
+// never aborts an in-flight request.
 func (s *rotationSupervisor) Stop() {
 	s.stopOnce.Do(s.stop)
 }
@@ -498,12 +433,6 @@ func (s *rotationSupervisor) stop() {
 	// 2. Close the control socket and unlink it.
 	if s.control != nil {
 		_ = s.control.Close()
-	}
-	// 3. Close the QUIC flows with a bounded drain.
-	if s.quicServer != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
-		_ = s.quicServer.Shutdown(shutdownCtx)
-		cancel()
 	}
 	// 4. Drain the active TCP sessions up to the stop bound. On expiry Drain
 	// closes the connections still registered and reports it, so a wedged
@@ -580,13 +509,14 @@ func clampSpeedFloor(value int64) int {
 // readinessListener is the client-facing listener's readiness gate. The core
 // health is NOT consulted here: one background poller refreshes a cached
 // snapshot, so Accept never blocks on a health round trip and one slow check
-// can never hold every connection in the backlog (design §12.1 step 2). A
-// not-ready snapshot gets the fixed 503 + Retry-After; a ready one hands the
-// untouched connection to the proxy.
+// can never hold every connection in the backlog. A not-ready snapshot refuses
+// in the client's own protocol and a ready one hands the untouched connection
+// to the proxy.
 type readinessListener struct {
-	inner net.Listener
-	ready atomic.Bool
-	logf  func(format string, args ...any)
+	inner  net.Listener
+	server *rotate.Server
+	ready  atomic.Bool
+	logf   func(format string, args ...any)
 
 	refused sync.Once
 }
@@ -594,8 +524,12 @@ type readinessListener struct {
 // newReadinessListener wraps a bound TCP listener with the readiness snapshot.
 // It starts NOT ready: a freshly bound listener refuses until the first healthy
 // poll, never proxying into a core nobody has checked yet.
-func newReadinessListener(inner net.Listener, logf func(format string, args ...any)) *readinessListener {
-	return &readinessListener{inner: inner, logf: logf}
+func newReadinessListener(
+	inner net.Listener,
+	server *rotate.Server,
+	logf func(format string, args ...any),
+) *readinessListener {
+	return &readinessListener{inner: inner, server: server, logf: logf}
 }
 
 // SetReady publishes the poller's latest snapshot.
@@ -625,19 +559,39 @@ func (l *readinessListener) refuse(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	l.refused.Do(func() {
 		if l.logf != nil {
-			l.logf("rotation: core not ready — answering %s until the health check passes\n",
-				http.StatusText(http.StatusServiceUnavailable))
+			l.logf("rotation: core not ready — refusing connections until the health check passes\n")
 		}
 	})
 	deadline := time.Now().Add(rotationRefuseDeadline)
-	_ = conn.SetWriteDeadline(deadline)
-	// Fixed response: no request is parsed (the client may be mid-CONNECT) and
-	// the body is empty, so the refusal never waits on the request.
-	_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
-		"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-	// The response is on the wire; read the pending request back so the close is
-	// graceful instead of abortive (readinessDrainBudget).
-	drainRefusedConn(conn, deadline)
+	_ = conn.SetDeadline(deadline)
+	sniffDeadline := time.Now().Add(50 * time.Millisecond)
+	if sniffDeadline.After(deadline) {
+		sniffDeadline = deadline
+	}
+	kind, rest, err := rotate.SniffProtocol(conn, sniffDeadline)
+	if err != nil {
+		// No bytes arrived (silent probe) or sniff failed: preserve the
+		// historical HTTP 503 refusal for unknown/idle clients.
+		_ = conn.SetWriteDeadline(deadline)
+		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
+			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		drainRefusedConn(conn, deadline)
+		return
+	}
+	switch kind {
+	case rotate.ProtocolSOCKS5:
+		if l.server != nil {
+			l.server.RefuseSOCKS5(conn, rest, deadline)
+		}
+	case rotate.ProtocolHTTP, rotate.ProtocolUnknown:
+		_ = conn.SetWriteDeadline(deadline)
+		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
+			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		drainRefusedConn(conn, deadline)
+	default:
+		// Future protocol kinds: close silently rather than guessing.
+		return
+	}
 }
 
 // drainRefusedConn consumes the peer's pending inbound bytes before the caller

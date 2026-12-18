@@ -92,26 +92,15 @@ func rotationTestDir(t *testing.T) string {
 func rotateTestConfig(t *testing.T) *config.Config {
 	t.Helper()
 	dir := rotationTestDir(t)
-	rotateDir := dir + "/rotate"
 	return &config.Config{
 		DataDir: dir,
 		Rotate: config.RotateConfig{
-			Enabled:         true,
-			Bind:            "127.0.0.1",
-			HTTPPort:        0,
-			Slots:           2,
-			MaxConns:        8,
-			InternalPort:    10812,
-			InternalUDPPort: 10813,
-			AcquireTimeout:  config.Duration{Duration: time.Second},
-			ExhaustionWait:  config.Duration{Duration: time.Second},
-			IdleTimeout:     config.Duration{Duration: time.Minute},
-			StateFile:       rotateDir + "/return-state.json",
-			Control: config.RotateControlConfig{
-				Socket:    rotateDir + "/control.sock",
-				TokenFile: rotateDir + "/control.token",
-			},
-			Pool: config.RotatePoolConfig{Service: "all", Order: "rtt"},
+			Listen:         "127.0.0.1:0",
+			Slots:          2,
+			AcquireTimeout: config.Duration{Duration: time.Second},
+			ExhaustionWait: config.Duration{Duration: time.Second},
+			IdleTimeout:    config.Duration{Duration: time.Minute},
+			Pool:           config.RotatePoolConfig{Service: "all", Order: "rtt"},
 		},
 	}
 }
@@ -123,7 +112,7 @@ func TestWatchReadiness503UntilHealthy(t *testing.T) {
 	listen := net.ListenConfig{}
 	inner, err := listen.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	listener := newReadinessListener(inner, func(string, ...any) {})
+	listener := newReadinessListener(inner, nil, func(string, ...any) {})
 	t.Cleanup(func() { _ = listener.Close() })
 
 	// One Accept call spans the whole contract: the loop refuses while the
@@ -216,7 +205,7 @@ func TestWatchSupervisorStartFailureUnwinds(t *testing.T) {
 	blocker, err := listen.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = blocker.Close() })
-	cfg.Rotate.HTTPPort = blocker.Addr().(*net.TCPAddr).Port
+	cfg.Rotate.Listen = blocker.Addr().String()
 
 	out := &syncWriter{}
 	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{
@@ -225,7 +214,7 @@ func TestWatchSupervisorStartFailureUnwinds(t *testing.T) {
 	}, out)
 	require.Error(t, err, "a taken client port must fail the start loud")
 	require.Nil(t, sup, "no half-built supervisor is returned")
-	require.NoFileExists(t, cfg.Rotate.Control.Socket,
+	require.NoFileExists(t, rotate.ControlSocketPath(cfg.DataDir),
 		"the owner closed the socket it opened before the failure")
 	require.Nil(t, currentRotationState(), "no sink survives a failed start")
 	require.NotContains(t, out.String(), "timed out",
@@ -267,7 +256,7 @@ func TestWatchFlushStateOnShutdown(t *testing.T) {
 
 	sup.Stop()
 
-	disk, err := rotate.Load(config.ExpandHome(cfg.Rotate.StateFile))
+	disk, err := rotate.Load(filepath.Join(rotate.StateDir(cfg.DataDir), "return-state.json"))
 	require.NoError(t, err)
 	require.NotEmpty(t, disk.Nodes, "shutdown must flush the persisted return deadline")
 	assert.Equal(t, "key-de-01", disk.Nodes[0].Key)
@@ -324,7 +313,7 @@ func TestRotateGuardRemoved(t *testing.T) {
 			HTTPPort:  corePort + 1,
 			Loglevel:  "warning",
 		},
-		Rotate: config.RotateConfig{Enabled: true},
+		Rotate: config.RotateConfig{Listen: "127.0.0.1:0"},
 	}
 	done := make(chan error, 1)
 	go func() { done <- runWatch(out, cfg, dep) }()
@@ -351,4 +340,32 @@ func TestRotateGuardRemoved(t *testing.T) {
 	require.Positive(t, stopIdx)
 	require.Positive(t, cleanIdx)
 	assert.Less(t, stopIdx, cleanIdx, "the supervisor stops before the daemon reports clean shutdown")
+}
+
+func TestOwnRenderKnobsPopulatesRotationRender(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dir,
+		Rotate: config.RotateConfig{
+			Listen: "127.0.0.1:18080",
+			Slots:  3,
+		},
+	}
+
+	knobs1, err := ownRenderKnobs(cfg)
+	require.NoError(t, err)
+	require.NotNil(t, knobs1.Rotation)
+	assert.True(t, knobs1.Rotation.Enabled)
+	assert.Equal(t, rotate.InternalHTTPPort, knobs1.Rotation.InternalPort)
+	assert.Equal(t, rotate.InternalUDPPort, knobs1.Rotation.InternalUDPPort)
+	assert.Equal(t, 3, knobs1.Rotation.Slots)
+	require.Len(t, knobs1.Rotation.Accounts, 3)
+	assert.NotEmpty(t, knobs1.Rotation.Accounts["rot-0"])
+	assert.NotEmpty(t, knobs1.Rotation.Accounts["rot-1"])
+	assert.NotEmpty(t, knobs1.Rotation.Accounts["rot-2"])
+
+	knobs2, err := ownRenderKnobs(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, knobs1.Rotation.Accounts, knobs2.Rotation.Accounts)
 }

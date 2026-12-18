@@ -2180,12 +2180,8 @@ func ExpandHome(p string) string {
 // §11.1, §7.5, §6.5.4, §6.5.5 and §11.2; keys without a stated default keep
 // their type's zero value.
 const (
-	rotateDefaultBind              = "127.0.0.1"
 	rotateDefaultSlots             = 8
-	rotateDefaultMaxConns          = 256
 	rotateDefaultMaxRetries        = 3
-	rotateDefaultInternalPort      = 10812
-	rotateDefaultInternalUDPPort   = 10813
 	rotateDefaultAcquireTimeout    = 5 * time.Second
 	rotateDefaultDialTimeout       = 10 * time.Second
 	rotateDefaultHandshakeTimeout  = 10 * time.Second
@@ -2202,8 +2198,6 @@ const (
 	rotateDefaultProbeResponseBody = 64 << 10
 	rotateDefaultClockSkew         = 5 * time.Second
 	rotateDefaultMaxClockSkew      = 24 * time.Hour
-	rotateDefaultMaxFlows          = 8
-	rotateDefaultMaxUDPPayload     = 1400
 	rotateMaxSlots                 = 64
 	rotateMaxConnsCeiling          = 4096
 	rotatePortMin                  = 1
@@ -2219,8 +2213,6 @@ const (
 	rotateExprMaxBodyLiteral       = 4 << 10
 	rotateRequestMaxBody           = 64 << 10
 	rotateRequestMaxResponseBody   = 16 << 20
-	rotateMinUDPPayload            = 1200
-	rotateMaxUDPPayload            = 1452
 	rotateMaxChainSteps            = 8
 	rotateMaxProbeAttempts         = 10
 	rotateStatusMin                = 100
@@ -2230,6 +2222,12 @@ const (
 // rotateExprMaxMilliseconds caps ttfb_ms_gt and total_ms_gt at the largest
 // value whose millisecond conversion still fits time.Duration.
 const rotateExprMaxMilliseconds = int64(math.MaxInt64) / int64(time.Millisecond)
+
+// Fixed internal rotation ports (loopback-only inbounds rendered by assay).
+const (
+	InternalHTTPPort = 10812
+	InternalUDPPort  = 10813
+)
 
 // Rotation enum spellings. Constants keep the validation, the defaults and
 // the reference checks on one spelling.
@@ -2263,12 +2261,6 @@ const (
 	rotateOrderRTT    = "rtt"
 	rotateOrderSpeed  = "speed"
 	rotateOrderStable = "stable"
-)
-
-// rotateHostnameRE accepts DNS hostnames: dot-separated labels of letters,
-// digits and inner hyphens.
-var rotateHostnameRE = regexp.MustCompile(
-	`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`,
 )
 
 // rotatePolicyNameRE is the documented return-policy name alphabet.
@@ -2318,18 +2310,15 @@ var rotateTransportErrors = map[string]bool{
 	"eof":     true,
 }
 
-// RotateConfig is the [rotate] table: the client-facing rotation proxy that
-// runs inside `assay watch`. Every switch is a plain bool — false is a
-// meaningful, safe value and there is no hidden third state; only a
-// trigger's silent_swap is an optional override (*bool, absence inherits).
+// RotateConfig is the [rotate] table: the mixed SOCKS5/HTTP rotation
+// listener that runs inside `assay watch`. Enabled state is derived from
+// Listen: an empty listen address means rotation is off.
 type RotateConfig struct {
-	Enabled            bool                 `toml:"enabled"`
-	Bind               string               `toml:"bind"`
-	HTTPPort           int                  `toml:"http_port"`
-	Slots              int                  `toml:"slots"`
-	MaxConns           int                  `toml:"max_conns"`
-	InternalPort       int                  `toml:"internal_port"`
-	InternalUDPPort    int                  `toml:"internal_udp_port"`
+	Listen string           `toml:"listen"`
+	Slots  int              `toml:"slots"`
+	Pool   RotatePoolConfig `toml:"pool"`
+
+	// Legacy/internal fields retained until Task 4 removes the rule engine.
 	AcquireTimeout     Duration             `toml:"acquire_timeout"`
 	DialTimeout        Duration             `toml:"dial_timeout"`
 	HandshakeTimeout   Duration             `toml:"handshake_timeout"`
@@ -2343,32 +2332,20 @@ type RotateConfig struct {
 	MaxReplayBody      ByteSize             `toml:"max_replay_body"`
 	InspectBody        ByteSize             `toml:"inspect_body"`
 	OpaqueRetryBuffer  ByteSize             `toml:"opaque_retry_buffer"`
-	AllowNonLoopback   bool                 `toml:"allow_non_loopback"`
-	Username           string               `toml:"username"`
-	Password           string               `toml:"password"`
 	ProbeMaxParallel   int                  `toml:"probe_max_parallel"`
-	StateFile          string               `toml:"state_file"`
-	Control            RotateControlConfig  `toml:"control"`
-	QUIC               RotateQUICConfig     `toml:"quic"`
-	Pool               RotatePoolConfig     `toml:"pool"`
 	ReturnPolicies     []ReturnPolicyConfig `toml:"return_policy"`
 	Triggers           []TriggerConfig      `toml:"trigger"`
 }
 
-// RotateControlConfig is the loopback Unix-socket control surface (§12.2).
-type RotateControlConfig struct {
-	Socket    string `toml:"socket"`
-	TokenFile string `toml:"token_file"`
-}
+// RotateEnabled reports whether the mixed rotation listener is configured.
+func (c *Config) RotateEnabled() bool { return c != nil && strings.TrimSpace(c.Rotate.Listen) != "" }
 
-// RotateQUICConfig is the opt-in CONNECT-UDP listener (§15.8).
-type RotateQUICConfig struct {
-	Enabled       bool   `toml:"enabled"`
-	Bind          string `toml:"bind"`
-	Port          int    `toml:"port"`
-	Host          string `toml:"host"`
-	MaxFlows      int    `toml:"max_flows"`
-	MaxUDPPayload int    `toml:"max_udp_payload"`
+// RotateListenAddress returns the configured mixed-proxy listen address.
+func (c *Config) RotateListenAddress() string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.Rotate.Listen)
 }
 
 // RotatePoolConfig is the [rotate.pool] selector: the same service predicates
@@ -2708,20 +2685,8 @@ func rotateRawPolicy(raw map[string]any, i int) map[string]any {
 
 // applyRotateListenerDefaults seeds the listener shape and probe capacity.
 func applyRotateListenerDefaults(r *RotateConfig, raw map[string]any) {
-	if !rotateHas(raw, "bind") {
-		r.Bind = rotateDefaultBind
-	}
 	if !rotateHas(raw, "slots") {
 		r.Slots = rotateDefaultSlots
-	}
-	if !rotateHas(raw, "max_conns") {
-		r.MaxConns = rotateDefaultMaxConns
-	}
-	if !rotateHas(raw, "internal_port") {
-		r.InternalPort = rotateDefaultInternalPort
-	}
-	if !rotateHas(raw, "internal_udp_port") {
-		r.InternalUDPPort = rotateDefaultInternalUDPPort
 	}
 	if !rotateHas(raw, "probe_max_parallel") {
 		r.ProbeMaxParallel = rotateDefaultProbeMaxParallel
@@ -2763,32 +2728,15 @@ func applyRotateBufferDefaults(r *RotateConfig, raw map[string]any) {
 	}
 }
 
-// applyRotateFileDefaults keeps the state and control artifacts under the
-// data dir. An empty value means "use the documented default" — the §11.1
-// annotated example spells all three keys as "" — the same empty-means-inherit
-// rule [rotate.quic].bind follows. A non-empty value stays authoritative.
+// applyRotateFileDefaults is intentionally empty in Task 3: rotation paths are
+// fixed under <data_dir>/rotate and are no longer config knobs.
 func applyRotateFileDefaults(c *Config, r *RotateConfig) {
-	if r.StateFile == "" {
-		r.StateFile = filepath.Join(c.DataDir, "rotate", "return-state.json")
-	}
-	if r.Control.Socket == "" {
-		r.Control.Socket = filepath.Join(c.DataDir, "rotate", "control.sock")
-	}
-	if r.Control.TokenFile == "" {
-		r.Control.TokenFile = filepath.Join(c.DataDir, "rotate", "control.token")
-	}
+	_ = c
+	_ = r
 }
 
-// applyRotateProtocolDefaults seeds the QUIC listener limits and the pool
-// selector.
+// applyRotateProtocolDefaults seeds the pool selector.
 func applyRotateProtocolDefaults(r *RotateConfig, raw map[string]any) {
-	rawQUIC := rotateSubTable(raw, "quic")
-	if !rotateHas(rawQUIC, "max_flows") {
-		r.QUIC.MaxFlows = rotateDefaultMaxFlows
-	}
-	if !rotateHas(rawQUIC, "max_udp_payload") {
-		r.QUIC.MaxUDPPayload = rotateDefaultMaxUDPPayload
-	}
 	rawPool := rotateSubTable(raw, "pool")
 	if !rotateHas(rawPool, "service") {
 		r.Pool.Service = rotatePoolAll
@@ -2857,7 +2805,7 @@ func rotateHasProbeExtract(r *RotateConfig) bool {
 }
 
 // validateRotate enforces every §11.2 rule as a hard error naming the TOML
-// key. Listener/QUIC checks run only for an active listener (a disabled
+// key. Listener checks run only for an active listener (a disabled
 // section is inert, §11.3); every other rule always applies.
 func validateRotate(c *Config) error {
 	if err := validateRotateStatic(c); err != nil {
@@ -2877,12 +2825,6 @@ func validateRotateStatic(c *Config) error {
 		return err
 	}
 	if err := validateRotateBuffers(r); err != nil {
-		return err
-	}
-	if err := validateRotatePaths(c); err != nil {
-		return err
-	}
-	if err := validateRotateBind(r); err != nil {
 		return err
 	}
 	if err := validateRotatePool(r); err != nil {
@@ -2910,29 +2852,16 @@ func validateRotateStatic(c *Config) error {
 // validateRotateActivation carries the listener checks that only matter for
 // an enabled section (§11.3: a disabled [rotate] is inert).
 func validateRotateActivation(c *Config) error {
-	r := &c.Rotate
-	if r.QUIC.Enabled && !r.Enabled {
-		return errors.New("rotate.quic.enabled = true requires rotate.enabled = true")
-	}
-	if !r.Enabled {
+	if !c.RotateEnabled() {
 		return nil
 	}
-	if err := validateRotateListener(c); err != nil {
-		return err
-	}
-	return validateRotateQUIC(c)
+	return validateRotateListen(c)
 }
 
 // validateRotateSizing carries the slot and connection bounds.
 func validateRotateSizing(r *RotateConfig) error {
 	if r.Slots < 1 || r.Slots > rotateMaxSlots {
 		return fmt.Errorf("rotate.slots must be within 1..%d", rotateMaxSlots)
-	}
-	if r.MaxConns < r.Slots {
-		return errors.New("rotate.max_conns must be >= rotate.slots")
-	}
-	if r.MaxConns > rotateMaxConnsCeiling {
-		return fmt.Errorf("rotate.max_conns must be <= %d", rotateMaxConnsCeiling)
 	}
 	if r.ProbeMaxParallel < 0 {
 		return errors.New("rotate.probe_max_parallel must be >= 0")
@@ -2990,55 +2919,36 @@ func validateRotateBuffers(r *RotateConfig) error {
 	return nil
 }
 
-// validateRotatePaths keeps the state file and the control surface inside the
-// data dir, and the control socket a .sock Unix path (§11.2 Control/State).
-func validateRotatePaths(c *Config) error {
-	r := &c.Rotate
-	if err := validateRotatePathUnderDataDir(c.DataDir, "rotate.state_file", r.StateFile); err != nil {
-		return err
-	}
-	if strings.Contains(r.Control.Socket, "://") {
-		return errors.New("rotate.control.socket must be a unix socket path, not a TCP address")
-	}
-	if !strings.HasSuffix(r.Control.Socket, ".sock") {
-		return errors.New("rotate.control.socket must end in .sock")
-	}
-	if err := validateRotatePathUnderDataDir(c.DataDir, "rotate.control.socket", r.Control.Socket); err != nil {
-		return err
-	}
-	return validateRotatePathUnderDataDir(c.DataDir, "rotate.control.token_file", r.Control.TokenFile)
-}
-
-// validateRotatePathUnderDataDir rejects a path that escapes the data dir.
-// Both sides are home-expanded first: data_dir may be spelled with "~"
-// while the state/control path is absolute under the expanded dir, and the
-// two spellings still name the same location.
-func validateRotatePathUnderDataDir(dataDir, key, p string) error {
-	rel, err := filepath.Rel(filepath.Clean(ExpandHome(dataDir)), filepath.Clean(ExpandHome(p)))
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%s must be under the assay data dir", key)
-	}
-	return nil
-}
-
-// validateRotateBind enforces the loopback default, the opt-in and the
-// both-or-neither listener auth (§17.1).
-func validateRotateBind(r *RotateConfig) error {
-	if (r.Username == "") != (r.Password == "") {
-		if r.Username == "" {
-			return errors.New("rotate.username must be set when rotate.password is set")
-		}
-		return errors.New("rotate.password must be set when rotate.username is set")
-	}
-	if rotateIsLoopbackBind(r.Bind) {
+func validateRotateListen(c *Config) error {
+	addr := strings.TrimSpace(c.Rotate.Listen)
+	if addr == "" {
 		return nil
 	}
-	if !r.AllowNonLoopback {
-		return errors.New("rotate.bind must be loopback unless rotate.allow_non_loopback = true")
+	host, portString, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("rotate.listen must be a loopback host:port: %w", err)
 	}
-	if r.Username == "" {
-		return errors.New("rotate.username and rotate.password are required when rotate.bind is non-loopback")
+	port, err := strconv.Atoi(portString)
+	if err != nil || port < rotatePortMin || port > rotatePortMax {
+		return fmt.Errorf("rotate.listen port must be within %d..%d", rotatePortMin, rotatePortMax)
 	}
+	if !rotateIsLoopbackBind(host) {
+		return errors.New("rotate.listen must bind to a loopback address (127.0.0.1, ::1, or localhost)")
+	}
+	if err := validateRotateCoreCollision(port, "rotate.listen", c.Core); err != nil {
+		return err
+	}
+	if err := validateRotateReservedCollision(port, "rotate.listen"); err != nil {
+		return err
+	}
+	// Fixed internal rotation ports must remain disjoint from core ports.
+	if err := validateRotateCoreCollision(InternalHTTPPort, "rotate internal http port", c.Core); err != nil {
+		return err
+	}
+	if err := validateRotateCoreCollision(InternalUDPPort, "rotate internal udp port", c.Core); err != nil {
+		return err
+	}
+	_ = addr
 	return nil
 }
 
@@ -3492,63 +3402,6 @@ func validateRotateTriggers(r *RotateConfig, names map[string]int) error {
 	return nil
 }
 
-// validateRotateListener carries the active-listener rules (§11.2 Listener).
-func validateRotateListener(c *Config) error {
-	return validateRotateListenerPort(c)
-}
-
-// validateRotateListenerPort validates the client-facing port and every
-// documented collision (§11.2, §11.3).
-func validateRotateListenerPort(c *Config) error {
-	r := &c.Rotate
-	if r.HTTPPort == 0 {
-		return errors.New("rotate.http_port must be set when rotate.enabled = true")
-	}
-	if !rotateInRange(r.HTTPPort) {
-		return fmt.Errorf("rotate.http_port must be within %d..%d", rotatePortMin, rotatePortMax)
-	}
-	if r.HTTPPort == r.InternalPort {
-		return errors.New("rotate.http_port must differ from rotate.internal_port")
-	}
-	if r.HTTPPort == r.InternalUDPPort {
-		return errors.New("rotate.http_port must differ from rotate.internal_udp_port")
-	}
-	if r.QUIC.Enabled && r.HTTPPort == r.QUIC.Port {
-		return errors.New("rotate.http_port must differ from rotate.quic.port")
-	}
-	if err := validateRotateCoreCollision(r.HTTPPort, "rotate.http_port", c.Core); err != nil {
-		return err
-	}
-	if err := validateRotateReservedCollision(r.HTTPPort, "rotate.http_port"); err != nil {
-		return err
-	}
-	return validateRotateInternalPorts(c)
-}
-
-// validateRotateInternalPorts keeps the loopback in-rot ports distinct.
-func validateRotateInternalPorts(c *Config) error {
-	r := &c.Rotate
-	if r.InternalPort == r.InternalUDPPort {
-		return errors.New("rotate.internal_port must differ from rotate.internal_udp_port")
-	}
-	if !rotateInRange(r.InternalPort) {
-		return fmt.Errorf("rotate.internal_port must be within %d..%d", rotatePortMin, rotatePortMax)
-	}
-	if !rotateInRange(r.InternalUDPPort) {
-		return fmt.Errorf("rotate.internal_udp_port must be within %d..%d", rotatePortMin, rotatePortMax)
-	}
-	if err := validateRotateCoreCollision(r.InternalPort, "rotate.internal_port", c.Core); err != nil {
-		return err
-	}
-	if err := validateRotateReservedCollision(r.InternalPort, "rotate.internal_port"); err != nil {
-		return err
-	}
-	if err := validateRotateCoreCollision(r.InternalUDPPort, "rotate.internal_udp_port", c.Core); err != nil {
-		return err
-	}
-	return validateRotateReservedCollision(r.InternalUDPPort, "rotate.internal_udp_port")
-}
-
 // validateRotateCoreCollision rejects a port colliding with the [core] ports.
 func validateRotateCoreCollision(port int, key string, core CoreConfig) error {
 	for _, other := range []struct {
@@ -3584,91 +3437,6 @@ func validateRotateReservedCollision(port int, key string) error {
 		}
 	}
 	return nil
-}
-
-// rotateInRange reports whether v is a valid TCP/UDP port.
-func rotateInRange(v int) bool {
-	return v >= rotatePortMin && v <= rotatePortMax
-}
-
-// validateRotateQUIC carries the QUIC listener rules (§11.2 QUIC).
-func validateRotateQUIC(c *Config) error {
-	r := &c.Rotate
-	q := &r.QUIC
-	if !q.Enabled {
-		return nil
-	}
-	if err := validateRotateQUICAddress(c, q); err != nil {
-		return err
-	}
-	if err := validateRotateQUICLimits(r, q); err != nil {
-		return err
-	}
-	bind := q.Bind
-	if bind == "" {
-		bind = r.Bind
-	}
-	if !rotateIsLoopbackBind(bind) && (!r.AllowNonLoopback || r.Username == "") {
-		return errors.New("rotate.quic.bind: a non-loopback bind requires rotate.allow_non_loopback = true " +
-			"and listener auth")
-	}
-	return nil
-}
-
-// validateRotateQUICAddress validates the QUIC port and host name.
-func validateRotateQUICAddress(c *Config, q *RotateQUICConfig) error {
-	r := &c.Rotate
-	if q.Port == 0 {
-		return errors.New("rotate.quic.port must be set when rotate.quic.enabled = true")
-	}
-	if !rotateInRange(q.Port) {
-		return fmt.Errorf("rotate.quic.port must be within %d..%d", rotatePortMin, rotatePortMax)
-	}
-	if q.Port == r.HTTPPort {
-		return errors.New("rotate.quic.port must differ from rotate.http_port")
-	}
-	if q.Port == r.InternalPort {
-		return errors.New("rotate.quic.port must differ from rotate.internal_port")
-	}
-	if q.Port == r.InternalUDPPort {
-		return errors.New("rotate.quic.port must differ from rotate.internal_udp_port")
-	}
-	if err := validateRotateCoreCollision(q.Port, "rotate.quic.port", c.Core); err != nil {
-		return err
-	}
-	if err := validateRotateReservedCollision(q.Port, "rotate.quic.port"); err != nil {
-		return err
-	}
-	if q.Host == "" {
-		return errors.New("rotate.quic.host must be set when rotate.quic.enabled = true")
-	}
-	if !rotateValidHost(q.Host) {
-		return errors.New("rotate.quic.host must be a DNS name or IP literal without scheme, port or path")
-	}
-	return nil
-}
-
-// validateRotateQUICLimits validates the per-flow and datagram bounds.
-func validateRotateQUICLimits(r *RotateConfig, q *RotateQUICConfig) error {
-	if q.MaxFlows < 1 || q.MaxFlows > r.Slots {
-		return errors.New("rotate.quic.max_flows must be within 1..rotate.slots")
-	}
-	if q.MaxUDPPayload < rotateMinUDPPayload || q.MaxUDPPayload > rotateMaxUDPPayload {
-		return fmt.Errorf("rotate.quic.max_udp_payload must be within %d..%d", rotateMinUDPPayload, rotateMaxUDPPayload)
-	}
-	return nil
-}
-
-// rotateValidHost accepts a DNS hostname or an IP literal without scheme,
-// port or path.
-func rotateValidHost(host string) bool {
-	if host == "" || strings.ContainsAny(host, "/: \t") {
-		return false
-	}
-	if net.ParseIP(host) != nil {
-		return true
-	}
-	return rotateHostnameRE.MatchString(host)
 }
 
 // validateRawExpr validates one decoded §8.2 tree: exactly one operator or

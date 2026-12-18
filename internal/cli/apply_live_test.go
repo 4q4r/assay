@@ -178,7 +178,11 @@ func renderBytesForApply(
 	cfg *config.Config, _ paths, sel *model.Selection, n *model.Node, routes []config.PoolRoute,
 ) ([]byte, []string, error) {
 	byKey := map[string]*model.Node{n.Key: n}
-	return render.RenderOwnConfig(sel, cfg.Core, toRenderRoutes(routes), byKey, nil, ownRenderKnobs(cfg))
+	knobs, err := ownRenderKnobs(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return render.RenderOwnConfig(sel, cfg.Core, toRenderRoutes(routes), byKey, nil, knobs)
 }
 
 func assertCoreAlive(t *testing.T, pid int, stage string) {

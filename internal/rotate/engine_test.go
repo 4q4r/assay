@@ -74,7 +74,6 @@ func engineNew(t *testing.T, core CoreAPI, slots int, timeout time.Duration) *En
 	t.Helper()
 	engine, err := New(EngineConfig{
 		Slots:          slots,
-		MaxConns:       slots * 4,
 		AcquireTimeout: timeout,
 		BalancerPrefix: "rot_",
 		SecretFile:     engineSecretPath(t),
@@ -401,7 +400,6 @@ func TestEngineRejectsRelativeSecretFile(t *testing.T) {
 	core := &engineFakeCore{}
 	_, err := New(EngineConfig{
 		Slots:      1,
-		MaxConns:   4,
 		SecretFile: "slot.secret",
 	}, EngineDeps{Core: core})
 	require.Error(t, err)
@@ -442,7 +440,6 @@ func TestEngineGeoJoinUnlockService(t *testing.T) {
 	core := &engineFakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		MaxConns:       4,
 		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		Selector:       pool.Selector{Service: pool.ServiceChatGPT},

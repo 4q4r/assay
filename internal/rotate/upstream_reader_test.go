@@ -302,7 +302,6 @@ func TestUpstreamReaderConcurrentTunnelsStayIsolated(t *testing.T) {
 
 	cfg := testProxyConfig()
 	cfg.Slots = heldTunnels + opaquePeers
-	cfg.MaxConns = cfg.Slots * 8
 	nodes := testNodes(cfg.Slots)
 	core := &engineFakeCore{}
 	engine := engineNew(t, core, cfg.Slots, time.Second)

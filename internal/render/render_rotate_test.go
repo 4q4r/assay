@@ -69,20 +69,22 @@ func rotateRender(t *testing.T, nodes []*model.Node, sel *model.Selection,
 // Enabled false, so the test proves the gate reads Enabled — not nil-ness.
 func rotateDisabledInput() *render.RotationRender {
 	return &render.RotationRender{
-		Enabled:      false,
-		InternalPort: 10812,
-		Slots:        8,
-		Accounts:     rotateAccounts(8),
+		Enabled:         false,
+		InternalPort:    10812,
+		InternalUDPPort: 10813,
+		Slots:           8,
+		Accounts:        rotateAccounts(8),
 	}
 }
 
 // rotateEnabledInput is the 8-slot enabled fixture.
 func rotateEnabledInput() *render.RotationRender {
 	return &render.RotationRender{
-		Enabled:      true,
-		InternalPort: 10812,
-		Slots:        8,
-		Accounts:     rotateAccounts(8),
+		Enabled:         true,
+		InternalPort:    10812,
+		InternalUDPPort: 10813,
+		Slots:           8,
+		Accounts:        rotateAccounts(8),
 	}
 }
 
@@ -165,16 +167,10 @@ func TestRenderRotateStructure(t *testing.T) {
 	require.True(t, ok, "accounts decode as a JSON array, not a map")
 	require.Len(t, accounts, slots, "exactly one account per slot")
 
-	// The UDP seam is off in this fixture: no in-rot-udp inbound is rendered.
-	// The UDP-enabled shape is pinned by the render_rotate_udp_test.go set.
-	rawInbounds, ok := m["inbounds"].([]any)
-	require.True(t, ok, "inbounds array present")
-	for _, raw := range rawInbounds {
-		im, isMap := raw.(map[string]any)
-		require.True(t, isMap, "inbound entry is an object")
-		assert.NotEqual(t, render.RotateUDPInboundTag, im["tag"],
-			"no rotation UDP inbound when UDPEnabled is false")
-	}
+	udp := ownInbound(t, m, render.RotateUDPInboundTag)
+	assert.Equal(t, "127.0.0.1", udp["listen"], "in-rot-udp binds loopback only")
+	assert.InDelta(t, 10813, udp["port"], 0.001, "in-rot-udp binds the caller's internal UDP port")
+	assert.Equal(t, "socks", udp["protocol"])
 	for i, raw := range accounts {
 		am, isMap := raw.(map[string]any)
 		require.True(t, isMap)
@@ -247,7 +243,7 @@ func TestRenderRotateStructure(t *testing.T) {
 		assert.Equal(t, apiIndex+1+i, rotIndices[i], "rot-slot-%d sits right after the api rule", i)
 		rule := rules[rotIndices[i]]
 		assert.Equal(t, fmt.Sprintf("rot-slot-%d", i), rule["ruleTag"])
-		assert.Equal(t, []any{"in-rot"}, rule["inboundTag"], "the rule matches ONLY the rotation inbound")
+		assert.Equal(t, []any{"in-rot", "in-rot-udp"}, rule["inboundTag"], "the rule matches both rotation inbounds")
 		assert.Equal(t, []any{fmt.Sprintf("rot-%d", i)}, rule["user"])
 		assert.Equal(t, fmt.Sprintf("rot_%d", i), rule["balancerTag"])
 		assert.Greater(t, poolIndex, rotIndices[i], "pool routes stay below the rotation rules")
@@ -386,7 +382,7 @@ func TestRenderRotateRejectsIncompleteSlots(t *testing.T) {
 		{
 			name: "missing credential",
 			rotation: &render.RotationRender{
-				Enabled: true, InternalPort: 10812, Slots: 2,
+				Enabled: true, InternalPort: 10812, InternalUDPPort: 10813, Slots: 2,
 				Accounts: map[string]string{"rot-0": "pass-0"},
 			},
 			wantErr: []string{"rot-1", "missing"},
@@ -394,7 +390,7 @@ func TestRenderRotateRejectsIncompleteSlots(t *testing.T) {
 		{
 			name: "empty password",
 			rotation: &render.RotationRender{
-				Enabled: true, InternalPort: 10812, Slots: 2,
+				Enabled: true, InternalPort: 10812, InternalUDPPort: 10813, Slots: 2,
 				Accounts: map[string]string{"rot-0": "pass-0", "rot-1": ""},
 			},
 			wantErr: []string{"rot-1", "empty password"},

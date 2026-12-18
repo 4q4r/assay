@@ -190,7 +190,9 @@ func TestStreamingWiring(t *testing.T) {
 	assert.NotNil(t, gotCfg.KnownAlive)
 	assert.NotNil(t, gotCfg.Client, "the hotapply client is always wired")
 	assert.NotNil(t, gotCfg.Out)
-	assert.Equal(t, ownRenderKnobs(cfg), gotCfg.Render)
+	wantRender, renderErr := ownRenderKnobs(cfg)
+	require.NoError(t, renderErr)
+	assert.Equal(t, wantRender, gotCfg.Render)
 	assert.Empty(t, gotCfg.Routes, "no pool routes configured")
 	assert.Equal(t, uint64(1), gotCfg.WaveSeq,
 		"the fresh wave-state read is shared with flushClassifier (increment = 1)")

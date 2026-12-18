@@ -185,7 +185,6 @@ func TestSynctestTimers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine, err := New(EngineConfig{
 			Slots:          1,
-			MaxConns:       4,
 			AcquireTimeout: time.Second,
 			BalancerPrefix: "rot_",
 			SecretFile:     engineSecretPath(t),

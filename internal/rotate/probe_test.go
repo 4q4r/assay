@@ -299,7 +299,6 @@ func TestProbeLogsNoPayload(t *testing.T) {
 	clock := newFakeClock()
 	engine, err := New(EngineConfig{
 		Slots:            3,
-		MaxConns:         8,
 		AcquireTimeout:   time.Second,
 		ProbeMaxParallel: 1,
 		PoolReturn:       "health",

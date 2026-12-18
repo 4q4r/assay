@@ -103,7 +103,6 @@ func TestEngineStableOrderFreshGeneration(t *testing.T) {
 	core := &engineFakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		MaxConns:       4,
 		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		Selector:       pool.Selector{Order: "stable"},
@@ -127,7 +126,6 @@ func TestEngineStableOrderSecondGeneration(t *testing.T) {
 	core := &engineFakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		MaxConns:       4,
 		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		Selector:       pool.Selector{Order: "stable"},

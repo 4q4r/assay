@@ -26,7 +26,6 @@ func BenchmarkOpenTunnel(b *testing.B) {
 	engine := benchEngine(b, 1, 4)
 	cfg := testProxyConfig()
 	cfg.Slots = 1
-	cfg.MaxConns = 4
 	server := NewServer(engine, cfg, nil, ServerOptions{
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var dialer net.Dialer
