@@ -156,7 +156,10 @@ func TestMixedPortSniff(t *testing.T) {
 			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
 			require.ErrorIs(t, err, io.ErrClosedPipe)
 		}
-		require.NoError(t, h.client.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+		if err := h.client.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+		}
 		buf := make([]byte, 1)
 		n, readErr := h.client.Read(buf)
 		assert.Zero(t, n)
@@ -171,7 +174,10 @@ func TestMixedPortSniff(t *testing.T) {
 			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
 			require.ErrorIs(t, err, io.ErrClosedPipe)
 		}
-		require.NoError(t, h.client.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+		if err := h.client.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+		}
 		buf := make([]byte, 1)
 		n, readErr := h.client.Read(buf)
 		assert.Zero(t, n)
