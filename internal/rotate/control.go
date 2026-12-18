@@ -23,9 +23,8 @@ import (
 	"assay/internal/config"
 )
 
-// Control-surface contract (§12.2): one newline-terminated JSON object per
+// Control-surface contract: one newline-terminated JSON object per
 // connection, at most 4 KiB, token-gated, loopback Unix stream socket only.
-// There is no TCP listener, no OS signal, and no unbounded read.
 const (
 	controlMaxBody          = 4 << 10
 	controlTimeout          = 2 * time.Second
@@ -64,7 +63,7 @@ var errControlOversized = errors.New("rotate: control request is oversized")
 // tunnel itself.
 type ControlServer struct {
 	server   *Server
-	cfg      config.RotateConfig
+	listen   string
 	policies []string
 	logs     io.Writer
 
@@ -72,7 +71,6 @@ type ControlServer struct {
 	token  []byte
 
 	sem      chan struct{}
-	closer   atomic.Pointer[func(string)]
 	draining atomic.Bool
 	closed   chan struct{}
 	once     sync.Once
@@ -85,22 +83,23 @@ type ControlServer struct {
 	owned bool
 }
 
-// NewControlServer validates the socket contract and loads (or creates) the
-// token. It performs no listening: Start binds the socket.
+// NewControlServer loads (or creates) the control token. It performs no
+// listening: Start binds the socket.
 func NewControlServer(
-	server *Server, cfg config.RotateConfig, policies []string, logs io.Writer,
+	server *Server, dataDir, listen string, policies []string, logs io.Writer,
 ) (*ControlServer, error) {
-	socket, err := resolveControlSocket(cfg.Control.Socket)
+	socket := ControlSocketPath(dataDir)
+	socket, err := resolveControlSocket(socket)
 	if err != nil {
 		return nil, err
 	}
-	token, err := loadOrCreateControlToken(config.ExpandHome(cfg.Control.TokenFile))
+	token, err := loadOrCreateControlToken(ControlTokenPath(dataDir))
 	if err != nil {
 		return nil, err
 	}
 	control := &ControlServer{
 		server:   server,
-		cfg:      cfg,
+		listen:   listen,
 		policies: append([]string(nil), policies...),
 		logs:     logs,
 		socket:   socket,
@@ -109,16 +108,6 @@ func NewControlServer(
 		closed:   make(chan struct{}),
 	}
 	return control, nil
-}
-
-// SetFlowCloser installs the optional QUIC flow-close hook (Task 11). The hook
-// runs asynchronously after a successful rotate and can never block the reply.
-func (c *ControlServer) SetFlowCloser(fn func(reason string)) {
-	if fn == nil {
-		c.closer.Store(nil)
-		return
-	}
-	c.closer.Store(&fn)
 }
 
 // SocketPath reports the bound (or to-be-bound) control socket path.
@@ -338,25 +327,6 @@ func (c *ControlServer) handleRotate(conn net.Conn) {
 	c.writeJSON(conn, reply)
 	c.logf("event=rotation_control verb=rotate epoch=%d marked=%d skipped=%d\n",
 		epoch, marked, opaque)
-	c.closeFlows(controlRotateVerb)
-}
-
-// closeFlows runs the optional flow-close hook asynchronously after the reply;
-// a panic inside it is confined to its goroutine.
-func (c *ControlServer) closeFlows(reason string) {
-	closer := c.closer.Load()
-	if closer == nil {
-		return
-	}
-	fn := *closer
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				c.logf("event=rotation_flow_close_panic panic=%v\n%s\n", recovered, debug.Stack())
-			}
-		}()
-		fn(reason)
-	}()
 }
 
 // Status shapes. Field names are documented in the task report; the object
@@ -364,7 +334,6 @@ func (c *ControlServer) closeFlows(reason string) {
 type controlStatus struct {
 	Readiness     string                `json:"readiness"`
 	Listener      controlListenerStatus `json:"listener"`
-	QUIC          controlQUICStatus     `json:"quic"`
 	Pool          controlPoolStatus     `json:"pool"`
 	Sessions      controlSessionStatus  `json:"sessions"`
 	Slots         []LiveSlot            `json:"slots"`
@@ -377,14 +346,7 @@ type controlStatus struct {
 
 type controlListenerStatus struct {
 	Enabled bool   `json:"enabled"`
-	Bind    string `json:"bind"`
-	Port    int    `json:"port"`
-}
-
-type controlQUICStatus struct {
-	Enabled     bool `json:"enabled"`
-	Port        int  `json:"port"`
-	ActiveFlows int  `json:"active_flows"`
+	Address string `json:"address"`
 }
 
 type controlPoolStatus struct {
@@ -418,6 +380,9 @@ type controlCounterStatus struct {
 	ProbeFailures    uint64 `json:"probe_failures"`
 	ExtractFailures  uint64 `json:"extract_failures"`
 	GateHits         uint64 `json:"gate_hits"`
+	UDPFlowsOpen     int64  `json:"udp_flows_open"`
+	UDPFlowsTotal    uint64 `json:"udp_flows_total"`
+	UDPDrops         uint64 `json:"udp_drops"`
 }
 
 // status assembles the live object from engine accessors and the session
@@ -432,13 +397,8 @@ func (c *ControlServer) status() controlStatus {
 	status := controlStatus{
 		Readiness: controlReadyState,
 		Listener: controlListenerStatus{
-			Enabled: c.cfg.Enabled,
-			Bind:    c.cfg.Bind,
-			Port:    c.cfg.HTTPPort,
-		},
-		QUIC: controlQUICStatus{
-			Enabled: c.cfg.QUIC.Enabled,
-			Port:    c.cfg.QUIC.Port,
+			Enabled: c.listen != "",
+			Address: c.listen,
 		},
 		Slots:    []LiveSlot{},
 		Gates:    []GateInfo{},
@@ -481,6 +441,9 @@ func (c *ControlServer) status() controlStatus {
 			ProbeFailures:    engine.counters.ProbeFailures.Load(),
 			ExtractFailures:  engine.counters.ExtractFailures.Load(),
 			GateHits:         engine.counters.GateHits.Load(),
+			UDPFlowsOpen:     engine.counters.FlowsOpen.Load(),
+			UDPFlowsTotal:    engine.counters.FlowsTotal.Load(),
+			UDPDrops:         engine.counters.UDPDrops.Load(),
 		}
 	}
 	if sessions != nil {

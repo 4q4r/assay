@@ -130,7 +130,6 @@ func TestStateFileCorruptHealsLoudly(t *testing.T) {
 	var logs bytes.Buffer
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		MaxConns:       4,
 		AcquireTimeout: time.Second,
 		SecretFile:     engineSecretPath(t),
 		StateFileDir:   dir,

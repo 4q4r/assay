@@ -26,6 +26,7 @@ type controlFixture struct {
 	server  *Server
 	control *ControlServer
 	cfg     config.RotateConfig
+	dataDir string
 	logs    *safeLog
 	token   string
 }
@@ -51,39 +52,34 @@ func shortSocketDir(t *testing.T) string {
 	return dir
 }
 
-// controlTestConfig is the baseline [rotate] block with control paths rooted in
-// one temp dir, so no test can touch a real socket or token.
-func controlTestConfig(t *testing.T) config.RotateConfig {
+// controlTestConfig returns the baseline [rotate] block and a temp data dir.
+// Task 3: control socket/token paths are fixed under dataDir/rotate/.
+func controlTestConfig(t *testing.T) (config.RotateConfig, string) {
 	t.Helper()
-	dir := shortSocketDir(t)
-	cfg := testProxyConfig()
-	cfg.Control = config.RotateControlConfig{
-		Socket:    filepath.Join(dir, "control", "rotate.sock"),
-		TokenFile: filepath.Join(dir, "token", "rotate.token"),
-	}
-	return cfg
+	return testProxyConfig(), shortSocketDir(t)
 }
 
 // newControlFixture builds engine + proxy server + started control server.
 func newControlFixture(t *testing.T) *controlFixture {
 	t.Helper()
-	cfg := controlTestConfig(t)
+	cfg, dataDir := controlTestConfig(t)
 	core := &engineFakeCore{}
 	engine := engineNew(t, core, 2, time.Second)
 	engine.Update(engineSelection(testNodes(2)...), nil, nil)
 	logs := &safeLog{}
 	server := NewServer(engine, cfg, nil, ServerOptions{LogOut: logs})
-	control, err := NewControlServer(server, cfg, []string{"cycle", "probe"}, logs)
+	control, err := NewControlServer(server, dataDir, "", []string{"cycle", "probe"}, logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
 	t.Cleanup(func() { _ = control.Close() })
-	raw, err := os.ReadFile(cfg.Control.TokenFile)
+	raw, err := os.ReadFile(ControlTokenPath(dataDir))
 	require.NoError(t, err)
 	return &controlFixture{
 		engine:  engine,
 		server:  server,
 		control: control,
 		cfg:     cfg,
+		dataDir: dataDir,
 		logs:    logs,
 		token:   strings.TrimSpace(string(raw)),
 	}
@@ -309,7 +305,7 @@ func TestControlPermissions(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
 	}
 
-	tokenInfo, err := os.Stat(fixture.cfg.Control.TokenFile)
+	tokenInfo, err := os.Stat(ControlTokenPath(fixture.dataDir))
 	require.NoError(t, err)
 	if runtime.GOOS != "windows" {
 		assert.Equal(t, os.FileMode(0o600), tokenInfo.Mode().Perm())
@@ -318,29 +314,12 @@ func TestControlPermissions(t *testing.T) {
 	assert.True(t, validControlToken(fixture.token))
 }
 
-// TestControlTCPAddressRefusedAtLoad pins the "no TCP" rule: a URL or an
-// address instead of an absolute .sock path is a load-time error and creates
-// no token.
-func TestControlTCPAddressRefusedAtLoad(t *testing.T) {
-	cfg := testProxyConfig()
-	for _, socket := range []string{
-		"tcp://127.0.0.1:9099",
-		"127.0.0.1:9099",
-		"control.sock",
-		filepath.Join(t.TempDir(), "control.socket"),
-	} {
-		dir := t.TempDir()
-		cfg.Control = config.RotateControlConfig{
-			Socket:    socket,
-			TokenFile: filepath.Join(dir, "token"),
-		}
-		server := NewServer(nil, testProxyConfig(), nil, ServerOptions{})
-		control, err := NewControlServer(server, cfg, nil, nil)
-		require.Error(t, err, "socket %q must be refused", socket)
-		require.Nil(t, control)
-		_, statErr := os.Stat(cfg.Control.TokenFile)
-		assert.True(t, os.IsNotExist(statErr), "a refused socket creates no token")
-	}
+// TestControlFixedPathsUnderRotateDir pins the fixed control socket/token
+// locations under dataDir/rotate.
+func TestControlFixedPathsUnderRotateDir(t *testing.T) {
+	dir := t.TempDir()
+	assert.Equal(t, filepath.Join(dir, "rotate", "control.sock"), ControlSocketPath(dir))
+	assert.Equal(t, filepath.Join(dir, "rotate", "control.token"), ControlTokenPath(dir))
 }
 
 // TestControlStaleSocketUnlinkedOnlyWhenNotLive pins startup ownership: a live
@@ -349,15 +328,15 @@ func TestControlTCPAddressRefusedAtLoad(t *testing.T) {
 func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 	t.Run("live socket refuses startup", func(t *testing.T) {
 		fixture := newControlFixture(t)
-		second, err := NewControlServer(fixture.server, fixture.cfg, nil, nil)
+		second, err := NewControlServer(fixture.server, fixture.dataDir, "", nil, nil)
 		require.NoError(t, err)
 		err = second.Start(context.Background())
 		require.ErrorIs(t, err, errControlAlreadyLive)
 	})
 
 	t.Run("refused socket is taken over", func(t *testing.T) {
-		cfg := controlTestConfig(t)
-		socket := cfg.Control.Socket
+		_, dataDir := controlTestConfig(t)
+		socket := ControlSocketPath(dataDir)
 		require.NoError(t, os.MkdirAll(filepath.Dir(socket), 0o700))
 		listenConfig := &net.ListenConfig{}
 		stale, err := listenConfig.Listen(context.Background(), "unix", socket)
@@ -369,8 +348,7 @@ func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 		_, err = os.Stat(socket)
 		require.NoError(t, err, "the crash leaves a stale socket behind")
 
-		server := NewServer(nil, cfg, nil, ServerOptions{})
-		control, err := NewControlServer(server, cfg, nil, nil)
+		control, err := NewControlServer(NewServer(nil, testProxyConfig(), nil, ServerOptions{}), dataDir, "", nil, nil)
 		require.NoError(t, err)
 		require.NoError(t, control.Start(context.Background()))
 		t.Cleanup(func() { _ = control.Close() })
@@ -378,13 +356,12 @@ func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 	})
 
 	t.Run("regular file is never deleted", func(t *testing.T) {
-		cfg := controlTestConfig(t)
-		socket := cfg.Control.Socket
+		_, dataDir := controlTestConfig(t)
+		socket := ControlSocketPath(dataDir)
 		require.NoError(t, os.MkdirAll(filepath.Dir(socket), 0o700))
 		require.NoError(t, os.WriteFile(socket, []byte("keep me"), 0o600))
 
-		server := NewServer(nil, cfg, nil, ServerOptions{})
-		control, err := NewControlServer(server, cfg, nil, nil)
+		control, err := NewControlServer(NewServer(nil, testProxyConfig(), nil, ServerOptions{}), dataDir, "", nil, nil)
 		require.NoError(t, err)
 		require.Error(t, control.Start(context.Background()))
 		raw, readErr := os.ReadFile(socket)
@@ -397,8 +374,8 @@ func TestControlStaleSocketUnlinkedOnlyWhenNotLive(t *testing.T) {
 // closed before it ever started refuses to bind, reports the closed state and
 // leaves no socket behind.
 func TestControlStartAfterCloseFails(t *testing.T) {
-	cfg := controlTestConfig(t)
-	control, err := NewControlServer(nil, cfg, nil, nil)
+	_, dataDir := controlTestConfig(t)
+	control, err := NewControlServer(nil, dataDir, "", nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = control.Close() })
 	require.NoError(t, control.Close())
@@ -414,7 +391,7 @@ func TestControlStartAfterCloseFails(t *testing.T) {
 // daemon's socket alone.
 func TestControlCloseDoesNotUnlinkForeignSocket(t *testing.T) {
 	fixture := newControlFixture(t)
-	second, err := NewControlServer(fixture.server, fixture.cfg, nil, nil)
+	second, err := NewControlServer(fixture.server, fixture.dataDir, "", nil, nil)
 	require.NoError(t, err)
 	require.ErrorIs(t, second.Start(context.Background()), errControlAlreadyLive)
 	require.NoError(t, second.Close())
@@ -429,12 +406,12 @@ func TestControlCloseDoesNotUnlinkForeignSocket(t *testing.T) {
 // TestControlCloseBeforeStartLeavesPath pins the never-started case: Close has
 // no claim on a path this instance never bound.
 func TestControlCloseBeforeStartLeavesPath(t *testing.T) {
-	cfg := controlTestConfig(t)
-	socket := cfg.Control.Socket
+	_, dataDir := controlTestConfig(t)
+	socket := ControlSocketPath(dataDir)
 	require.NoError(t, os.MkdirAll(filepath.Dir(socket), 0o700))
 	require.NoError(t, os.WriteFile(socket, []byte("keep me"), 0o600))
 
-	control, err := NewControlServer(nil, cfg, nil, nil)
+	control, err := NewControlServer(nil, dataDir, "", nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, control.Close())
 
@@ -447,7 +424,7 @@ func TestControlCloseBeforeStartLeavesPath(t *testing.T) {
 // response is not interrupted, and the reply returns while its origin is still
 // blocked.
 func TestRotateNowNonBlocking(t *testing.T) {
-	cfg := controlTestConfig(t)
+	cfg, dataDir := controlTestConfig(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	up := &fakeUpstream{}
@@ -460,11 +437,11 @@ func TestRotateNowNonBlocking(t *testing.T) {
 		_, _ = conn.Write(fakeReply{status: 200, body: "body-ok"}.raw())
 	}
 	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-	control, err := NewControlServer(harness.server, cfg, nil, harness.logs)
+	control, err := NewControlServer(harness.server, dataDir, "", nil, harness.logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
 	t.Cleanup(func() { _ = control.Close() })
-	rawToken, err := os.ReadFile(cfg.Control.TokenFile)
+	rawToken, err := os.ReadFile(ControlTokenPath(dataDir))
 	require.NoError(t, err)
 	token := strings.TrimSpace(string(rawToken))
 
@@ -511,7 +488,7 @@ func TestRotateNowNonBlocking(t *testing.T) {
 // session is marked, an open opaque CONNECT tunnel is skipped, and the tunnel
 // survives the rotate.
 func TestRotateNowCountsMarkedAndOpaque(t *testing.T) {
-	cfg := controlTestConfig(t)
+	cfg, dataDir := controlTestConfig(t)
 	up := &fakeUpstream{}
 	up.tunnel = func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
@@ -520,11 +497,11 @@ func TestRotateNowCountsMarkedAndOpaque(t *testing.T) {
 		return fakeReply{status: 200, body: "plain"}
 	}}
 	harness := newProxyHarness(t, cfg, nil, nil, plainUp, ServerOptions{})
-	control, err := NewControlServer(harness.server, cfg, nil, harness.logs)
+	control, err := NewControlServer(harness.server, dataDir, "", nil, harness.logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
 	t.Cleanup(func() { _ = control.Close() })
-	rawToken, err := os.ReadFile(cfg.Control.TokenFile)
+	rawToken, err := os.ReadFile(ControlTokenPath(dataDir))
 	require.NoError(t, err)
 	token := strings.TrimSpace(string(rawToken))
 
@@ -590,15 +567,21 @@ func TestStatusJSONShape(t *testing.T) {
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(body, &decoded))
 	for _, key := range []string{
-		"readiness", "listener", "quic", "pool", "sessions", "slots",
+		"readiness", "listener", "pool", "sessions", "slots",
 		"rotation_epoch", "gates", "next_return", "policies", "counters",
 	} {
 		assert.Contains(t, decoded, key)
 	}
+	assert.NotContains(t, decoded, "quic")
 	assert.Equal(t, "ready", decoded["readiness"])
 	assert.Equal(t, []any{}, decoded["gates"])
 	assert.Nil(t, decoded["next_return"])
 	assert.Equal(t, []any{"cycle", "probe"}, decoded["policies"])
+
+	listener, ok := decoded["listener"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, listener, "enabled")
+	assert.Contains(t, listener, "address")
 
 	pools, ok := decoded["pool"].(map[string]any)
 	require.True(t, ok)
@@ -620,6 +603,9 @@ func TestStatusJSONShape(t *testing.T) {
 	counters, ok := decoded["counters"].(map[string]any)
 	require.True(t, ok)
 	assert.Contains(t, counters, "requests")
+	assert.Contains(t, counters, "udp_flows_open")
+	assert.Contains(t, counters, "udp_flows_total")
+	assert.Contains(t, counters, "udp_drops")
 
 	assert.NotContains(t, string(body), fixture.token)
 	assert.NotContains(t, string(body), "password")
@@ -638,12 +624,12 @@ func (panicConn) SetDeadline(time.Time) error { return nil }
 // is served by the same control server.
 func TestControlHandlerPanicIsolated(t *testing.T) {
 	logs := &safeLog{}
-	cfg := controlTestConfig(t)
-	control, err := NewControlServer(nil, cfg, nil, logs)
+	_, dataDir := controlTestConfig(t)
+	control, err := NewControlServer(nil, dataDir, "", nil, logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
 	t.Cleanup(func() { _ = control.Close() })
-	rawToken, err := os.ReadFile(cfg.Control.TokenFile)
+	rawToken, err := os.ReadFile(ControlTokenPath(dataDir))
 	require.NoError(t, err)
 	token := strings.TrimSpace(string(rawToken))
 
@@ -659,12 +645,12 @@ func TestControlHandlerPanicIsolated(t *testing.T) {
 // instead of panicking into a closed connection, and status keeps working.
 func TestControlRotateWithoutEngineRepliesUnavailable(t *testing.T) {
 	logs := &safeLog{}
-	cfg := controlTestConfig(t)
-	control, err := NewControlServer(nil, cfg, nil, logs)
+	_, dataDir := controlTestConfig(t)
+	control, err := NewControlServer(nil, dataDir, "", nil, logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
 	t.Cleanup(func() { _ = control.Close() })
-	rawToken, err := os.ReadFile(cfg.Control.TokenFile)
+	rawToken, err := os.ReadFile(ControlTokenPath(dataDir))
 	require.NoError(t, err)
 	token := strings.TrimSpace(string(rawToken))
 

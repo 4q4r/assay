@@ -33,6 +33,7 @@ import (
 	"assay/internal/prune"
 	"assay/internal/rank"
 	"assay/internal/render"
+	"assay/internal/rotate"
 	"assay/internal/stats"
 	"assay/internal/store"
 	"assay/internal/stream"
@@ -933,6 +934,11 @@ func openStreamingSession(
 		outf(cmd.OutOrStdout(), "streaming: disabled — read probe journal: %v; nodes go live at the wave tail\n", err)
 		return nil
 	}
+	renderKnobs, err := ownRenderKnobs(cfg)
+	if err != nil {
+		outf(cmd.OutOrStdout(), "streaming: disabled — %v; nodes go live at the wave tail\n", err)
+		return nil
+	}
 	sess, err := streamOpen(stream.Config{
 		Cfg:           cfg,
 		Nodes:         nodes,
@@ -943,7 +949,7 @@ func openStreamingSession(
 		GeoBasePath:   p.geoBase,
 		WorkDir:       p.workDir,
 		WaveSeq:       waveSeq,
-		Render:        ownRenderKnobs(cfg),
+		Render:        renderKnobs,
 		Routes:        toRenderRoutes(cfg.Render.PoolRoutes),
 		Client:        hotapply.NewClient(coreXrayBin(cfg), cfg.Core.APIPort),
 		Out:           cmd.OutOrStdout(),
@@ -1455,14 +1461,31 @@ func ownCandidatePath(p paths) string {
 
 // ownRenderKnobs is the surviving [render] knob set the own config consumes
 // (the C-1 lesson: every consumer names its knobs explicitly — no silent
-// default drift).
-func ownRenderKnobs(cfg *config.Config) render.Config {
-	return render.Config{
+// default drift). When rotation is enabled it also derives the per-slot in-rot
+// credentials from the shared slot-secret file so rendered configs and the
+// rotation engine agree across restarts.
+func ownRenderKnobs(cfg *config.Config) (render.Config, error) {
+	rc := render.Config{
 		ObservatoryInterval: cfg.Render.ObservatoryInterval,
 		TCPMaxSeg:           cfg.Render.TCPMaxSeg,
 		TLSFingerprint:      cfg.Render.TLSFingerprint,
 		BalancerTolerance:   cfg.Render.BalancerTolerance,
 	}
+	if !cfg.RotateEnabled() {
+		return rc, nil
+	}
+	accounts, err := rotate.DeriveSlotAccounts(rotate.SlotSecretFile(cfg.DataDir), cfg.Rotate.Slots)
+	if err != nil {
+		return render.Config{}, fmt.Errorf("render: derive rotation slot accounts: %w", err)
+	}
+	rc.Rotation = &render.RotationRender{
+		Enabled:         true,
+		InternalPort:    rotate.InternalHTTPPort,
+		InternalUDPPort: rotate.InternalUDPPort,
+		Slots:           cfg.Rotate.Slots,
+		Accounts:        accounts,
+	}
+	return rc, nil
 }
 
 // runRenderOwnTarget is the own-config leg of the render stage (self-held
@@ -1495,8 +1518,12 @@ func runRenderOwnTarget(
 			return nil
 		}
 	}
+	renderKnobs, err := ownRenderKnobs(cfg)
+	if err != nil {
+		return err
+	}
 	own, warnings, err := render.RenderOwnConfig(sel, cfg.Core, toRenderRoutes(cfg.Render.PoolRoutes), byKey,
-		geoByKey, ownRenderKnobs(cfg))
+		geoByKey, renderKnobs)
 	if err != nil {
 		return err
 	}

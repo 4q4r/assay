@@ -27,7 +27,6 @@ func probeEngine(t *testing.T) *Engine {
 	t.Helper()
 	engine, err := New(EngineConfig{
 		Slots:          2,
-		MaxConns:       8,
 		AcquireTimeout: time.Second,
 		SecretFile:     engineSecretPath(t),
 	}, EngineDeps{Core: &engineFakeCore{}})

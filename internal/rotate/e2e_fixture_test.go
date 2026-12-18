@@ -4,6 +4,7 @@ package rotate
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -464,6 +465,272 @@ func e2eCacheDir(t *testing.T) string {
 // e2eRequest drives one proxied GET through the slot's inbound identity. The
 // destination host never resolves: the exit answers locally, so the only
 // network legs are the loopback hops the fixture owns.
+// e2eUDPExit is one fake SOCKS5 UDP exit: a TCP control listener that answers
+// UDP ASSOCIATE and a UDP relay socket bound to a distinct loopback address.
+// Every payload is forwarded to the shared UDP echo, which reports the source
+// address it observed, so the test can prove which exit carried the flow.
+type e2eUDPExit struct {
+	id       string
+	tag      string
+	bindIP   net.IP
+	listener net.Listener
+	echo     *net.UDPAddr
+	closed   chan struct{}
+	once     sync.Once
+}
+
+// e2eNewUDPExit binds the control listener and starts the accept loop.
+func e2eNewUDPExit(t *testing.T, id, tag string, bindIP net.IP, echo *net.UDPAddr) *e2eUDPExit {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	exit := &e2eUDPExit{id: id, tag: tag, bindIP: bindIP, listener: listener, echo: echo, closed: make(chan struct{})}
+	t.Cleanup(exit.close)
+	go exit.serve()
+	return exit
+}
+
+// port is the control listener's TCP port, the address Xray's SOCKS outbound
+// connects to.
+func (e *e2eUDPExit) port() int { return e.listener.Addr().(*net.TCPAddr).Port }
+
+func (e *e2eUDPExit) close() {
+	e.once.Do(func() {
+		close(e.closed)
+		_ = e.listener.Close()
+	})
+}
+
+func (e *e2eUDPExit) serve() {
+	for {
+		conn, err := e.listener.Accept()
+		if err != nil {
+			return
+		}
+		go e.associate(conn)
+	}
+}
+
+// associate performs the SOCKS5 method negotiation and the UDP ASSOCIATE
+// exchange, then relays datagrams until the control connection closes.
+func (e *e2eUDPExit) associate(control net.Conn) {
+	defer control.Close()
+	if err := e2eSocksGreeting(control); err != nil {
+		return
+	}
+	command, _, err := e2eSocksRequest(control)
+	if err != nil || command != 0x03 {
+		return
+	}
+	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: e.bindIP, Port: 0})
+	if err != nil {
+		return
+	}
+	defer relay.Close()
+	local := relay.LocalAddr().(*net.UDPAddr)
+	reply := []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	copy(reply[4:8], e.bindIP.To4())
+	binary.BigEndian.PutUint16(reply[8:], uint16(local.Port))
+	if _, err := control.Write(reply); err != nil {
+		return
+	}
+	controlClosed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, control)
+		close(controlClosed)
+	}()
+	go func() {
+		select {
+		case <-controlClosed:
+			_ = relay.Close()
+		case <-e.closed:
+			_ = relay.Close()
+		}
+	}()
+	e.relay(relay)
+}
+
+// relay moves payloads between the SOCKS5 UDP encapsulation and the echo. The
+// echo address identifies replies; every other datagram is a client request
+// whose source becomes the reply destination.
+func (e *e2eUDPExit) relay(relay *net.UDPConn) {
+	buffer := make([]byte, 65535)
+	var client *net.UDPAddr
+	for {
+		n, source, err := relay.ReadFromUDP(buffer)
+		if err != nil {
+			return
+		}
+		if source.Port == e.echo.Port && source.IP.Equal(e.echo.IP) {
+			if client == nil {
+				continue
+			}
+			if err := writeUDP(relay, e2eEncapsulate(source, buffer[:n]), client); err != nil {
+				return
+			}
+			continue
+		}
+		payload, target, ok := e2eDecapsulate(buffer[:n])
+		if !ok {
+			continue
+		}
+		client = source
+		if err := writeUDP(relay, payload, target); err != nil {
+			return
+		}
+	}
+}
+
+func writeUDP(conn *net.UDPConn, payload []byte, dst *net.UDPAddr) error {
+	_, err := conn.WriteToUDP(payload, dst)
+	return err
+}
+
+// e2eSocksGreeting accepts the no-auth method (the fixture exits are local and
+// unauthenticated; the outer in-rot-udp inbound carries the slot identity).
+func e2eSocksGreeting(control net.Conn) error {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(control, header); err != nil {
+		return err
+	}
+	methods := make([]byte, int(header[1]))
+	if _, err := io.ReadFull(control, methods); err != nil {
+		return err
+	}
+	_, err := control.Write([]byte{0x05, 0x00})
+	return err
+}
+
+// e2eSocksRequest decodes one SOCKS5 request and returns its command and
+// destination.
+func e2eSocksRequest(control net.Conn) (byte, *net.UDPAddr, error) {
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(control, header); err != nil {
+		return 0, nil, err
+	}
+	host, err := e2eReadSocksHost(control, header[3])
+	if err != nil {
+		return 0, nil, err
+	}
+	port := make([]byte, 2)
+	if _, err := io.ReadFull(control, port); err != nil {
+		return 0, nil, err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return 0, nil, fmt.Errorf("e2e socks request: unresolved host %q", host)
+	}
+	return header[1], &net.UDPAddr{IP: ip, Port: int(binary.BigEndian.Uint16(port))}, nil
+}
+
+func e2eReadSocksHost(control net.Conn, atyp byte) (string, error) {
+	switch atyp {
+	case 0x01:
+		raw := make([]byte, net.IPv4len)
+		if _, err := io.ReadFull(control, raw); err != nil {
+			return "", err
+		}
+		return net.IP(raw).String(), nil
+	case 0x04:
+		raw := make([]byte, net.IPv6len)
+		if _, err := io.ReadFull(control, raw); err != nil {
+			return "", err
+		}
+		return net.IP(raw).String(), nil
+	case 0x03:
+		length := make([]byte, 1)
+		if _, err := io.ReadFull(control, length); err != nil {
+			return "", err
+		}
+		raw := make([]byte, int(length[0]))
+		if _, err := io.ReadFull(control, raw); err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	default:
+		return "", fmt.Errorf("e2e socks request: unsupported address type %#x", atyp)
+	}
+}
+
+// e2eEncapsulate prefixes a payload with the SOCKS5 UDP request header for dst.
+func e2eEncapsulate(dst *net.UDPAddr, payload []byte) []byte {
+	frame := make([]byte, 0, 4+len(dst.IP)+2+len(payload))
+	frame = append(frame, 0, 0, 0)
+	if ip4 := dst.IP.To4(); ip4 != nil {
+		frame = append(frame, 0x01)
+		frame = append(frame, ip4...)
+	} else {
+		frame = append(frame, 0x04)
+		frame = append(frame, dst.IP.To16()...)
+	}
+	frame = binary.BigEndian.AppendUint16(frame, uint16(dst.Port))
+	return append(frame, payload...)
+}
+
+// e2eDecapsulate strips the SOCKS5 UDP request header. Fragmented datagrams
+// are dropped, mirroring the real proxy.
+func e2eDecapsulate(frame []byte) ([]byte, *net.UDPAddr, bool) {
+	if len(frame) < 4 || frame[0] != 0 || frame[1] != 0 || frame[2] != 0 {
+		return nil, nil, false
+	}
+	offset := 4
+	var ip net.IP
+	switch frame[3] {
+	case 0x01:
+		if len(frame) < offset+net.IPv4len+2 {
+			return nil, nil, false
+		}
+		ip = net.IP(frame[offset : offset+net.IPv4len])
+		offset += net.IPv4len
+	case 0x04:
+		if len(frame) < offset+net.IPv6len+2 {
+			return nil, nil, false
+		}
+		ip = net.IP(frame[offset : offset+net.IPv6len])
+		offset += net.IPv6len
+	case 0x03:
+		if len(frame) < offset+1 {
+			return nil, nil, false
+		}
+		hostLength := int(frame[offset])
+		offset++
+		if len(frame) < offset+hostLength+2 {
+			return nil, nil, false
+		}
+		host := string(frame[offset : offset+hostLength])
+		offset += hostLength
+		parsed := net.ParseIP(host)
+		if parsed == nil {
+			return nil, nil, false
+		}
+		ip = parsed
+	default:
+		return nil, nil, false
+	}
+	port := int(binary.BigEndian.Uint16(frame[offset : offset+2]))
+	return frame[offset+2:], &net.UDPAddr{IP: ip, Port: port}, true
+}
+
+// e2eNewEcho starts the shared UDP echo. Its reply names the source address it
+// observed and repeats the request payload.
+func e2eNewEcho(t *testing.T) (*net.UDPConn, *net.UDPAddr) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	go func() {
+		buffer := make([]byte, 65535)
+		for {
+			n, source, readErr := conn.ReadFromUDP(buffer)
+			if readErr != nil {
+				return
+			}
+			reply := fmt.Sprintf("exit=%s;echo=%s", source.IP.String(), buffer[:n])
+			_, _ = conn.WriteToUDP([]byte(reply), source)
+		}
+	}()
+	return conn, conn.LocalAddr().(*net.UDPAddr)
+}
+
 func (f *e2eFixture) e2eRequest(slot *Slot) (status int, exitHeader, body string, err error) {
 	proxyURL := &url.URL{
 		Scheme: "http",

@@ -59,7 +59,7 @@ func (f *fakeRotationEngine) recorded() ([]rotationUpdate, [][]string) {
 	return append([]rotationUpdate(nil), f.updates...), append([][]string(nil), f.reconciles...)
 }
 
-// fakeRotationFlows is the CONNECT-UDP flow-close seam double.
+// fakeRotationFlows is the flow-close seam double.
 type fakeRotationFlows struct {
 	mu      sync.Mutex
 	removed [][]string

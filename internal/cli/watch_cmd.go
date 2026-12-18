@@ -247,7 +247,7 @@ func (r *rotationRunner) stop() {
 func startRotationForWatch(
 	cfg *config.Config, deps watchDeps, gate rotationCoreGate, out io.Writer,
 ) (*rotationRunner, error) {
-	if !cfg.Rotate.Enabled {
+	if !cfg.RotateEnabled() {
 		return nil, nil //nolint:nilnil // "rotation disabled" is the nil runner, not an error.
 	}
 	starter := deps.startRotation
@@ -472,8 +472,12 @@ func ensureBootstrapLiveConfig(out io.Writer, cfg *config.Config, p paths) error
 	if _, err := os.Stat(ownLivePath(p)); err == nil {
 		return nil
 	}
+	renderKnobs, err := ownRenderKnobs(cfg)
+	if err != nil {
+		return fmt.Errorf("render bootstrap core config: %w", err)
+	}
 	own, warnings, err := render.RenderOwnConfig(nil, cfg.Core, toRenderRoutes(cfg.Render.PoolRoutes),
-		nil, nil, ownRenderKnobs(cfg))
+		nil, nil, renderKnobs)
 	if err != nil {
 		return fmt.Errorf("render bootstrap core config: %w", err)
 	}

@@ -3,8 +3,6 @@ package rotate
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -64,6 +62,8 @@ type Server struct {
 	logOut      io.Writer
 	dial        func(ctx context.Context, network, address string) (net.Conn, error)
 	sessions    *sessionRegistry
+	// internalUDPPort overrides InternalUDPPort for same-package tests.
+	internalUDPPort int
 }
 
 // NewServer builds the client-facing rotation proxy from the merged engine, the
@@ -100,6 +100,19 @@ func (s *Server) logf(format string, args ...any) {
 	_, _ = fmt.Fprintf(s.logOut, format, args...)
 }
 
+// DialForTest exposes the upstream dial seam for same-package/internal tests.
+func (s *Server) DialForTest() func(ctx context.Context, network, address string) (net.Conn, error) {
+	return s.dial
+}
+
+// SetDialForTest replaces the upstream dial seam for same-package/internal tests.
+func (s *Server) SetDialForTest(dial func(ctx context.Context, network, address string) (net.Conn, error)) {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	s.dial = dial
+}
+
 // Sessions exposes the server-owned session registry to the control surface;
 // it is an explicit dependency, never a global.
 //
@@ -107,14 +120,10 @@ func (s *Server) logf(format string, args ...any) {
 func (s *Server) Sessions() *sessionRegistry { return s.sessions }
 
 func (s *Server) upstreamAddr() string {
-	port := s.cfg.InternalPort
-	if port == 0 {
-		port = proxyDefaultInternal
-	}
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(InternalHTTPPort))
 }
 
-// Serve accepts client connections up to max_conns and hands each to a session
+// Serve accepts client connections up to maxConns and hands each to a session
 // goroutine. A permit is taken on accept, so the limit is a connection limit,
 // not a request limit.
 //
@@ -125,10 +134,6 @@ func (s *Server) upstreamAddr() string {
 // goroutine starts, so a Drain that begins after this loop returns cannot miss
 // a just-accepted connection.
 func (s *Server) Serve(acceptCtx, sessionCtx context.Context, listener net.Listener) error {
-	maxConns := s.cfg.MaxConns
-	if maxConns <= 0 {
-		maxConns = 256
-	}
 	permits := make(chan struct{}, maxConns)
 	for {
 		if acceptCtx.Err() != nil {
@@ -192,9 +197,12 @@ func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 }
 
 // serveSession runs one client session: keep-alive head loop, lazy slot
-// acquisition, CONNECT tunnels and the plain replay pipeline. The caller owns
-// registration and the connection close.
-func (s *Server) serveSession(ctx context.Context, conn net.Conn, handle *sessionHandle) {
+// acquisition, CONNECT tunnels and the plain replay pipeline.
+func (s *Server) serveSession( //nolint:cyclop // mixed-protocol dispatch
+	ctx context.Context,
+	conn net.Conn,
+	handle *sessionHandle,
+) {
 	defer func() { _ = conn.Close() }()
 	conn = newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
 	clientBR := bufio.NewReaderSize(conn, proxyReadBuffer)
@@ -206,6 +214,19 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, handle *sessio
 			s.engine.Release(slot)
 		}
 	}()
+
+	armHeadRead(conn, s.cfg.HandshakeTimeout.Duration)
+	firstByte, err := clientBR.Peek(1)
+	if err != nil {
+		return
+	}
+	if firstByte[0] == socks5Version {
+		s.handleSOCKS5(ctx, conn, clientBR)
+		return
+	}
+	if !looksLikeHTTPRequestStart(firstByte[0]) {
+		return
+	}
 
 	first := true
 	for {
@@ -298,6 +319,15 @@ func (s *Server) readRequestLine(conn net.Conn, head *Head) (string, string, str
 		return "", "", "", false
 	}
 	return method, target, version, true
+}
+
+func looksLikeHTTPRequestStart(b byte) bool {
+	switch b {
+	case 'A', 'B', 'C', 'D', 'G', 'H', 'L', 'M', 'N', 'O', 'P', 'R', 'S', 'T', 'U':
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) authorize(conn net.Conn, head *Head) bool {
@@ -418,30 +448,9 @@ func (s *Server) writeStatus(w io.Writer, status int, reason string, extra []Hea
 	_, _ = io.WriteString(w, builder.String())
 }
 
-func (s *Server) authRequired() bool {
-	return s.cfg.Username != "" || s.cfg.Password != ""
-}
+func (s *Server) authRequired() bool { return false }
 
-func (s *Server) authorized(fields []HeaderField) bool {
-	expected := []byte(s.cfg.Username + ":" + s.cfg.Password)
-	for _, field := range fields {
-		if !strings.EqualFold(field.Name, "Proxy-Authorization") {
-			continue
-		}
-		scheme, encoded, ok := strings.Cut(field.Value, " ")
-		if !ok || !strings.EqualFold(scheme, "Basic") {
-			continue
-		}
-		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
-		if err != nil {
-			continue
-		}
-		if subtle.ConstantTimeCompare(decoded, expected) == 1 {
-			return true
-		}
-	}
-	return false
-}
+func (s *Server) authorized(_ []HeaderField) bool { return true }
 
 // handleRequest routes one validated plain-HTTP request.
 func (s *Server) handleRequest(
@@ -457,6 +466,11 @@ func (s *Server) handleRequest(
 ) (bool, error) {
 	originTarget, hostport, err := requestDestination(head, method, target)
 	if err != nil {
+		if strings.HasPrefix(target, "/") && !strings.EqualFold(method, "CONNECT") {
+			if _, ok := firstFieldValue(head.Fields, "Host"); !ok {
+				return false, nil
+			}
+		}
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "invalid request target\n")
 		return false, err
 	}

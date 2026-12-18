@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,19 +24,19 @@ import (
 	"time"
 
 	"assay/internal/model"
+	"assay/internal/rotate"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// startInternalUpstream is the xray-inbound double: it answers the tunnel
-// CONNECT the proxy sends to [rotate].internal_port and hands the raw tunnel to
-// the test. The returned listener closes with the test (or earlier, explicitly).
-func startInternalUpstream(t *testing.T, onTunnel func(net.Conn, *bufio.Reader)) *net.TCPListener {
+func startInternalUpstreamOnPort(t *testing.T, port int, onTunnel func(net.Conn, *bufio.Reader)) *net.TCPListener {
 	t.Helper()
-	raw, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	listener := raw.(*net.TCPListener) // the loopback listen above yields a TCP listener.
+	raw, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Skipf("cannot bind fixed rotation internal port %d on this host: %v", port, err)
+	}
+	listener := raw.(*net.TCPListener)
 	t.Cleanup(func() { _ = listener.Close() })
 	go func() {
 		for {
@@ -113,7 +114,6 @@ func connectRotationProxy(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
 func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPort int) (*rotationSupervisor, *syncWriter) {
 	t.Helper()
 	cfg := rotateTestConfig(t)
-	cfg.Rotate.InternalPort = internalPort
 	out := &syncWriter{}
 	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{
 		core: &fakeRotationCore{tags: []string{"pool-de-01"}},
@@ -121,6 +121,17 @@ func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPo
 	}, out)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
+	// Rewrite internal upstream dial to the ephemeral fake upstream so tests do
+	// not depend on the fixed 10812 port (which may be occupied on the host).
+	if internalPort > 0 && internalPort != rotate.InternalHTTPPort {
+		origDial := sup.serverDialForTest()
+		sup.setServerDialForTest(func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address == net.JoinHostPort("127.0.0.1", strconv.Itoa(rotate.InternalHTTPPort)) {
+				address = net.JoinHostPort("127.0.0.1", strconv.Itoa(internalPort))
+			}
+			return origDial(ctx, network, address)
+		})
+	}
 	sup.engine.Update(
 		&model.Selection{Nodes: []model.SelectedNode{{
 			Tag: "pool-de-01", Key: "key-de-01", Country: "de", RTTMs: 20,
@@ -159,7 +170,7 @@ func TestWatchStopDrainsInFlightSession(t *testing.T) {
 	releaseSession := sync.OnceFunc(func() { close(release) })
 	defer releaseSession()
 
-	internalPort := startInternalUpstream(t, func(conn net.Conn, br *bufio.Reader) {
+	upstream := startInternalUpstreamOnPort(t, 0, func(conn net.Conn, br *bufio.Reader) {
 		if !readTestHead(br) {
 			return
 		}
@@ -167,7 +178,8 @@ func TestWatchStopDrainsInFlightSession(t *testing.T) {
 		<-release
 		_, _ = io.WriteString(conn,
 			"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
-	}).Addr().(*net.TCPAddr).Port
+	})
+	internalPort := upstream.Addr().(*net.TCPAddr).Port
 
 	gate := &fakeRotationGate{}
 	gate.healthy.Store(true)
@@ -237,9 +249,9 @@ func (g *slowRotationGate) Healthy(ctx context.Context) error {
 // never hold every connection in the backlog. Two clients dial concurrently
 // against a 750 ms gate; both refusals must arrive without waiting for it.
 func TestWatchReadinessAcceptsAreNotSerializedBehindHealth(t *testing.T) {
-	internalPort := startInternalUpstream(t, func(net.Conn, *bufio.Reader) {}).Addr().(*net.TCPAddr).Port
+	upstream := startInternalUpstreamOnPort(t, 0, func(net.Conn, *bufio.Reader) {})
 	gate := &slowRotationGate{delay: 750 * time.Millisecond}
-	sup, _ := startRotationTestSupervisor(t, gate, internalPort)
+	sup, _ := startRotationTestSupervisor(t, gate, upstream.Addr().(*net.TCPAddr).Port)
 	addr := sup.listener.Addr().String()
 
 	const clients = 2
@@ -280,7 +292,7 @@ func TestWatchReadinessAcceptsAreNotSerializedBehindHealth(t *testing.T) {
 // step 3: a session that never sends a byte is aborted when the stop bound
 // expires, Stop still returns, and nothing the supervisor started survives it.
 func TestWatchStopAbortsWedgedSessionAtBound(t *testing.T) {
-	upstream := startInternalUpstream(t, func(net.Conn, *bufio.Reader) {})
+	upstream := startInternalUpstreamOnPort(t, 0, func(net.Conn, *bufio.Reader) {})
 	gate := &fakeRotationGate{}
 	gate.healthy.Store(true)
 

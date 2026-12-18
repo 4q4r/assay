@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -182,7 +183,9 @@ type offlineStatus struct {
 // runRotateStatusOffline reads config + return-state.json. It never opens the
 // control socket: the command works with the daemon down.
 func runRotateStatusOffline(w io.Writer, res *config.Resolved, jsonOut, color bool) error {
-	statePath := config.ExpandHome(res.Config.Rotate.StateFile)
+	statePath := rotate.ControlTokenPath(res.Config.DataDir)
+	_ = statePath
+	statePath = filepath.Join(rotate.StateDir(res.Config.DataDir), "return-state.json")
 	disk, err := rotate.Load(statePath)
 	if err != nil {
 		return err
@@ -218,8 +221,7 @@ type liveStatus struct {
 	Readiness string `json:"readiness"`
 	Listener  struct {
 		Enabled bool   `json:"enabled"`
-		Bind    string `json:"bind"`
-		Port    int    `json:"port"`
+		Address string `json:"address"`
 	} `json:"listener"`
 	Pool struct {
 		Available int `json:"available"`
@@ -244,8 +246,8 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	}
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
-	_, _ = fmt.Fprintln(w, ui.Chip("listener:", fmt.Sprintf("enabled=%t bind=%s port=%d",
-		status.Listener.Enabled, status.Listener.Bind, status.Listener.Port), color))
+	_, _ = fmt.Fprintln(w, ui.Chip("listener:", fmt.Sprintf("enabled=%t address=%s",
+		status.Listener.Enabled, status.Listener.Address), color))
 	_, _ = fmt.Fprintln(w, ui.Chip("pool:", fmt.Sprintf(
 		"available=%d in_use=%d cooling=%d removed=%d",
 		status.Pool.Available, status.Pool.InUse, status.Pool.Cooling, status.Pool.Removed), color))
@@ -337,8 +339,8 @@ func (policyRandom) Float64() float64 { return 0.5 }
 // controlCall performs one control round trip: read the token, connect the
 // Unix socket, send the verb, decode the reply. Errors never include the token.
 func controlCall(cfg *config.Config, verb string, out any) error {
-	socket := config.ExpandHome(cfg.Rotate.Control.Socket)
-	tokenPath := config.ExpandHome(cfg.Rotate.Control.TokenFile)
+	socket := rotate.ControlSocketPath(cfg.DataDir)
+	tokenPath := rotate.ControlTokenPath(cfg.DataDir)
 	rawToken, err := os.ReadFile(tokenPath)
 	if err != nil {
 		return fmt.Errorf("daemon not running: control token %s is unavailable: %w", tokenPath, err)

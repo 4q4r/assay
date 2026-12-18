@@ -279,8 +279,6 @@ func testNodes(count int) []model.SelectedNode {
 func testProxyConfig() config.RotateConfig {
 	return config.RotateConfig{
 		Slots:             2,
-		MaxConns:          8,
-		InternalPort:      10812,
 		AcquireTimeout:    config.Duration{Duration: time.Second},
 		DialTimeout:       config.Duration{Duration: 2 * time.Second},
 		HandshakeTimeout:  config.Duration{Duration: 5 * time.Second},
@@ -459,11 +457,6 @@ func TestHeadFieldValueFirstDuplicateWins(t *testing.T) {
 	assert.Equal(t, "first.example", value, "the consumer answers with the first value in wire order")
 }
 
-func basicProxyAuth(t *testing.T, user, pass string) string {
-	t.Helper()
-	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
-}
-
 // TestHTTPForwardKeepAlive pins the plain path: two requests on one client
 // connection reuse one lazily acquired slot but open a fresh upstream CONNECT
 // each, and the proxy keeps the client connection alive.
@@ -620,7 +613,6 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 	core := &engineFakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		MaxConns:       4,
 		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		SecretFile:     secretPath,
@@ -634,7 +626,7 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 	engine.Release(slot)
 
 	cfg := testProxyConfig()
-	cfg.Slots, cfg.MaxConns = 1, 4
+	cfg.Slots = 1
 	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
 	}}
@@ -761,34 +753,6 @@ func TestChunkedFramingByteEquality(t *testing.T) {
 	assert.Equal(t, "chunked", te)
 	assert.Equal(t, []byte(rawChunks), up.capturedBody(t, 0),
 		"chunk sizes and extensions reach the origin byte for byte")
-}
-
-// TestProxyAuthorizationRequired pins the 407 challenge and that the client's
-// credential is never forwarded upstream.
-func TestProxyAuthorizationRequired(t *testing.T) {
-	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	cfg.Username = "u"
-	cfg.Password = "p"
-
-	unauthenticated := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-	unauthenticated.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	head, status := readResponseHeadOnly(t, unauthenticated.clientBR)
-	require.Equal(t, http.StatusProxyAuthRequired, status)
-	challenge, ok := headFieldValue(head.Fields, "Proxy-Authenticate")
-	require.True(t, ok)
-	assert.Equal(t, `Basic realm="assay"`, challenge)
-	attempts, _, _ := up.counters()
-	assert.Zero(t, attempts, "a rejected credential never reaches an upstream")
-
-	authenticated := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-	authenticated.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n"+
-		"Proxy-Authorization: "+basicProxyAuth(t, "u", "p")+"\r\n\r\n")
-	_, authenticatedStatus, _ := readResponse(t, authenticated.clientBR)
-	require.Equal(t, http.StatusOK, authenticatedStatus)
-	forwarded := up.capturedHead(t)
-	_, present := headFieldValue(forwarded.Fields, "Proxy-Authorization")
-	assert.False(t, present, "the client's proxy credential is never forwarded")
 }
 
 func readResponseHeadOnly(t *testing.T, br *bufio.Reader) (*Head, int) {

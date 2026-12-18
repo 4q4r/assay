@@ -20,6 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"assay/internal/config"
+	"assay/internal/rotate"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +37,7 @@ const refusalTestSlack = 500 * time.Millisecond
 // Windows aborts it with RST. Refuse never touches the wrapped listener, so a
 // nil inner listener is sufficient.
 func TestReadinessRefusalDrainsTheRequest(t *testing.T) {
-	listener := newReadinessListener(nil, func(string, ...any) {})
+	listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -79,7 +82,7 @@ func TestReadinessRefusalDrainsTheRequest(t *testing.T) {
 // immediately instead of waiting out the drain budget (design §12.1 step 2,
 // "fail loud, no hang").
 func TestReadinessRefusalAnswersBeforeDraining(t *testing.T) {
-	listener := newReadinessListener(nil, func(string, ...any) {})
+	listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -148,7 +151,7 @@ func TestRefusedDrainDeadlineBoundsAZeroDeadline(t *testing.T) {
 // towards rotationRefuseDeadline, and the response is always written first.
 func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	t.Run("silent client", func(t *testing.T) {
-		listener := newReadinessListener(nil, func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -171,7 +174,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	})
 
 	t.Run("over-cap client", func(t *testing.T) {
-		listener := newReadinessListener(nil, func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -219,7 +222,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	})
 
 	t.Run("peer that never reads", func(t *testing.T) {
-		listener := newReadinessListener(nil, func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -236,4 +239,44 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 		t.Logf("peer that never reads: refuse returned after %s (refuse deadline %s)",
 			elapsed, rotationRefuseDeadline)
 	})
+}
+
+func TestReadinessRefusalSOCKS5GetsSOCKS5Failure(t *testing.T) {
+	srv := rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{})
+	listener := newReadinessListener(nil, srv, func(string, ...any) {})
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+
+	refused := make(chan struct{})
+	go func() {
+		defer close(refused)
+		listener.refuse(server)
+	}()
+
+	require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err := io.WriteString(client, "\x05\x01\x00")
+	require.NoError(t, err)
+	method := make([]byte, 2)
+	_, err = io.ReadFull(client, method)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x05, 0x00}, method, "must negotiate SOCKS5 no-auth, never HTTP")
+
+	_, err = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+	require.NoError(t, err)
+	reply := make([]byte, 4)
+	_, err = io.ReadFull(client, reply)
+	require.NoError(t, err)
+	assert.Equal(t, byte(0x05), reply[0])
+	assert.Equal(t, byte(0x01), reply[1], "SOCKS5 general failure")
+	assert.NotEqual(t, byte('H'), reply[0], "must never write raw HTTP to SOCKS5 client")
+	rest := make([]byte, 6)
+	_, err = io.ReadFull(client, rest)
+	require.NoError(t, err)
+
+	_ = client.Close()
+	select {
+	case <-refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refuse did not return")
+	}
 }

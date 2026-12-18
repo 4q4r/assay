@@ -102,8 +102,7 @@ assay/
 │   ├── probe/                    real-xray probe engine: pre-filter, batches, halving
 │   ├── geo/                      classification battery: gate, ladder, consensus, hijack, media, risk
 │   ├── checker/                  site-check engine: temp instances, blockpage classifier, socks5h client, DNS/STUN
-│   ├── rotate/                   rotating proxy: exact-exit slots, trigger tree, replay/silent swap, return policies, CONNECT-UDP CA
-│   ├── quic/                     opt-in HTTP/3 CONNECT-UDP listener + SOCKS5 UDP relay with bounded queues
+│   ├── rotate/                   rotating proxy: mixed SOCKS5/HTTP listener, exact-exit slots, replay, and return policies
 │   ├── rank/                     selection: ranking, unbounded caps, hijack exclusion
 │   ├── render/                   own-config renderer: transports, balancers, observatory
 │   ├── activate/                 -test gate, backup, atomic replace of live.json
@@ -123,7 +122,7 @@ assay/
 ├── config.example.toml           every knob with its default, schema comments
 ├── LICENSE                       MIT
 ├── .golangci.yml                 strict lint gate
-└── go.mod / go.sum               Go 1.27, cobra, gopher-lua, fsnotify, lipgloss v2, quic-go (+masque-go)
+└── go.mod / go.sum               Go 1.27, cobra, gopher-lua, fsnotify, lipgloss v2
 ```
 
 ## 🚀 Quick Start
@@ -224,16 +223,15 @@ Every command accepts optional `-c <path>`; without it the config resolution ord
 - **Triggers decide rotation.** `[[rotate.trigger]]` predicates cover status codes, headers/cookies, body prefixes, TTFB/total time, session age, request count and classified transport errors, combined with `all`/`any`/`not` (64 nodes, depth 8). Triggers observe plain-HTTP responses only: an HTTPS `CONNECT` is always an opaque tunnel, so no predicate sees inside it.
 - **Replay is bounded and honest.** A trigger decided before any response byte reaches the client can replay the buffered request on the next exit without touching the client connection (`silent_swap`, per-trigger override). `max_replay_body` bounds the buffer; `max_retries` and `retry_deadline` bound the attempts. A response whose bytes already reached the client is never replayed; at exhaustion the last complete response is returned unchanged when nothing was committed, and a classified `502` appears only when no complete response ever arrived.
 - **Return policies shape reuse.** `fixed` (cooldown ± jitter), `extract` (a deadline read from a header, JSON body or regex, scoped per node/pool/global with a gate where the scope requires one), `probe` (bounded health probing with backoff before reuse) and `chain` (AND steps); `on_missing`/`on_failure` choose fallback vs eviction, and the built-in `cycle` release is the default.
-- **QUIC is a separate opt-in.** `[rotate.quic]` adds an HTTP/3 CONNECT-UDP (RFC 9298) listener for MASQUE-capable clients; each flow holds one slot.
+- **UDP rides SOCKS5 UDP ASSOCIATE.** The same mixed listener accepts SOCKS5 UDP ASSOCIATE and relays datagrams through the loopback rotation UDP inbound; the association ends when the control connection closes or the idle timeout expires.
 
-Disabled (`enabled = false`, the default) the block changes nothing: the render is byte-identical to a build without rotation. Every knob, the return-policy grammar and the complete worked example are in [`config.example.toml`](config.example.toml).
+Disabled (`listen` empty, the default) the block changes nothing: the render is byte-identical to a build without rotation. Every knob and the complete worked example are in [`config.example.toml`](config.example.toml).
 
 ### Honest limits
 
 1. **L3/L4 traits belong to the exit host.** TTL, TCP window, MSS and timestamps are the exit machine's stack; a userspace proxy cannot make them match the client's OS. An observer correlating layers sees the exit host.
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
-3. **The outer HTTP/3 handshake is quic-go's, not a browser's.** The inner QUIC handshake is the client's end to end, so no browser-identical QUIC is claimed. The outer connection is visible only to the local client (loopback by default).
-4. **Direct QUIC bypasses an HTTP proxy.** A client that sends UDP straight to a QUIC origin does not traverse rotation; only CONNECT-UDP clients in `[rotate.quic]` mode do. This is a protocol boundary stated honestly, not a hidden gap.
+3. **Direct UDP bypasses an HTTP proxy.** A client that sends UDP straight to an origin does not traverse rotation; only SOCKS5 UDP ASSOCIATE clients use the rotation UDP path.
 
 ## 🖥 Cross-platform
 
@@ -413,7 +411,7 @@ Activation drives the own core: `-test` gate → dated backup → atomic replace
 | `memory_gate_min_avail` | `1.5Gi` | heavy stages (fetch/parse/filter) hold while host `MemAvailable` is below this — the anti-swap-thrash gate |
 | `memory_gate_max_wait` | `30m` | per-stage gate wait budget; expired under the floor = the wave skips its remaining heavy stages loudly; `"0s"` disables the gate |
 
-**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): `enabled = false` keeps the render byte-identical; `http_port` is required when enabled; `slots`/`max_conns` bound sessions and accepted connections; `[rotate.quic]` adds the CONNECT-UDP listener; `[[rotate.return_policy]]` and `[[rotate.trigger]]` carry the return and rotation grammar. A non-loopback bind additionally requires `allow_non_loopback = true` plus the listener `username`/`password`.
+**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): an empty `listen` keeps the render byte-identical; when set, `listen` is the loopback mixed SOCKS5/HTTP address and `slots` bounds concurrent exits (1..64). `[[rotate.return_policy]]` and `[[rotate.trigger]]` carry the return and rotation grammar.
 
 ## 🔒 Security
 
@@ -425,8 +423,8 @@ Activation drives the own core: `-test` gate → dated backup → atomic replace
 - **Ingest hygiene is a hard filter.** Links outside the `[filter].protocols` allowlist, without `reality`/`tls` security, or carrying `allowInsecure` never reach the cold base; every wave re-filters and re-probes — trust extends only to the most recent evidence.
 - **Evidence discipline is per-node and through its own tunnel.** Exit geo is keyed on the exit IP observed through the node's connection (never the advertised host), each candidate's verdict rides its own battery record, and provenance markers (`self-report`, `self-report-https`, `doh-fallback`) stay next to the fields they describe.
 - **Byte-stability is pinned, not promised.** Color-off output, legacy verdict chips, and the machine-readable JSON twins are golden-pinned; probe-classification changes that must not alter output are proven byte-identical by tests.
-- **The rotation listener is closed by default.** It binds loopback; a non-loopback bind requires `allow_non_loopback = true` AND listener `username`/`password` (HTTP Basic). Every upstream leg authenticates per slot against the loopback-only `in-rot` inbound; the client never sees upstream credentials.
-- **CA and control material stay private.** The CONNECT-UDP listener's CA, its 0600 private key, the control socket and its bearer-token file (both 0600) live under the data dir; no command prints the private key. Rotation events and counters carry classifications, not payloads.
+- **The rotation listener is closed by default.** It binds loopback when `listen` is set and is off when `listen` is empty. Every upstream leg authenticates per slot against the loopback-only `in-rot`/`in-rot-udp` inbounds; the client never sees upstream credentials.
+- **Control material stays private.** The control socket and its bearer-token file (both 0600) live under `<data_dir>/rotate/`; no command prints the token. Rotation events and counters carry classifications, not payloads.
 - **Rotation retries are bounded, and exhaustion is classified.** `max_replay_body`, `max_retries` and `retry_deadline` cap every attempt, and the four exhaustion outcomes are distinct: a stream whose bytes already reached the client is finished, never replayed and never error-injected; with nothing committed and a complete response in hand, that response is delivered unchanged (`forwardPlain` → `finishPlain`); with nothing committed and no complete response, the listener answers a classified `502`; and pool exhaustion — no node available and no cooling deadline within `exhaustion_wait` — answers `503` with `Retry-After: 1` (`writeAcquireFailure`, design §22.7/§22.17).
 
 ## 📊 Observability

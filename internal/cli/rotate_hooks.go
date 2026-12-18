@@ -24,10 +24,10 @@ type rotationEngine interface {
 	Reconcile(liveTags []string)
 }
 
-// rotationFlowCloser closes the CONNECT-UDP flows pinned to nodes that left the
-// live pool (design §15.8.4). The tag slice follows CloseRemoved's contract:
+// rotationFlowCloser closes transport flows pinned to nodes that left the
+// live pool. The tag slice follows CloseRemoved's contract:
 // nil = no information (nothing closes), an empty non-nil set = nothing is
-// live (every flow closes). A nil closer is inert (QUIC disabled).
+// live (every flow closes). A nil closer is inert.
 type rotationFlowCloser interface {
 	CloseRemoved(liveTags []string)
 }

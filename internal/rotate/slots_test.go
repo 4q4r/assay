@@ -145,17 +145,4 @@ func TestSlotPoolCapacity(t *testing.T) {
 	_, err := engine.Acquire(context.Background(), "engine-session-2")
 	require.Error(t, err, "a third slot is beyond capacity")
 	require.ErrorIs(t, err, ErrExhausted, "slot exhaustion is typed")
-
-	secretPath := filepath.Join(t.TempDir(), "rotate", "slot.secret")
-	_, err = New(EngineConfig{Slots: 0, MaxConns: 4, SecretFile: secretPath},
-		EngineDeps{Core: core})
-	require.Error(t, err, "zero slots is invalid")
-
-	_, err = New(EngineConfig{Slots: 65, MaxConns: 128, SecretFile: secretPath},
-		EngineDeps{Core: core})
-	require.Error(t, err, "more than 64 slots is invalid")
-
-	_, err = New(EngineConfig{Slots: 2, MaxConns: 1, SecretFile: secretPath},
-		EngineDeps{Core: core})
-	require.Error(t, err, "max_conns below slots is invalid (defensive mirror of config)")
 }

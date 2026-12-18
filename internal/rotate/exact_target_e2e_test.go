@@ -4,10 +4,14 @@ package rotate
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
+	"net"
 	"net/http"
 	"testing"
 	"time"
 
+	"assay/internal/config"
 	"assay/internal/model"
 
 	"github.com/stretchr/testify/assert"
@@ -30,7 +34,6 @@ func TestExactTargetingE2E(t *testing.T) {
 
 	engine, err := New(EngineConfig{
 		Slots:          2,
-		MaxConns:       8,
 		AcquireTimeout: 300 * time.Millisecond,
 		BalancerPrefix: "rot_",
 		SecretFile:     fixture.secretPath,
@@ -126,4 +129,107 @@ func e2eAssertExit(t *testing.T, fixture *e2eFixture, slot *Slot, wantExit, want
 	require.Equal(t, http.StatusOK, status, "body: %q; core log:\n%s", body, fixture.stderr.tail())
 	assert.Equal(t, wantExit, header, "the exit header identifies the pinned target %s", wantTag)
 	assert.Equal(t, wantExit, body)
+}
+
+// TestSocks5AssociateE2E proves the mixed listener carries SOCKS5 UDP
+// ASSOCIATE traffic through the rotation engine and the pinned core's UDP
+// inbound to the selected exit.
+func TestSocks5AssociateE2E(t *testing.T) {
+	fixture := e2eNewFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	core := HotapplyCore{Client: fixture.client}
+	liveTags, err := core.ListOutbounds(ctx)
+	require.NoErrorf(t, err, "list outbounds failed; core log:\n%s", fixture.stderr.tail())
+	require.Subset(t, liveTags, []string{"pool-udp-01", "pool-udp-02"})
+
+	engine, err := New(EngineConfig{
+		Slots:          2,
+		AcquireTimeout: 300 * time.Millisecond,
+		BalancerPrefix: "rot_",
+		SecretFile:     fixture.secretPath,
+	}, EngineDeps{Core: core})
+	require.NoError(t, err)
+	engine.Update(&model.Selection{Nodes: []model.SelectedNode{
+		{Tag: "pool-udp-01", Key: "socks5-udp-e2e-key-01", RTTMs: 10},
+		{Tag: "pool-udp-02", Key: "socks5-udp-e2e-key-02", RTTMs: 20},
+	}}, nil, liveTags)
+
+	srv := NewServer(engine, config.RotateConfig{IdleTimeout: config.Duration{Duration: 30 * time.Second}}, nil, ServerOptions{})
+	srv.internalUDPPort = fixture.udpPort
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ctx, ctx, listener) }()
+
+	control, relayAddr := e2eSocks5Associate(t, ctx, listener.Addr().String())
+	defer control.Close()
+
+	reply := e2eSocks5UDPExchange(t, relayAddr, fixture.echoAddr, []byte("ping-one"))
+	assert.Contains(t, reply, "exit=127.0.0.2", "the datagram must leave through the pinned exit")
+	require.Len(t, engine.LiveSlots(), 1)
+	assert.Equal(t, "pool-udp-01", engine.LiveSlots()[0].Tag)
+
+	_ = control.Close()
+	require.Eventually(t, func() bool { return len(engine.LiveSlots()) == 0 }, 5*time.Second, 20*time.Millisecond)
+
+	control2, relayAddr2 := e2eSocks5Associate(t, ctx, listener.Addr().String())
+	defer control2.Close()
+	reply2 := e2eSocks5UDPExchange(t, relayAddr2, fixture.echoAddr, []byte("ping-two"))
+	assert.Contains(t, reply2, "exit=127.0.0.3", "the next association must use the other exit")
+	require.Len(t, engine.LiveSlots(), 1)
+	assert.Equal(t, "pool-udp-02", engine.LiveSlots()[0].Tag)
+	_ = control2.Close()
+	_ = listener.Close()
+}
+
+func e2eSocks5Associate(t *testing.T, ctx context.Context, addr string) (net.Conn, *net.UDPAddr) {
+	t.Helper()
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	require.NoError(t, err)
+	_, err = conn.Write([]byte{0x05, 0x01, 0x00})
+	require.NoError(t, err)
+	method := make([]byte, 2)
+	_, err = io.ReadFull(conn, method)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x05, 0x00}, method)
+	_, err = conn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	require.NoError(t, err)
+	reply := make([]byte, 4)
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	require.Equal(t, byte(0x05), reply[0])
+	require.Equal(t, byte(0x00), reply[1], "associate reply code")
+	require.Equal(t, byte(0x01), reply[3])
+	addrBuf := make([]byte, 4+2)
+	_, err = io.ReadFull(conn, addrBuf)
+	require.NoError(t, err)
+	port := int(binary.BigEndian.Uint16(addrBuf[4:6]))
+	return conn, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+}
+
+func e2eSocks5UDPExchange(t *testing.T, relay, target *net.UDPAddr, payload []byte) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer conn.Close()
+	packet := make([]byte, 0, 6+4+len(payload))
+	packet = append(packet, 0x00, 0x00, 0x00, 0x01)
+	packet = append(packet, target.IP.To4()...)
+	packet = append(packet, byte(target.Port>>8), byte(target.Port))
+	packet = append(packet, payload...)
+	_, err = conn.WriteToUDP(packet, relay)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	buf := make([]byte, 4096)
+	n, _, err := conn.ReadFromUDP(buf)
+	require.NoError(t, err)
+	// strip SOCKS5 UDP header (IPv4)
+	if n < 10 {
+		return string(buf[:n])
+	}
+	return string(buf[10:n])
 }

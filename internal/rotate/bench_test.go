@@ -43,7 +43,6 @@ func benchEngine(b *testing.B, slots, nodes int) *Engine {
 	b.Helper()
 	engine, err := New(EngineConfig{
 		Slots:          slots,
-		MaxConns:       slots * 8,
 		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		SecretFile:     filepath.Join(b.TempDir(), "rotate", "slot.secret"),
@@ -496,7 +495,6 @@ func startBenchProxy(b *testing.B, slots int, originAddr string) string {
 	engine := benchEngine(b, slots, 4)
 	cfg := testProxyConfig()
 	cfg.Slots = slots
-	cfg.MaxConns = slots * 4
 	cfg.IdleTimeout = config.Duration{Duration: 60 * time.Second}
 	cfg.HandshakeTimeout = config.Duration{Duration: 30 * time.Second}
 	var listenConfig net.ListenConfig
