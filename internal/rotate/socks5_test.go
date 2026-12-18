@@ -152,7 +152,10 @@ func TestMixedPortSniff(t *testing.T) {
 		up := &fakeUpstream{}
 		h := mixedProxyHarness(t, testNodes(1), up)
 		_, err := h.client.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x01})
-		require.NoError(t, err)
+		if err != nil {
+			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+		}
 		require.NoError(t, h.client.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
 		buf := make([]byte, 1)
 		n, readErr := h.client.Read(buf)
@@ -164,7 +167,10 @@ func TestMixedPortSniff(t *testing.T) {
 		up := &fakeUpstream{}
 		h := mixedProxyHarness(t, testNodes(1), up)
 		_, err := io.WriteString(h.client, "GET / HTTP/1.1\r\n\r\n")
-		require.NoError(t, err)
+		if err != nil {
+			// macOS net.Pipe can return io.ErrClosedPipe when the server closes first.
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+		}
 		require.NoError(t, h.client.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
 		buf := make([]byte, 1)
 		n, readErr := h.client.Read(buf)
