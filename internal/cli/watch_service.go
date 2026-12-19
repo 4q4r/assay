@@ -85,16 +85,17 @@ func ParseServiceArgs(args []string) (string, error) {
 		return "", fmt.Errorf("service command line %v is malformed — the assay service runs "+
 			"`watch [-c <abs config>]` only (the ImagePath arguments after the executable)", args)
 	}
-	switch len(args) {
-	case 1:
+	if len(args) == 1 {
 		return "", nil
-	case 3:
+	}
+	if len(args) == 3 {
+		flag, value := args[1], args[2]
 		// An explicit `-c ""` is an EMPTY value, not an absent one: it
 		// refuses at this same malformed-args gate instead of silently
 		// downgrading to the default-resolution path (the §2.2.5 SYSTEM
 		// profile check is for the absent case, not the empty one).
-		if (args[1] == "-c" || args[1] == "--config") && args[2] != "" {
-			return args[2], nil
+		if (flag == "-c" || flag == "--config") && value != "" {
+			return value, nil
 		}
 	}
 	return "", fmt.Errorf("service command line %v is malformed — the assay service runs "+

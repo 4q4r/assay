@@ -19,53 +19,40 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"assay/internal/config"
 )
 
 // Control-surface contract: one newline-terminated JSON object per
 // connection, at most 4 KiB, token-gated, loopback Unix stream socket only.
 const (
-	controlMaxBody          = 4 << 10
-	controlTimeout          = 2 * time.Second
-	controlReadChunk        = 1024
-	controlTokenBytes       = 32
-	controlTokenHexLen      = controlTokenBytes * 2
-	controlSocketMode       = 0o600
-	controlDirMode          = 0o700
-	controlTokenMode        = 0o600
-	controlTempPattern      = "control-token-*.tmp"
-	controlRotateVerb       = "rotate"
-	controlStatusVerb       = "status"
-	controlReadyState       = "ready"
-	controlDrainState       = "draining"
-	controlErrorUnauth      = "unauthorized"
-	controlErrorBadJSON     = "malformed"
-	controlErrorBigBody     = "oversized"
-	controlErrorVerb        = "unknown_verb"
-	controlErrorUnavailable = "unavailable"
+	controlMaxBody     = 4 << 10
+	controlTimeout     = 2 * time.Second
+	controlReadChunk   = 1024
+	controlTokenBytes  = 32
+	controlTokenHexLen = controlTokenBytes * 2
+	controlSocketMode  = 0o600
+	controlDirMode     = 0o700
+	controlTokenMode   = 0o600
+	controlTempPattern = "control-token-*.tmp"
+	controlStatusVerb  = "status"
+	controlReadyState  = "ready"
+	controlDrainState  = "draining"
+	controlErrorUnauth = "unauthorized"
+	controlErrorBadReq = "malformed"
+	controlErrorBig    = "oversized"
+	controlErrorVerb   = "unknown_verb"
 )
 
-// errControlAlreadyLive refuses startup when another daemon owns the socket.
-var errControlAlreadyLive = errors.New(
-	"rotate: control socket is owned by a live daemon")
+var (
+	errControlAlreadyLive = errors.New("rotate: control socket is owned by a live daemon")
+	errControlClosed      = errors.New("rotate: control server is closed")
+	errControlOversized   = errors.New("rotate: control request is oversized")
+)
 
-// errControlClosed refuses a Start that races a Close: the server is already
-// shut down and the freshly bound listener is discarded.
-var errControlClosed = errors.New("rotate: control server is closed")
-
-// errControlOversized marks a control request beyond the 4 KiB contract.
-var errControlOversized = errors.New("rotate: control request is oversized")
-
-// ControlServer is the loopback control surface: a Unix stream listener that
-// answers token-gated rotate/status verbs. NewServer's owner wires it; the
-// handler never contacts a session, never waits for one, and never opens a
-// tunnel itself.
+// ControlServer answers status requests over a Unix socket.
 type ControlServer struct {
-	server   *Server
-	listen   string
-	policies []string
-	logs     io.Writer
+	server *Server
+	listen string
+	logs   io.Writer
 
 	socket string
 	token  []byte
@@ -77,19 +64,12 @@ type ControlServer struct {
 
 	listenMu sync.Mutex
 	listener net.Listener
-	// owned is set only after this instance bound the socket. Close unlinks
-	// the path only when owned: a second daemon that failed Start with
-	// errControlAlreadyLive must never delete the live owner's socket (§12.2).
-	owned bool
+	owned    bool
 }
 
-// NewControlServer loads (or creates) the control token. It performs no
-// listening: Start binds the socket.
-func NewControlServer(
-	server *Server, dataDir, listen string, policies []string, logs io.Writer,
-) (*ControlServer, error) {
-	socket := ControlSocketPath(dataDir)
-	socket, err := resolveControlSocket(socket)
+// NewControlServer loads or creates the control token.
+func NewControlServer(server *Server, dataDir, listen string, _ []string, logs io.Writer) (*ControlServer, error) {
+	socket, err := resolveControlSocket(ControlSocketPath(dataDir))
 	if err != nil {
 		return nil, err
 	}
@@ -97,25 +77,21 @@ func NewControlServer(
 	if err != nil {
 		return nil, err
 	}
-	control := &ControlServer{
-		server:   server,
-		listen:   listen,
-		policies: append([]string(nil), policies...),
-		logs:     logs,
-		socket:   socket,
-		token:    []byte(token),
-		sem:      make(chan struct{}, 1),
-		closed:   make(chan struct{}),
-	}
-	return control, nil
+	return &ControlServer{
+		server: server,
+		listen: listen,
+		logs:   logs,
+		socket: socket,
+		token:  []byte(token),
+		sem:    make(chan struct{}, 1),
+		closed: make(chan struct{}),
+	}, nil
 }
 
-// SocketPath reports the bound (or to-be-bound) control socket path.
+// SocketPath reports the control socket path.
 func (c *ControlServer) SocketPath() string { return c.socket }
 
-// Start binds the socket and serves until ctx is cancelled or Close is
-// called. A stale socket from a crashed daemon is taken over; a live one is a
-// startup error.
+// Start binds the socket and serves until ctx is cancelled or Close is called.
 func (c *ControlServer) Start(ctx context.Context) error {
 	listener, err := listenControlSocket(ctx, c.socket)
 	if err != nil {
@@ -123,18 +99,11 @@ func (c *ControlServer) Start(ctx context.Context) error {
 	}
 	c.listenMu.Lock()
 	if c.draining.Load() {
-		// Close raced this Start and already consumed the close latch.
-		// Production calls Start then Close sequentially; this recheck only
-		// closes the window where Close lands while Start is binding, so the
-		// listener can never outlive the closed server.
 		c.listener = nil
 		c.owned = false
 		c.listenMu.Unlock()
 		_ = listener.Close()
-		if removeErr := os.Remove(c.socket); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-			return fmt.Errorf("%w: remove control socket %s: %w",
-				errControlClosed, c.socket, removeErr)
-		}
+		_ = os.Remove(c.socket)
 		return errControlClosed
 	}
 	c.listener = listener
@@ -151,8 +120,7 @@ func (c *ControlServer) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops the listener, unlinks the socket if this instance bound it, and
-// releases the semaphore. It is idempotent.
+// Close stops the listener and unlinks the socket if owned.
 func (c *ControlServer) Close() error {
 	var closeErr error
 	c.once.Do(func() {
@@ -165,14 +133,9 @@ func (c *ControlServer) Close() error {
 		if listener != nil {
 			closeErr = listener.Close()
 		}
-		// Only a path this instance bound may be unlinked (§12.2): an
-		// instance that never started, or that lost Start to a live daemon,
-		// leaves whatever sits at the path untouched.
 		if owned {
-			if err := os.Remove(c.socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				if closeErr == nil {
-					closeErr = err
-				}
+			if err := os.Remove(c.socket); err != nil && !errors.Is(err, fs.ErrNotExist) && closeErr == nil {
+				closeErr = err
 			}
 		}
 		close(c.closed)
@@ -180,8 +143,6 @@ func (c *ControlServer) Close() error {
 	return closeErr
 }
 
-// serve accepts control connections until the listener closes. Every
-// connection runs in its own goroutine; a handler panic is confined there.
 func (c *ControlServer) serve(ctx context.Context, listener net.Listener) {
 	for {
 		conn, err := listener.Accept()
@@ -203,9 +164,6 @@ func (c *ControlServer) serve(ctx context.Context, listener net.Listener) {
 	}
 }
 
-// handle answers exactly one control request. The one-connection semaphore
-// keeps control traffic from starving the proxy, the 2 s deadline bounds a
-// stalled peer, and a panic closes only this connection.
 func (c *ControlServer) handle(conn net.Conn) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -218,19 +176,17 @@ func (c *ControlServer) handle(conn net.Conn) {
 	case <-time.After(controlTimeout):
 		return
 	}
-	if err := conn.SetDeadline(time.Now().Add(controlTimeout)); err != nil {
-		return
-	}
+	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
 	raw, err := readControlBody(conn)
 	if err != nil {
 		if errors.Is(err, errControlOversized) {
-			c.writeError(conn, controlErrorBigBody)
+			c.writeError(conn, controlErrorBig)
 		}
 		return
 	}
 	var request controlRequest
 	if err := json.Unmarshal(raw, &request); err != nil || request.Verb == "" {
-		c.writeError(conn, controlErrorBadJSON)
+		c.writeError(conn, controlErrorBadReq)
 		return
 	}
 	if !c.authorized(request.Token) {
@@ -238,8 +194,6 @@ func (c *ControlServer) handle(conn net.Conn) {
 		return
 	}
 	switch request.Verb {
-	case controlRotateVerb:
-		c.handleRotate(conn)
 	case controlStatusVerb:
 		c.handleStatus(conn)
 	default:
@@ -247,19 +201,15 @@ func (c *ControlServer) handle(conn net.Conn) {
 	}
 }
 
-// controlRequest is the request shape: token + verb, nothing else.
 type controlRequest struct {
 	Token string `json:"token"`
 	Verb  string `json:"verb"`
 }
 
-// controlErrorReply is the stable error shape.
 type controlErrorReply struct {
 	Error string `json:"error"`
 }
 
-// authorized compares the supplied token with the stored one after a length
-// check, in constant time.
 func (c *ControlServer) authorized(token string) bool {
 	candidate := []byte(token)
 	if len(candidate) != len(c.token) {
@@ -268,9 +218,6 @@ func (c *ControlServer) authorized(token string) bool {
 	return subtle.ConstantTimeCompare(candidate, c.token) == 1
 }
 
-// readControlBody reads one newline-terminated body of at most 4 KiB without
-// ever buffering more: the oversized case is rejected as soon as the limit is
-// crossed.
 func readControlBody(conn io.Reader) ([]byte, error) {
 	buf := make([]byte, 0, controlMaxBody)
 	chunk := make([]byte, controlReadChunk)
@@ -291,174 +238,45 @@ func readControlBody(conn io.Reader) ([]byte, error) {
 	}
 }
 
-// rotateReply is the rotate verb's answer.
-type rotateReply struct {
-	Marked  int    `json:"marked"`
-	Skipped int    `json:"skipped"`
-	Epoch   uint64 `json:"epoch"`
-}
-
-// handleRotate bumps the process-wide epoch and answers immediately with the
-// session accounting: every non-opaque registered session is marked, every
-// opaque tunnel is skipped. It never contacts a session. A server assembled
-// without an engine cannot bump anything and answers the stable error instead
-// of panicking into a closed connection.
-func (c *ControlServer) handleRotate(conn net.Conn) {
-	var (
-		engine   *Engine
-		sessions *sessionRegistry
-	)
-	if c.server != nil {
-		engine = c.server.engine
-		sessions = c.server.sessions
-	}
-	if engine == nil {
-		c.writeError(conn, controlErrorUnavailable)
-		c.logf("event=rotation_control verb=rotate error=%s\n", controlErrorUnavailable)
-		return
-	}
-	epoch := engine.RequestRotation()
-	active, opaque := 0, 0
-	if sessions != nil {
-		active, opaque = sessions.Counts()
-	}
-	marked := active - opaque
-	reply := rotateReply{Marked: marked, Skipped: opaque, Epoch: epoch}
-	c.writeJSON(conn, reply)
-	c.logf("event=rotation_control verb=rotate epoch=%d marked=%d skipped=%d\n",
-		epoch, marked, opaque)
-}
-
-// Status shapes. Field names are documented in the task report; the object
-// never carries the token, slot passwords or probe headers.
 type controlStatus struct {
-	Readiness     string                `json:"readiness"`
-	Listener      controlListenerStatus `json:"listener"`
-	Pool          controlPoolStatus     `json:"pool"`
-	Sessions      controlSessionStatus  `json:"sessions"`
-	Slots         []LiveSlot            `json:"slots"`
-	RotationEpoch uint64                `json:"rotation_epoch"`
-	Gates         []GateInfo            `json:"gates"`
-	NextReturn    *time.Time            `json:"next_return"`
-	Policies      []string              `json:"policies"`
-	Counters      controlCounterStatus  `json:"counters"`
-}
-
-type controlListenerStatus struct {
-	Enabled bool   `json:"enabled"`
-	Address string `json:"address"`
-}
-
-type controlPoolStatus struct {
-	Available int `json:"available"`
-	InUse     int `json:"in_use"`
-	Cooling   int `json:"cooling"`
-	Removed   int `json:"removed"`
-}
-
-type controlSessionStatus struct {
-	Active int `json:"active"`
-	Opaque int `json:"opaque"`
+	Readiness string               `json:"readiness"`
+	Listener  string               `json:"listener"`
+	StartedAt time.Time            `json:"started_at"`
+	Slots     []LiveSlot           `json:"slots"`
+	Counters  controlCounterStatus `json:"counters"`
 }
 
 type controlCounterStatus struct {
-	Acquires         uint64 `json:"acquires"`
-	Releases         uint64 `json:"releases"`
-	Cycles           uint64 `json:"cycles"`
-	Exhausted        uint64 `json:"exhausted"`
-	PoolEmpty        uint64 `json:"pool_empty"`
-	Waits            uint64 `json:"waits"`
-	WaitMillis       uint64 `json:"wait_ms_total"`
-	Overrides        uint64 `json:"overrides"`
-	OverrideFailures uint64 `json:"override_failures"`
-	Requests         uint64 `json:"requests"`
-	Triggers         uint64 `json:"triggers"`
-	Retries          uint64 `json:"retries"`
-	ReplaySkipped    uint64 `json:"replay_skipped"`
-	Cooling          int64  `json:"cooling"`
-	ProbeAttempts    uint64 `json:"probe_attempts"`
-	ProbeFailures    uint64 `json:"probe_failures"`
-	ExtractFailures  uint64 `json:"extract_failures"`
-	GateHits         uint64 `json:"gate_hits"`
-	UDPFlowsOpen     int64  `json:"udp_flows_open"`
-	UDPFlowsTotal    uint64 `json:"udp_flows_total"`
-	UDPDrops         uint64 `json:"udp_drops"`
+	Hits            uint64 `json:"hits"`
+	Retries         uint64 `json:"retries"`
+	HitsFailed      uint64 `json:"hits_failed"`
+	PinsApplied     uint64 `json:"pins_applied"`
+	PinFailures     uint64 `json:"pin_failures"`
+	PoolEmpty       uint64 `json:"pool_empty"`
+	UDPAssociations uint64 `json:"udp_associations"`
 }
 
-// status assembles the live object from engine accessors and the session
-// registry; every value is a copy and secret-free.
 func (c *ControlServer) status() controlStatus {
-	var engine *Engine
-	var sessions *sessionRegistry
-	if c.server != nil {
-		engine = c.server.engine
-		sessions = c.server.sessions
-	}
-	status := controlStatus{
-		Readiness: controlReadyState,
-		Listener: controlListenerStatus{
-			Enabled: c.listen != "",
-			Address: c.listen,
-		},
-		Slots:    []LiveSlot{},
-		Gates:    []GateInfo{},
-		Policies: append([]string{}, c.policies...),
-	}
+	status := controlStatus{Readiness: controlReadyState, Listener: c.listen, Slots: []LiveSlot{}}
 	if c.draining.Load() {
 		status.Readiness = controlDrainState
 	}
-	if engine != nil {
-		available, inUse, cooling, removed := engine.PoolCounts()
-		status.Pool = controlPoolStatus{
-			Available: available,
-			InUse:     inUse,
-			Cooling:   cooling,
-			Removed:   removed,
+	if c.server != nil {
+		status.StartedAt = c.server.startedAt
+		if c.server.engine != nil {
+			status.Slots = c.server.engine.LiveSlots()
+			status.Counters = controlCounterStatusFrom(c.server.engine.StatusCounters())
 		}
-		status.Slots = engine.LiveSlots()
-		status.RotationEpoch = engine.RotationEpoch()
-		status.Gates = engine.Gates()
-		if next := engine.NextReturn(); !next.IsZero() {
-			utc := next.UTC()
-			status.NextReturn = &utc
-		}
-		status.Counters = controlCounterStatus{
-			Acquires:         engine.counters.Acquires.Load(),
-			Releases:         engine.counters.Releases.Load(),
-			Cycles:           engine.counters.Cycles.Load(),
-			Exhausted:        engine.counters.Exhausted.Load(),
-			PoolEmpty:        engine.counters.PoolEmpty.Load(),
-			Waits:            engine.counters.Waits.Load(),
-			WaitMillis:       engine.counters.WaitMillis.Load(),
-			Overrides:        engine.counters.Overrides.Load(),
-			OverrideFailures: engine.counters.OverrideFailures.Load(),
-			Requests:         engine.counters.Requests.Load(),
-			Triggers:         engine.counters.Triggers.Load(),
-			Retries:          engine.counters.Retries.Load(),
-			ReplaySkipped:    engine.counters.ReplaySkipped.Load(),
-			Cooling:          engine.counters.Cooling.Load(),
-			ProbeAttempts:    engine.counters.ProbeAttempts.Load(),
-			ProbeFailures:    engine.counters.ProbeFailures.Load(),
-			ExtractFailures:  engine.counters.ExtractFailures.Load(),
-			GateHits:         engine.counters.GateHits.Load(),
-			UDPFlowsOpen:     engine.counters.FlowsOpen.Load(),
-			UDPFlowsTotal:    engine.counters.FlowsTotal.Load(),
-			UDPDrops:         engine.counters.UDPDrops.Load(),
-		}
-	}
-	if sessions != nil {
-		active, opaque := sessions.Counts()
-		status.Sessions = controlSessionStatus{Active: active, Opaque: opaque}
 	}
 	return status
 }
 
-// handleStatus writes the live status object.
-func (c *ControlServer) handleStatus(conn net.Conn) {
-	c.writeJSON(conn, c.status())
+func controlCounterStatusFrom(s Counters) controlCounterStatus {
+	return controlCounterStatus(s)
 }
 
-// writeJSON writes one JSON object plus a newline within the write deadline.
+func (c *ControlServer) handleStatus(conn net.Conn) { c.writeJSON(conn, c.status()) }
+
 func (c *ControlServer) writeJSON(conn net.Conn, value any) {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -468,7 +286,6 @@ func (c *ControlServer) writeJSON(conn net.Conn, value any) {
 	_, _ = conn.Write(append(raw, '\n'))
 }
 
-// writeError writes the stable error shape.
 func (c *ControlServer) writeError(conn net.Conn, code string) {
 	c.writeJSON(conn, controlErrorReply{Error: code})
 }
@@ -480,11 +297,8 @@ func (c *ControlServer) logf(format string, args ...any) {
 	_, _ = fmt.Fprintf(c.logs, format, args...)
 }
 
-// resolveControlSocket validates the §12.2 socket contract: an absolute .sock
-// path under the data dir, never a TCP address. The parent must be an existing
-// directory or creatable as one.
 func resolveControlSocket(socket string) (string, error) {
-	expanded := config.ExpandHome(socket)
+	expanded := expandHome(socket)
 	if expanded == "" {
 		return "", errors.New("rotate: control socket path is empty")
 	}
@@ -506,8 +320,17 @@ func resolveControlSocket(socket string) (string, error) {
 	return expanded, nil
 }
 
-// listenControlSocket binds the socket: a stale socket is unlinked and taken
-// over, a live one refuses startup, and a non-socket path is never deleted.
+func expandHome(path string) string {
+	if path == "" || path[0] != '~' {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return path
+	}
+	return filepath.Join(home, path[1:])
+}
+
 func listenControlSocket(ctx context.Context, socket string) (net.Listener, error) {
 	dir := filepath.Dir(socket)
 	if err := os.MkdirAll(dir, controlDirMode); err != nil {
@@ -517,8 +340,7 @@ func listenControlSocket(ctx context.Context, socket string) (net.Listener, erro
 	switch {
 	case err == nil:
 		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf(
-				"rotate: control socket path %s exists and is not a unix socket", socket)
+			return nil, fmt.Errorf("rotate: control socket path %s exists and is not a unix socket", socket)
 		}
 		dialer := &net.Dialer{Timeout: controlTimeout}
 		probe, dialErr := dialer.DialContext(ctx, "unix", socket)
@@ -527,8 +349,6 @@ func listenControlSocket(ctx context.Context, socket string) (net.Listener, erro
 			return nil, errControlAlreadyLive
 		}
 		if !isStaleSocketError(dialErr) {
-			// A timeout or permission failure may belong to a live owner:
-			// refuse loudly and leave the path alone.
 			return nil, fmt.Errorf("rotate: probe control socket %s: %w", socket, dialErr)
 		}
 		if removeErr := os.Remove(socket); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
@@ -549,9 +369,6 @@ func listenControlSocket(ctx context.Context, socket string) (net.Listener, erro
 	return listener, nil
 }
 
-// loadOrCreateControlToken reads the 64-hex-char token, creating it atomically
-// (temp file + rename, 0600) on first start. The token is never logged and
-// never printed by any command.
 func loadOrCreateControlToken(path string) (string, error) {
 	if path == "" {
 		return "", errors.New("rotate: control token path is empty")
@@ -560,9 +377,7 @@ func loadOrCreateControlToken(path string) (string, error) {
 	if err == nil {
 		token := strings.TrimSpace(string(raw))
 		if !validControlToken(token) {
-			return "", fmt.Errorf(
-				"rotate: control token %s is not %d lowercase hex characters",
-				path, controlTokenHexLen)
+			return "", fmt.Errorf("rotate: control token %s is not %d lowercase hex characters", path, controlTokenHexLen)
 		}
 		if chmodErr := os.Chmod(path, controlTokenMode); chmodErr != nil {
 			return "", fmt.Errorf("rotate: chmod control token %s: %w", path, chmodErr)
@@ -586,10 +401,7 @@ func loadOrCreateControlToken(path string) (string, error) {
 		return "", fmt.Errorf("rotate: create control token temp file in %s: %w", dir, err)
 	}
 	tempName := temp.Name()
-	cleanup := func() {
-		_ = temp.Close()
-		_ = os.Remove(tempName)
-	}
+	cleanup := func() { _ = temp.Close(); _ = os.Remove(tempName) }
 	if err := temp.Chmod(controlTokenMode); err != nil {
 		cleanup()
 		return "", fmt.Errorf("rotate: chmod control token temp file %s: %w", tempName, err)
@@ -613,8 +425,6 @@ func loadOrCreateControlToken(path string) (string, error) {
 	return token, nil
 }
 
-// validControlToken reports the documented token shape: 32 random bytes as
-// lowercase hex.
 func validControlToken(token string) bool {
 	if len(token) != controlTokenHexLen {
 		return false

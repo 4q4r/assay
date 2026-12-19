@@ -24,14 +24,6 @@ type rotationEngine interface {
 	Reconcile(liveTags []string)
 }
 
-// rotationFlowCloser closes transport flows pinned to nodes that left the
-// live pool. The tag slice follows CloseRemoved's contract:
-// nil = no information (nothing closes), an empty non-nil set = nothing is
-// live (every flow closes). A nil closer is inert.
-type rotationFlowCloser interface {
-	CloseRemoved(liveTags []string)
-}
-
 // rotationState is the installed rotation sink. The supervisor installs exactly
 // one for its lifetime and uninstalls it on Stop; tests install fakes.
 type rotationState struct {
@@ -39,9 +31,8 @@ type rotationState struct {
 	// live reports the running core's current outbound tags. The engine needs
 	// the pool intersection on every Update (R20), and the select stage has no
 	// core handle of its own.
-	live  func(context.Context) ([]string, error)
-	flows rotationFlowCloser
-	out   io.Writer
+	live func(context.Context) ([]string, error)
+	out  io.Writer
 }
 
 // rotationSink holds the installed state. Production installs it after the
@@ -114,10 +105,4 @@ func reconcileRotationAfterApply(applied map[string]bool) {
 	}
 	sort.Strings(tags)
 	state.engine.Reconcile(tags)
-	if state.flows != nil {
-		// tags is always non-nil (make with len(applied) capacity): a drained
-		// apply yields the empty set, which CloseRemoved reads as "nothing is
-		// live" and closes every flow. nil is reserved for "no information".
-		state.flows.CloseRemoved(tags)
-	}
 }

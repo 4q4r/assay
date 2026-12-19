@@ -5,341 +5,257 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"assay/internal/config"
 	"assay/internal/model"
 	"assay/internal/pool"
 )
 
-// Sizing mirrors the configuration bounds (§11.2). The engine is not the
-// config validator: MaxConns stays a listener concern and is checked here only
-// defensively (R19).
-const (
-	rotateMaxSlots              = 64
-	rotateMaxConns              = 4096
-	rotateDefaultBalancerPrefix = "rot_"
-)
+// ErrPoolEmpty means the selector/live-tag intersection matched zero nodes.
+var ErrPoolEmpty = errors.New("rotate: rotation pool is empty")
 
-// The two typed exhaustion states (R21). Both are errors.Is-able and neither
-// ever falls back to direct, a shared balancer, or another pool.
-var (
-	// ErrPoolEmpty means the selector/live-tag intersection matched zero nodes.
-	ErrPoolEmpty = errors.New("rotate: rotation pool is empty")
-	// ErrExhausted means candidates exist but none is available, or no slot
-	// became free within AcquireTimeout.
-	ErrExhausted = errors.New("rotate: rotation pool is exhausted")
-	// ErrStaleSlot means the Slot argument no longer owns its index (it was
-	// released or superseded by a later acquisition); nothing is touched.
-	ErrStaleSlot = errors.New("rotate: stale rotation slot")
-)
-
-// Clock is the time seam: jitter and acquire waits are deterministic in tests
-// (§18.4).
+// Clock is the time seam: first-byte deadline and re-pin limiting.
 type Clock interface {
 	Now() time.Time
 	NewTimer(after time.Duration) Timer
 }
 
-// Timer is the minimum timer surface the acquire wait needs.
+// Timer is the minimum timer surface the engine needs.
 type Timer interface {
 	C() <-chan time.Time
 	Stop() bool
 }
 
-// Random is the jitter source Task 7's return policies consume.
-type Random interface {
-	Float64() float64
-}
-
-// EngineConfig is the engine's constructor input. Selector and SecretFile are
-// required inputs the plan's struct omitted (R19); MaxConns is validated
-// defensively only. The policy knobs are the Task 7 extension: named return
-// policies, trigger overrides, the reserved probe budget, the exhaustion
-// budget and the persistence directory.
+// EngineConfig is the engine constructor input.
 type EngineConfig struct {
 	Slots            int
-	MaxConns         int
-	AcquireTimeout   time.Duration
-	ExhaustionWait   time.Duration
 	BalancerPrefix   string
 	Selector         pool.Selector
 	SecretFile       string
-	ProbeMaxParallel int
-	StateFileDir     string
-	PoolReturn       string
-	TriggerReturns   map[string]string
-	ReturnPolicies   []config.ReturnPolicyConfig
+	FirstByteTimeout time.Duration
+	RepinInterval    time.Duration
 }
 
-// EngineDeps are the injected seams. A nil Clock or Random defaults to the
-// real implementation; a nil Core is a constructor error. ProbeDial connects
-// a probe/extract request to the rotation inbound (the wiring task supplies
-// it); LogOut receives the §6.5.8 key=value event lines.
+// EngineDeps are injected seams.
 type EngineDeps struct {
-	Core      CoreAPI
-	Clock     Clock
-	Random    Random
-	ProbeDial func(ctx context.Context, slot *Slot) (net.Conn, error)
-	LogOut    io.Writer
+	Core   CoreAPI
+	Clock  Clock
+	LogOut io.Writer
 }
 
-// slotDef is the immutable per-slot credential/balancer triple.
 type slotDef struct {
 	user     string
 	pass     string
 	balancer string
 }
 
-// slotBinding ties a slot index to the candidate key it currently holds and
-// the acquisition that owns it, so a stale Slot value released after the
-// index was reacquired cannot hand the same slot out twice.
-type slotBinding struct {
+type slotNode struct {
+	key     string
+	tag     string
+	country string
+	city    string
+}
+
+type slotRuntime struct {
+	node         slotNode
+	pinned       bool
+	needsRepin   bool
+	pendingRepin bool
+	suspect      bool
+	hits         uint64
+	failures     uint64
+	repins       uint64
+	lastFailure  time.Time
+	lastRepin    time.Time
+}
+
+// Slot is one rotation slot's identity and current pin.
+type Slot struct {
+	Index    int
+	User     string
+	Pass     string
+	Balancer string
+	Tag      string
+	epoch    uint64
+}
+
+// LiveSlot is the status view of one slot.
+type LiveSlot struct {
+	Index       int       `json:"index"`
+	Tag         string    `json:"tag"`
+	Country     string    `json:"country"`
+	City        string    `json:"city"`
+	Pinned      bool      `json:"pinned"`
+	Hits        uint64    `json:"hits"`
+	Failures    uint64    `json:"failures"`
+	Repins      uint64    `json:"repins"`
+	LastFailure time.Time `json:"last_failure"`
+}
+
+// AttemptResult is the outcome of one upstream attempt.
+type AttemptResult uint8
+
+const (
+	// AttemptDelivered means the upstream produced its first byte on this slot.
+	AttemptDelivered AttemptResult = iota
+	// AttemptZeroByte means the upstream closed before its first byte.
+	AttemptZeroByte
+	// AttemptTimeout means no upstream byte arrived within FirstByteTimeout.
+	AttemptTimeout
+	// AttemptConnectFailed means the loopback dial or handshake failed.
+	AttemptConnectFailed
+)
+
+// Hit is one client request/connection rotation sequence.
+type Hit struct {
+	engine      *Engine
+	key         string
+	slots       []*Slot
+	zeroByte    []int
+	deliveredAt int
+}
+
+type repinRequest struct {
+	index int
 	key   string
-	epoch uint64
 }
 
-// Engine owns the rotation pool: an immutable snapshot published atomically,
-// per-node lifecycle state, the cursor/lap and the operational counters.
+// Engine owns the rotation ring and per-slot pin state.
 type Engine struct {
-	cfg    EngineConfig
-	core   CoreAPI
-	clock  Clock
-	random Random
+	cfg   EngineConfig
+	core  CoreAPI
+	clock Clock
+	logs  io.Writer
 
-	slots     []slotDef
-	free      *slotPool
-	establish []sync.Mutex
-	bindings  []slotBinding // guarded by mu: what each slot index currently holds
+	mu          sync.Mutex
+	snapshot    atomic.Pointer[Snapshot]
+	defs        []slotDef
+	slots       []slotRuntime
+	slotEpoch   uint64
+	cursor      int
+	cursorByK   map[string]int
+	cursorOrder []string
+	generation  uint64
+	pinsGen     uint64
+	pinnedGen   uint64
+	counters    counterTotals
 
-	buildMu    sync.Mutex // serialises snapshot publication
-	mu         sync.Mutex // guards states, cursor, cycle, used, bindings, slotEpoch, prevOrder
-	snapshot   atomic.Pointer[Snapshot]
-	states     []nodeState
-	indexByKey map[string]int
-	cursor     int
-	cycle      uint64
-	used       map[string]bool
-	prevOrder  []string // previous generation's tag order, seeds order="stable"
-	generation uint64
-	slotEpoch  uint64
-	counters   Counters
-
-	// rotationEpoch is the process-wide control-plane rotation marker (§12.2).
-	// It is bumped only by the control surface; sessions compare their own
-	// seen value against it at their next boundary.
-	rotationEpoch atomic.Uint64
-
-	planner   *ReturnPlanner
-	scheduler *scheduler
-	stateFile *StateFile
-	gates     map[gateKey]time.Time
-	persisted map[string]stateNode
-	planSeq   uint64
-
-	probeSem      chan struct{}
-	probeJobs     chan probeJob
-	reservedFree  *slotPool
-	probeInFlight atomic.Int64
-
-	dialProbe func(ctx context.Context, slot *Slot) (net.Conn, error)
-	probeDo   func(ctx context.Context, slot *Slot, request ProbeRequest) (ProbeResult, error)
-	logOut    io.Writer
+	repinCh   chan repinRequest
+	hookMu    sync.RWMutex
+	repinHook func(slotIndex int)
 }
 
-// validateEngineInputs checks the constructor seams and the config before any
-// state is built.
-func validateEngineInputs(cfg *EngineConfig, deps EngineDeps) error {
-	if deps.Core == nil {
-		return errors.New("rotate: EngineDeps.Core is required")
-	}
-	return validateEngineConfig(cfg)
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+// NewTimer returns the Timer seam.
+func (realClock) NewTimer(after time.Duration) Timer { //nolint:ireturn,nolintlint // Clock seam
+	return realTimer{timer: time.NewTimer(after)}
 }
 
-// validateEngineConfig checks the constructor inputs and fills the default
-// balancer prefix. The config layer owns the user-facing validation; this is
-// the defensive seam for programmatic callers.
+type realTimer struct{ timer *time.Timer }
+
+func (t realTimer) C() <-chan time.Time { return t.timer.C }
+func (t realTimer) Stop() bool          { return t.timer.Stop() }
+
 func validateEngineConfig(cfg *EngineConfig) error {
-	if cfg.Slots < 1 || cfg.Slots > rotateMaxSlots {
-		return fmt.Errorf("rotate: Slots = %d is outside 1..%d", cfg.Slots, rotateMaxSlots)
-	}
-	if cfg.MaxConns != 0 && (cfg.MaxConns < cfg.Slots || cfg.MaxConns > rotateMaxConns) {
-		return fmt.Errorf(
-			"rotate: MaxConns = %d is outside slots..%d (listener concern, validated defensively)",
-			cfg.MaxConns, rotateMaxConns)
-	}
-	if cfg.AcquireTimeout < 0 {
-		return fmt.Errorf("rotate: AcquireTimeout = %s must be >= 0", cfg.AcquireTimeout)
-	}
-	if cfg.ExhaustionWait < 0 {
-		return fmt.Errorf("rotate: ExhaustionWait = %s must be >= 0", cfg.ExhaustionWait)
-	}
-	if cfg.ProbeMaxParallel < 0 || cfg.ProbeMaxParallel > cfg.Slots {
-		return fmt.Errorf(
-			"rotate: ProbeMaxParallel = %d is outside 0..%d", cfg.ProbeMaxParallel, cfg.Slots)
+	if cfg.Slots < 1 || cfg.Slots > 64 {
+		return fmt.Errorf("rotate: Slots = %d is outside 1..64", cfg.Slots)
 	}
 	if cfg.SecretFile == "" {
 		return errors.New("rotate: EngineConfig.SecretFile is required")
 	}
 	if !filepath.IsAbs(cfg.SecretFile) {
-		return fmt.Errorf(
-			"rotate: EngineConfig.SecretFile %q must be an absolute path (a relative path would tighten the process CWD)",
-			cfg.SecretFile)
+		return fmt.Errorf("rotate: EngineConfig.SecretFile %q must be an absolute path", cfg.SecretFile)
 	}
 	if cfg.BalancerPrefix == "" {
-		cfg.BalancerPrefix = rotateDefaultBalancerPrefix
+		cfg.BalancerPrefix = "rot_"
+	}
+	if cfg.FirstByteTimeout <= 0 {
+		cfg.FirstByteTimeout = DefaultFirstByteTimeout
+	}
+	if cfg.RepinInterval <= 0 {
+		cfg.RepinInterval = DefaultRepinInterval
 	}
 	return nil
 }
 
-// validateInternalCapacity enforces the probe/extract budget when any policy
-// needs internal requests (§5.3): P >= 1 and at least one client slot left.
-func validateInternalCapacity(planner *ReturnPlanner, cfg EngineConfig) (bool, error) {
-	internal := planner.HasInternal()
-	if internal && cfg.ProbeMaxParallel < 1 {
-		return false, errors.New(
-			"rotate: ProbeMaxParallel must be >= 1 when probe or extract policies are configured")
-	}
-	if internal && cfg.ProbeMaxParallel >= cfg.Slots {
-		return false, fmt.Errorf(
-			"rotate: ProbeMaxParallel = %d leaves no client slot (Slots = %d)",
-			cfg.ProbeMaxParallel, cfg.Slots)
-	}
-	return internal, nil
-}
-
-// newEngineSlots derives every slot identity from the persisted secret.
-func newEngineSlots(cfg EngineConfig, secret []byte) []slotDef {
-	slots := make([]slotDef, cfg.Slots)
-	for index := range slots {
-		slots[index] = slotDef{
-			user:     slotUser(index),
-			pass:     deriveSlotPassword(secret, index),
-			balancer: slotBalancer(cfg.BalancerPrefix, index),
-		}
-	}
-	return slots
-}
-
-// New validates the engine's inputs, loads (or creates) the slot secret and
-// derives every slot credential. No I/O beyond the secret file.
+// New validates inputs, loads/creates slot credentials and creates an engine.
 func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
-	if err := validateEngineInputs(&cfg, deps); err != nil {
+	if deps.Core == nil {
+		return nil, errors.New("rotate: EngineDeps.Core is required")
+	}
+	if err := validateEngineConfig(&cfg); err != nil {
 		return nil, err
 	}
-
 	clock := deps.Clock
 	if clock == nil {
 		clock = realClock{}
 	}
-	random := deps.Random
-	if random == nil {
-		random = realRandom{}
+	logs := deps.LogOut
+	if logs == nil {
+		logs = os.Stderr
 	}
-
-	planner, err := BuildPlan(cfg.ReturnPolicies, cfg.PoolReturn, cfg.TriggerReturns, random)
-	if err != nil {
-		return nil, err
-	}
-	internal, err := validateInternalCapacity(planner, cfg)
-	if err != nil {
-		return nil, err
-	}
-
 	secret, err := loadOrCreateSlotSecret(cfg.SecretFile)
 	if err != nil {
 		return nil, err
 	}
-
-	slots := newEngineSlots(cfg, secret)
-
-	logOut := deps.LogOut
-	if logOut == nil {
-		logOut = os.Stderr
+	defs := make([]slotDef, cfg.Slots)
+	for i := range defs {
+		defs[i] = slotDef{user: slotUser(i), pass: deriveSlotPassword(secret, i), balancer: slotBalancer(cfg.BalancerPrefix, i)} //nolint:lll // compact table
 	}
-	clientSlots := cfg.Slots
-	if internal {
-		clientSlots -= cfg.ProbeMaxParallel
-	}
-	engine := &Engine{
-		cfg:        cfg,
-		core:       deps.Core,
-		clock:      clock,
-		random:     random,
-		slots:      slots,
-		free:       newSlotPool(clientSlots),
-		establish:  make([]sync.Mutex, cfg.Slots),
-		bindings:   make([]slotBinding, cfg.Slots),
-		used:       make(map[string]bool),
-		indexByKey: make(map[string]int),
-		planner:    planner,
-		gates:      make(map[gateKey]time.Time),
-		persisted:  make(map[string]stateNode),
-		dialProbe:  deps.ProbeDial,
-		logOut:     logOut,
-	}
-	engine.scheduler = newScheduler(engine)
-	engine.probeDo = engine.doProbe
-	if internal {
-		engine.probeSem = make(chan struct{}, cfg.ProbeMaxParallel)
-		engine.probeJobs = make(chan probeJob, cfg.ProbeMaxParallel*probeQueueFactor)
-		engine.reservedFree = newReservedSlotPool(
-			cfg.Slots-cfg.ProbeMaxParallel, cfg.ProbeMaxParallel)
-	}
-	if cfg.StateFileDir != "" {
-		path := filepath.Join(cfg.StateFileDir, stateFileName)
-		disk, loadErr := Load(path)
-		if loadErr != nil {
-			engine.logf("event=statefile_unreadable path=%q error=%q; starting empty", path, loadErr)
-			disk = stateDisk{Version: stateFileVersion}
-		}
-		for _, node := range disk.Nodes {
-			engine.persisted[node.Key] = node
-		}
-		for _, gate := range disk.Gates {
-			engine.gates[gateKey{Scope: gate.Scope, Gate: gate.Gate}] = gate.DueAt
-		}
-		engine.stateFile = newStateFile(path, clock, engine.buildStateDisk)
-	}
-	return engine, nil
+	return &Engine{
+		cfg:       cfg,
+		core:      deps.Core,
+		clock:     clock,
+		logs:      logs,
+		defs:      defs,
+		slots:     make([]slotRuntime, cfg.Slots),
+		cursorByK: make(map[string]int),
+		repinCh:   make(chan repinRequest, cfg.Slots*4),
+	}, nil
 }
 
-// newReservedSlotPool prefills the reserved probe/extract slot indices.
-func newReservedSlotPool(start, count int) *slotPool {
-	pool := &slotPool{free: make(chan int, count)}
-	for offset := range count {
-		pool.free <- start + offset
+func (e *Engine) logf(format string, args ...any) {
+	if e.logs == nil {
+		return
 	}
-	return pool
+	_, _ = fmt.Fprintf(e.logs, format, args...)
 }
 
-// Update rebuilds the ordered pool from the selection and geo evidence and
-// publishes it as a new generation. geo is keyed by SelectedNode.Key (R7/R9);
-// the caller performs the node-record -> GeoIdentityOf join. liveTags follows
-// R20: nil means no intersection, a non-nil slice is an exact tag set.
-//
-// The previous generation's tag order seeds pool.Match, so order="stable"
-// keeps nodes in their established sequence across waves instead of
-// degenerating to RTT on every update (review M3). A fresh engine has no
-// previous order and falls back to RTT.
+// SetSlotRepinnedHook is a test hook called after a repin succeeds.
+func (e *Engine) SetSlotRepinnedHook(fn func(slotIndex int)) {
+	e.hookMu.Lock()
+	e.repinHook = fn
+	e.hookMu.Unlock()
+}
+
+func (e *Engine) callRepinHook(index int) {
+	e.hookMu.RLock()
+	fn := e.repinHook
+	e.hookMu.RUnlock()
+	if fn != nil {
+		fn(index)
+	}
+}
+
+// Update rebuilds the ring from a selection and live core tags.
 func (e *Engine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string) {
 	e.mu.Lock()
-	prevOrder := append([]string(nil), e.prevOrder...)
+	prevOrder := e.prevOrderLocked()
 	e.mu.Unlock()
 	candidates := pool.Match(sel, geo, e.cfg.Selector, prevOrder)
 	e.publish(intersectByTag(candidates, liveTags), false)
 }
 
-// Reconcile intersects the current ring with the live outbound tags (§13.3)
-// without rebuilding from the selection. A nil live set is "no intersection"
-// (R20); a non-nil empty set empties the pool.
+// Reconcile intersects the current ring with live outbound tags.
 func (e *Engine) Reconcile(liveTags []string) {
 	if liveTags == nil {
 		return
@@ -351,587 +267,464 @@ func (e *Engine) Reconcile(liveTags []string) {
 	e.publish(intersectByTag(snapshot.Candidates, liveTags), true)
 }
 
-// publish aligns the new candidate order with the existing node state by key
-// and swaps the snapshot under e.mu. In-use nodes stay in use, cooling nodes
-// stay cooling, removed nodes re-enter as available, and the used mark is
-// preserved for keys that remain in the ring so a wave cannot recycle a node
-// already assigned this lap.
-func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
-	e.buildMu.Lock()
-	defer e.buildMu.Unlock()
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *Engine) prevOrderLocked() []string {
+	out := make([]string, 0, len(e.slots))
+	for _, slot := range e.slots {
+		if slot.node.key != "" {
+			out = append(out, slot.node.tag)
+		}
+	}
+	return out
+}
 
+func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
+	e.mu.Lock()
 	previous := e.snapshot.Load()
 	if reconcileOnly && previous != nil && sameCandidateTags(previous.Candidates, candidates) {
+		e.mu.Unlock()
 		return
 	}
 
-	now := e.clock.Now()
-	states, indexByKey, used, schedule := e.nextStatesLocked(candidates, previous, now)
-	// Entries for keys absent from this generation are dropped: the state
-	// file is operational memory, not a config source.
-	clear(e.persisted)
-
-	// A held key is never available, even if it temporarily left and then
-	// re-entered the selection between two updates (C2/R29): the binding is
-	// the authoritative ownership record, not the previous snapshot state.
-	e.enforceBindingsLocked(states, used, candidates)
-
-	order := make([]string, len(candidates))
-	for i, candidate := range candidates {
-		order[i] = candidate.Tag
-	}
-
-	e.generation++
-	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
-	e.states = states
-	e.indexByKey = indexByKey
-	e.used = used
-	e.prevOrder = order
-	e.cursor = 0
-	e.updateCoolingGaugeLocked()
-	for _, entry := range schedule {
-		e.enqueueLocked(entry)
-	}
-}
-
-// previousStatesLocked maps the keys of the previous snapshot to their state.
-func (e *Engine) previousStatesLocked(previous *Snapshot) map[string]nodeState {
-	previousStates := make(map[string]nodeState, len(e.states))
-	if previous == nil {
-		return previousStates
-	}
-	for i, candidate := range previous.Candidates {
-		if i < len(e.states) {
-			previousStates[candidate.Key] = e.states[i]
-		}
-	}
-	return previousStates
-}
-
-// nextStatesLocked builds the next generation's states, preserving in-use and
-// cooling nodes by key and restoring persisted deadlines for available ones.
-func (e *Engine) nextStatesLocked(
-	candidates []pool.Candidate, previous *Snapshot, now time.Time,
-) ([]nodeState, map[string]int, map[string]bool, []schedulerEntry) {
-	previousStates := e.previousStatesLocked(previous)
-	states := make([]nodeState, len(candidates))
-	indexByKey := make(map[string]int, len(candidates))
-	used := make(map[string]bool, len(candidates))
-	var schedule []schedulerEntry
-	for i, candidate := range candidates {
-		indexByKey[candidate.Key] = i
-		state := e.nextStateLocked(candidate.Key, previousStates[candidate.Key], used)
-		if state.status == nodeAvailable {
-			if restored, ok := e.restorePersistedLocked(candidate.Key, now); ok {
-				state = restored
-				schedule = append(schedule, schedulerEntry{
-					due: state.plan.Due, key: candidate.Key, gen: state.planGen,
-				})
-			}
-		}
-		states[i] = state
-	}
-	return states, indexByKey, used, schedule
-}
-
-// nextStateLocked carries one node's lifecycle into the next generation.
-func (e *Engine) nextStateLocked(
-	candidateKey string, previousState nodeState, used map[string]bool,
-) nodeState {
-	status := nodeAvailable
-	switch previousState.status {
-	case nodeInUse:
-		status = nodeInUse
-		used[candidateKey] = true
-	case nodeCooling:
-		status = nodeCooling
-		used[candidateKey] = true
-	case nodeAvailable, nodeRemoved:
-		// A removed node re-admitted by a later snapshot starts available
-		// (§6.5.1).
-	}
-	if e.used[candidateKey] {
-		used[candidateKey] = true
-		if status == nodeAvailable {
-			status = nodeCooling
-		}
-	}
-	state := nodeState{status: status}
-	if previousState.status == nodeInUse || previousState.status == nodeCooling {
-		state.plan = previousState.plan
-		state.attempt = previousState.attempt
-		state.planGen = previousState.planGen
-		// R55: the cooling start survives a snapshot publish so a later
-		// node_returned measures the real cooling duration.
-		state.coolingAt = previousState.coolingAt
-	}
-	return state
-}
-
-// restorePersistedLocked resumes a persisted fixed/extract deadline for a key
-// that is entering the ring as available. Past deadlines clamp to now and a
-// future one clamps to now+policy.max; a policy that no longer exists or is
-// not deadline-bearing drops the entry.
-func (e *Engine) restorePersistedLocked(key string, now time.Time) (nodeState, bool) {
-	pending, ok := e.persisted[key]
-	if !ok {
-		return nodeState{}, false
-	}
-	policy := e.planner.ByName(pending.Policy)
-	if policy == nil || (policy.Kind != PolicyFixed && policy.Kind != PolicyExtract) {
-		e.logf("event=statefile_drop node=%q policy=%q reason=unknown_policy", key, pending.Policy)
-		return nodeState{}, false
-	}
-	due := pending.DueAt
-	if due.Before(now) {
-		due = now
-	}
-	if policy.Max > 0 {
-		upper := now.Add(policy.Max)
-		if due.After(upper) {
-			due = upper
-		}
-	}
-	e.planSeq++
-	return nodeState{
-		status:  nodeCooling,
-		plan:    ReturnPlan{Policy: policy, Action: ReturnCool, Due: due},
-		planGen: e.planSeq,
-		// R55: a deadline restored from the state file measures cooling from
-		// the restart (the earliest instant this process observed it cooling);
-		// the pre-restart duration is unknowable and deliberately not guessed.
-		coolingAt: now,
-	}, true
-}
-
-// enforceBindingsLocked keeps every held key unavailable even when it left
-// and re-entered the selection between two updates (C2/R29). The binding is
-// the authoritative ownership record, not the previous snapshot state.
-func (e *Engine) enforceBindingsLocked(states []nodeState, used map[string]bool, candidates []pool.Candidate) {
-	indexByKey := make(map[string]int, len(candidates))
-	for i, candidate := range candidates {
-		indexByKey[candidate.Key] = i
-	}
-	for _, binding := range e.bindings {
-		if binding.key == "" {
+	used := make(map[string]struct{}, len(candidates))
+	kept := make([]slotRuntime, len(e.slots))
+	for i, slot := range e.slots {
+		if slot.node.key == "" {
 			continue
 		}
-		index, ok := indexByKey[binding.key]
+		if idx := candidateIndex(candidates, slot.node.key); idx >= 0 {
+			slot.node = candidateNode(candidates[idx])
+			slot.pinned = true
+			kept[i] = slot
+			used[slot.node.key] = struct{}{}
+			continue
+		}
+		kept[i] = slotRuntime{}
+	}
+	for i := range kept {
+		if kept[i].node.key != "" || len(used) >= len(candidates) {
+			continue
+		}
+		cand, ok := nextUnusedCandidate(candidates, used)
 		if !ok {
+			break
+		}
+		kept[i] = slotRuntime{node: candidateNode(cand), pinned: false, needsRepin: true}
+		used[cand.Key] = struct{}{}
+	}
+	e.slots = kept
+	e.generation++
+	e.pinsGen = e.generation
+	e.pinnedGen = 0
+	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
+	e.mu.Unlock()
+
+	e.applyPins(context.Background())
+}
+
+func candidateNode(c pool.Candidate) slotNode {
+	return slotNode{key: c.Key, tag: c.Tag, country: c.Selected.Country, city: c.Selected.City}
+}
+
+func candidateIndex(candidates []pool.Candidate, key string) int {
+	for i, candidate := range candidates {
+		if candidate.Key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func nextUnusedCandidate(candidates []pool.Candidate, used map[string]struct{}) (pool.Candidate, bool) {
+	for _, candidate := range candidates {
+		if _, ok := used[candidate.Key]; ok {
 			continue
 		}
-		states[index].status = nodeInUse
-		used[binding.key] = true
+		return candidate, true
 	}
+	return pool.Candidate{}, false
 }
 
-// Acquire takes a free slot, picks the next available node, marks it used at
-// assignment and pinning the slot's balancer to it. The per-slot
-// establishment mutex is held across the override RPC (the only rotation lock
-// held across I/O) and never across client traffic. sessionID names the
-// owning client connection (§7.1); Task 5 keys ownership by slot index, so
-// the value is carried at the seam for the proxy and live status.
-func (e *Engine) Acquire(ctx context.Context, sessionID string) (*Slot, error) {
-	_ = sessionID
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	waitStart := e.clock.Now()
-	index, waited, err := e.free.acquire(ctx, e.clock, e.cfg.AcquireTimeout)
-	if waited {
-		e.counters.Waits.Add(1)
-		if elapsed := e.clock.Now().Sub(waitStart); elapsed > 0 {
-			//nolint:gosec // elapsed > 0 above guarantees a non-negative conversion.
-			e.counters.WaitMillis.Add(uint64(elapsed.Milliseconds()))
-		}
-	}
-	if err != nil {
-		if errors.Is(err, errNoFreeSlot) {
-			e.counters.Exhausted.Add(1)
-			e.logPoolExhausted()
-			return nil, fmt.Errorf("%w: no free slot within %s", ErrExhausted, e.cfg.AcquireTimeout)
-		}
-		return nil, err
-	}
-
-	e.establish[index].Lock()
-	defer e.establish[index].Unlock()
-
+func (e *Engine) applyPins(ctx context.Context) {
 	e.mu.Lock()
-	snapshot := e.snapshot.Load()
-	if snapshot == nil || len(snapshot.Candidates) == 0 {
-		e.mu.Unlock()
-		e.free.give(index)
-		e.counters.PoolEmpty.Add(1)
-		return nil, fmt.Errorf("%w: selector matched zero nodes", ErrPoolEmpty)
+	type pin struct {
+		index    int
+		balancer string
+		tag      string
 	}
-	candidate, ok, waitErr := e.pickWithWaitLocked(ctx)
-	if waitErr != nil {
-		e.mu.Unlock()
-		e.free.give(index)
-		return nil, waitErr
+	var pins []pin
+	for i, slot := range e.slots {
+		if slot.node.key == "" || slot.pinned {
+			continue
+		}
+		pins = append(pins, pin{index: i, balancer: e.defs[i].balancer, tag: slot.node.tag})
 	}
-	if !ok {
-		available, inUse, cooling := e.ringCountsLocked(snapshot)
-		e.logPoolExhaustedLocked()
-		e.mu.Unlock()
-		e.free.give(index)
-		e.counters.Exhausted.Add(1)
-		return nil, fmt.Errorf("%w: available=%d in_use=%d cooling=%d",
-			ErrExhausted, available, inUse, cooling)
-	}
-	key := candidate.Key
-	e.slotEpoch++
-	epoch := e.slotEpoch
-	e.bindings[index] = slotBinding{key: key, epoch: epoch}
+	gen := e.generation
 	e.mu.Unlock()
 
-	definition := e.slots[index]
-	if err := e.core.OverrideBalancerTarget(ctx, definition.balancer, candidate.Tag); err != nil {
+	for _, p := range pins {
+		err := e.core.OverrideBalancerTarget(ctx, p.balancer, p.tag)
 		e.mu.Lock()
-		if ctx.Err() != nil {
-			// R30: a cancelled/deadline context is a client-lifecycle event,
-			// not evidence against the node. Park it for the next lap instead
-			// of evicting a healthy exit.
-			e.markCoolingLocked(key)
+		if err != nil {
+			e.slots[p.index].pinned = false
+			e.slots[p.index].needsRepin = true
+			e.counters.PinFailures.Add(1)
+			e.logf("event=rotation_pin_failed slot=%d tag=%s err=%v\n", p.index, p.tag, err)
 		} else {
-			e.markRemovedLocked(key)
+			e.slots[p.index].pinned = true
+			e.slots[p.index].needsRepin = false
+			e.counters.PinsApplied.Add(1)
 		}
-		e.bindings[index] = slotBinding{}
 		e.mu.Unlock()
-		e.free.give(index)
-		e.counters.OverrideFailures.Add(1)
-		return nil, fmt.Errorf("rotate: slot %d override %s -> %s: %w",
-			index, definition.balancer, candidate.Tag, err)
 	}
-
-	e.counters.Overrides.Add(1)
-	e.counters.Acquires.Add(1)
-	return newSlot(index, definition, candidate.Tag, e.clock.Now(), epoch), nil
-}
-
-// pickWithWaitLocked picks an available node and, on exhaustion, waits once
-// for the earliest return inside the exhaustion budget. The caller holds e.mu;
-// the helper re-acquires it before returning.
-func (e *Engine) pickWithWaitLocked(ctx context.Context) (pool.Candidate, bool, error) {
-	candidate, ok := e.pickLocked()
-	if ok || e.cfg.ExhaustionWait <= 0 {
-		return candidate, ok, nil
-	}
-	until := e.nextReturnLocked(e.clock.Now(), e.exhaustionBudget())
-	if until.IsZero() {
-		return candidate, false, nil
+	e.mu.Lock()
+	if e.pinsAllAppliedLocked() {
+		e.pinnedGen = gen
 	}
 	e.mu.Unlock()
-	waitErr := e.waitUntil(ctx, until)
+}
+
+func (e *Engine) pinsAllAppliedLocked() bool {
+	for _, slot := range e.slots {
+		if slot.node.key != "" && !slot.pinned {
+			return false
+		}
+	}
+	return true
+}
+
+// ReapplyPins re-execs every pinned slot.
+func (e *Engine) ReapplyPins(ctx context.Context) error {
 	e.mu.Lock()
-	if waitErr != nil {
-		return pool.Candidate{}, false, waitErr
+	type pin struct {
+		index    int
+		balancer string
+		tag      string
 	}
-	e.refreshCoolingLocked(e.clock.Now())
-	candidate, ok = e.pickLocked()
-	return candidate, ok, nil
+	var pins []pin
+	for i, slot := range e.slots {
+		if slot.node.key == "" {
+			continue
+		}
+		pins = append(pins, pin{index: i, balancer: e.defs[i].balancer, tag: slot.node.tag})
+	}
+	gen := e.generation
+	e.mu.Unlock()
+
+	var firstErr error
+	for _, p := range pins {
+		err := e.core.OverrideBalancerTarget(ctx, p.balancer, p.tag)
+		e.mu.Lock()
+		if err != nil {
+			e.slots[p.index].pinned = false
+			e.slots[p.index].needsRepin = true
+			e.counters.PinFailures.Add(1)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			e.slots[p.index].pinned = true
+			e.slots[p.index].needsRepin = false
+			e.counters.PinsApplied.Add(1)
+		}
+		e.mu.Unlock()
+	}
+	e.mu.Lock()
+	if e.pinsAllAppliedLocked() {
+		e.pinnedGen = gen
+	}
+	e.mu.Unlock()
+	return firstErr
 }
 
-// logPoolExhaustedLocked emits the §6.5.8 exhaustion line with the current
-// ring counts and the earliest cooling deadline inside the exhaustion budget.
-// The caller holds e.mu.
-func (e *Engine) logPoolExhaustedLocked() {
-	var available, inUse, cooling int
-	if snapshot := e.snapshot.Load(); snapshot != nil {
-		available, inUse, cooling = e.ringCountsLocked(snapshot)
-	}
-	e.logf("event=pool_exhausted available=%d in_use=%d cooling=%d next_return=%s",
-		available, inUse, cooling,
-		formatInstant(e.nextReturnLocked(e.clock.Now(), e.exhaustionBudget())))
-}
-
-// logPoolExhausted emits the exhaustion line on a path that holds no engine
-// lock.
-func (e *Engine) logPoolExhausted() {
+// PinsApplied reports whether the current generation is fully pinned.
+func (e *Engine) PinsApplied() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.logPoolExhaustedLocked()
+	return e.pinnedGen == e.generation && e.generation > 0
 }
 
-// Release returns the slot to the pool and applies the return policy to its
-// node: a clean close uses the pool policy, and with no configured policy the
-// built-in cycle parks the node until the next lap. A nil slot, a stale slot
-// from a previous acquisition, or a second release of the same slot is a
-// no-op, so a slot index is never pushed back twice.
-func (e *Engine) Release(slot *Slot) {
-	if slot == nil || slot.Index < 0 || slot.Index >= len(e.slots) {
-		return
+// Run owns the repin worker.
+func (e *Engine) Run(ctx context.Context) {
+	ticker := e.clock.NewTimer(e.cfg.RepinInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case req := <-e.repinCh:
+			e.tryRepin(ctx, req)
+		case <-ticker.C():
+			e.tryRepinDue(ctx)
+			ticker = e.clock.NewTimer(e.cfg.RepinInterval)
+		}
 	}
+}
+
+func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	e.mu.Lock()
-	binding := e.bindings[slot.Index]
-	if binding.epoch == 0 || binding.epoch != slot.epoch {
+	if req.index < 0 || req.index >= len(e.slots) {
 		e.mu.Unlock()
 		return
 	}
-	e.bindings[slot.Index] = slotBinding{}
-	e.applyPlanLocked(binding.key, e.planForRelease("", nil))
+	slot := e.slots[req.index]
+	if slot.node.key == "" || slot.node.key != req.key || (!slot.needsRepin && slot.pinned) {
+		e.mu.Unlock()
+		return
+	}
+	if !slot.lastRepin.IsZero() && e.clock.Now().Sub(slot.lastRepin) < e.cfg.RepinInterval {
+		e.mu.Unlock()
+		return
+	}
+	balancer := e.defs[req.index].balancer
+	tag := slot.node.tag
+	key := slot.node.key
 	e.mu.Unlock()
-	e.free.give(slot.Index)
-	e.counters.Releases.Add(1)
+
+	err := e.core.OverrideBalancerTarget(ctx, balancer, tag)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	slot = e.slots[req.index]
+	if slot.node.key != key {
+		return
+	}
+	slot.lastRepin = e.clock.Now()
+	if err != nil {
+		slot.needsRepin = true
+		slot.pinned = false
+		e.counters.PinFailures.Add(1)
+		e.slots[req.index] = slot
+		return
+	}
+	slot.pinned = true
+	slot.needsRepin = false
+	slot.suspect = false
+	slot.pendingRepin = false
+	slot.repins++
+	e.counters.PinsApplied.Add(1)
+	e.counters.Repins.Add(1)
+	e.slots[req.index] = slot
+	e.callRepinHook(req.index)
 }
 
-// RequestRotation bumps the process-wide rotation epoch and returns the new
-// value (§12.2). The control surface calls it; sessions observe the change at
-// their next request/stream boundary. It never contacts a session.
-func (e *Engine) RequestRotation() uint64 { return e.rotationEpoch.Add(1) }
-
-// RotationEpoch reads the current rotation epoch.
-func (e *Engine) RotationEpoch() uint64 { return e.rotationEpoch.Load() }
-
-// LiveSlot is one live slot binding as reported by status --live: the slot
-// index, the node tag the balancer points at, and the candidate key.
-type LiveSlot struct {
-	Index int    `json:"index"`
-	Tag   string `json:"tag"`
-	Key   string `json:"key"`
+func (e *Engine) tryRepinDue(ctx context.Context) {
+	e.mu.Lock()
+	var reqs []repinRequest
+	for i, slot := range e.slots {
+		if slot.node.key != "" && !slot.pinned && slot.needsRepin {
+			reqs = append(reqs, repinRequest{index: i, key: slot.node.key})
+		}
+	}
+	e.mu.Unlock()
+	for _, req := range reqs {
+		e.tryRepin(ctx, req)
+	}
 }
 
-// LiveSlots returns a copy of the current slot bindings under e.mu. Read-only:
-// it neither mutates the engine nor retains its slices.
+// StartHit starts one rotation hit for a destination key.
+func (e *Engine) StartHit(key string) *Hit {
+	return &Hit{engine: e, key: normalizeRotationKey(key), deliveredAt: -1}
+}
+
+// RotationKey normalizes a destination as a rotation key (host lower-cased,
+// one trailing dot trimmed, plus ":" + port).
+func RotationKey(host, port string) string {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host + ":" + port
+}
+
+func rotationKey(host, port string) string { return RotationKey(host, port) }
+
+func normalizeRotationKey(key string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(key))
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(key))
+	}
+	return RotationKey(host, port)
+}
+
+// NextSlot returns the key's next pinned slot.
+func (h *Hit) NextSlot() (*Slot, error) {
+	if h == nil || h.engine == nil {
+		return nil, ErrPoolEmpty
+	}
+	e := h.engine
+	e.mu.Lock()
+	pinned := e.pinnedSlotIndexesLocked()
+	if len(pinned) == 0 {
+		e.mu.Unlock()
+		e.counters.PoolEmpty.Add(1)
+		return nil, ErrPoolEmpty
+	}
+	pos, ok := e.cursorByK[h.key]
+	if !ok {
+		pos = e.cursor % len(pinned)
+		e.cursor = (e.cursor + 1) % len(pinned)
+	}
+	slotIndex := -1
+	selectedPos := pos
+	for offset := range pinned {
+		candidatePos := (pos + offset) % len(pinned)
+		candidate := pinned[candidatePos]
+		if hitUsesSlot(h.slots, candidate) {
+			continue
+		}
+		slotIndex = candidate
+		selectedPos = candidatePos
+		break
+	}
+	if slotIndex < 0 {
+		e.mu.Unlock()
+		e.counters.PoolEmpty.Add(1)
+		return nil, ErrPoolEmpty
+	}
+	_, seen := e.cursorByK[h.key]
+	e.cursorByK[h.key] = (selectedPos + 1) % len(pinned)
+	if !seen {
+		e.cursorOrder = append(e.cursorOrder, h.key)
+	}
+	e.trimCursorMapLocked()
+	e.slots[slotIndex].hits++
+	e.slotEpoch++
+	epoch := e.slotEpoch
+	def := e.defs[slotIndex]
+	node := e.slots[slotIndex].node
+	first := len(h.slots) == 0
+	e.mu.Unlock()
+	slot := &Slot{Index: slotIndex, User: def.user, Pass: def.pass, Balancer: def.balancer, Tag: node.tag, epoch: epoch}
+	h.slots = append(h.slots, slot)
+	h.zeroByte = append(h.zeroByte, -1)
+	if first {
+		e.counters.Hits.Add(1)
+	}
+	return slot, nil
+}
+
+func hitUsesSlot(slots []*Slot, index int) bool {
+	for _, slot := range slots {
+		if slot != nil && slot.Index == index {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) pinnedSlotIndexesLocked() []int {
+	indexes := make([]int, 0, len(e.slots))
+	for i, slot := range e.slots {
+		if slot.node.key != "" && slot.pinned {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
+}
+
+func (e *Engine) trimCursorMapLocked() {
+	if len(e.cursorByK) <= cursorMapLimit {
+		return
+	}
+	// deterministic trim: evict oldest keys (insertion order).
+	for len(e.cursorByK) > cursorMapLimit && len(e.cursorOrder) > 0 {
+		oldest := e.cursorOrder[0]
+		e.cursorOrder = e.cursorOrder[1:]
+		delete(e.cursorByK, oldest)
+	}
+	for len(e.cursorByK) > cursorMapLimit {
+		for k := range e.cursorByK {
+			delete(e.cursorByK, k)
+			break
+		}
+	}
+}
+
+// Report records one attempt result. A slot can be reported once.
+func (h *Hit) Report(slot *Slot, result AttemptResult) {
+	if h == nil || h.engine == nil || slot == nil {
+		return
+	}
+	for i, used := range h.slots {
+		if used == nil || used.epoch != slot.epoch || used.Index != slot.Index {
+			continue
+		}
+		if h.deliveredAt == i {
+			return
+		}
+		switch result {
+		case AttemptDelivered:
+			h.deliveredAt = i
+			for _, idx := range h.zeroByte {
+				if idx >= 0 {
+					h.engine.markDelivered(idx)
+				}
+			}
+			return
+		case AttemptZeroByte, AttemptTimeout:
+			h.zeroByte[i] = slot.Index
+			h.engine.counters.Retries.Add(1)
+			return
+		case AttemptConnectFailed:
+			// local connect-stage failure: no slot eviction.
+			return
+		}
+		return
+	}
+}
+
+func (e *Engine) markDelivered(slotIndex int) {
+	e.mu.Lock()
+	if slotIndex < 0 || slotIndex >= len(e.slots) {
+		e.mu.Unlock()
+		return
+	}
+	st := e.slots[slotIndex]
+	if st.node.key == "" {
+		e.mu.Unlock()
+		return
+	}
+	// A slot is marked for re-pin only when a later slot in the same hit
+	// delivered a byte. The caller passes suspect slots from that hit.
+	st.needsRepin = true
+	st.pendingRepin = true
+	st.pinned = false
+	st.lastFailure = e.clock.Now()
+	st.failures++
+	key := st.node.key
+	e.slots[slotIndex] = st
+	e.mu.Unlock()
+	select {
+	case e.repinCh <- repinRequest{index: slotIndex, key: key}:
+	default:
+	}
+}
+
+// LiveSlots returns a copy of current slot bindings.
 func (e *Engine) LiveSlots() []LiveSlot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	snapshot := e.snapshot.Load()
-	slots := make([]LiveSlot, 0, len(e.bindings))
-	for index := range e.bindings {
-		binding := e.bindings[index]
-		if binding.epoch == 0 || binding.key == "" {
+	out := make([]LiveSlot, 0, len(e.slots))
+	for i, slot := range e.slots {
+		if slot.node.key == "" {
 			continue
 		}
-		tag := ""
-		if snapshot != nil {
-			for _, candidate := range snapshot.Candidates {
-				if candidate.Key == binding.key {
-					tag = candidate.Tag
-					break
-				}
-			}
-		}
-		slots = append(slots, LiveSlot{Index: index, Tag: tag, Key: binding.key})
+		out = append(out, LiveSlot{
+			Index:       i,
+			Tag:         slot.node.tag,
+			Country:     slot.node.country,
+			City:        slot.node.city,
+			Pinned:      slot.pinned,
+			Hits:        slot.hits,
+			Failures:    slot.failures,
+			Repins:      slot.repins,
+			LastFailure: slot.lastFailure,
+		})
 	}
-	return slots
+	return out
 }
 
-// PoolCounts summarises the pool by lifecycle state under e.mu: available,
-// in_use, cooling and removed. A fresh engine (no snapshot) reports zeros.
-//
-//nolint:nonamedreturns // the brief's pinned four-count signature names each state at the call site.
-func (e *Engine) PoolCounts() (available, inUse, cooling, removed int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	snapshot := e.snapshot.Load()
-	if snapshot == nil {
-		return 0, 0, 0, 0
-	}
-	for i := range snapshot.Candidates {
-		if i >= len(e.states) {
-			break
-		}
-		switch e.states[i].status {
-		case nodeAvailable:
-			available++
-		case nodeInUse:
-			inUse++
-		case nodeCooling:
-			cooling++
-		case nodeRemoved:
-			removed++
-		}
-	}
-	return available, inUse, cooling, removed
-}
+// Counters returns a snapshot for control/status.
+func (e *Engine) Counters() Counters { return e.counters.Snapshot() }
 
-// GateInfo is one active provider-level gate with its deadline.
-type GateInfo struct {
-	Scope string    `json:"scope"`
-	Gate  string    `json:"gate"`
-	DueAt time.Time `json:"due_at"`
-}
+// StatusCounters returns a snapshot for control status.
+func (e *Engine) StatusCounters() Counters { return e.Counters() }
 
-// Gates returns a sorted copy of the active gates under e.mu.
-func (e *Engine) Gates() []GateInfo {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	gates := make([]GateInfo, 0, len(e.gates))
-	for key, due := range e.gates {
-		gates = append(gates, GateInfo{Scope: key.Scope, Gate: key.Gate, DueAt: due})
-	}
-	sort.Slice(gates, func(i, j int) bool {
-		if gates[i].Scope != gates[j].Scope {
-			return gates[i].Scope < gates[j].Scope
-		}
-		return gates[i].Gate < gates[j].Gate
-	})
-	return gates
-}
-
-// NextReturn reports the earliest cooling deadline inside the exhaustion
-// budget, or zero when no bounded wait can help. It reuses the acquire wait's
-// own scan under e.mu.
-func (e *Engine) NextReturn() time.Time {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.nextReturnLocked(e.clock.Now(), e.exhaustionBudget())
-}
-
-// Rotate moves one live slot to the next unused node without releasing the slot
-// itself (R33; design §4.3, §9.3): only the balancer override changes, the slot
-// index and its inbound credentials survive. The old node is returned by the
-// trigger's override policy, else the pool policy, else the built-in cycle.
-//
-// On any failure the binding is cleared, the slot index is returned to the free
-// pool here, and the supplied Slot becomes dead: a later Release is an
-// epoch-mismatch no-op, never a double free.
-func (e *Engine) Rotate(ctx context.Context, slot *Slot, trigger string) (*Slot, error) {
-	return e.RotateWithFacts(ctx, slot, trigger, nil)
-}
-
-// RotateWithFacts is Rotate with the response that fired the trigger, so an
-// extract policy with from="trigger" can read its return instant. The facts
-// are only consumed by the old node's return plan.
-func (e *Engine) RotateWithFacts(
-	ctx context.Context, slot *Slot, trigger string, facts *Facts,
-) (*Slot, error) {
-	return e.RotateEstablished(ctx, slot, trigger, facts, nil)
-}
-
-// RotateEstablished is RotateWithFacts with the replacement upstream tunnel
-// opened inside the per-slot establishment lock (design §9.7): the override is
-// balancer-global, so publishing it and completing the new CONNECT handshake
-// are one critical section. Two rotations of one slot therefore open their
-// tunnels deterministically, never against each other's exit.
-//
-// open runs while e.establish[slot.Index] is held, after the old binding is
-// gone, the new binding is published and the new override is applied. It
-// receives the new *Slot and must complete the upstream tunnel handshake
-// (CONNECT sent and 200 received) before returning. The lock never covers
-// client-visible work: response writes and the client TLS leg happen outside
-// it. open must not call back into Rotate, RotateWithFacts, RotateEstablished,
-// Acquire or Release for the same slot: e.establish is not reentrant.
-//
-// The failure contract matches RotateWithFacts. A failed pick returns the slot
-// to the free pool, cools the old node, counts an exhaustion and returns the
-// error. A failed open is a rotation failure for the new binding: the new node
-// is cooled, the binding is cleared, the slot returns to the free pool, the
-// override-failure counter moves and the error is returned. On any error the
-// supplied Slot is dead and the returned *Slot is nil.
-func (e *Engine) RotateEstablished(
-	ctx context.Context, slot *Slot, trigger string, facts *Facts, open func(*Slot) error,
-) (*Slot, error) {
-	if slot == nil || slot.Index < 0 || slot.Index >= len(e.slots) {
-		return nil, fmt.Errorf("%w: invalid slot", ErrStaleSlot)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	e.establish[slot.Index].Lock()
-	defer e.establish[slot.Index].Unlock()
-
-	e.mu.Lock()
-	binding := e.bindings[slot.Index]
-	if binding.epoch == 0 || binding.epoch != slot.epoch {
-		e.mu.Unlock()
-		return nil, fmt.Errorf("%w: slot %d owns a different acquisition", ErrStaleSlot, slot.Index)
-	}
-	oldKey := binding.key
-
-	// The old node stays bound (in_use + used) while the next candidate is
-	// picked, so the rotation can never re-pick the exit it is leaving.
-	candidate, ok := e.pickLocked()
-	if !ok {
-		snapshot := e.snapshot.Load()
-		var available, inUse, cooling int
-		if snapshot != nil {
-			available, inUse, cooling = e.ringCountsLocked(snapshot)
-		}
-		e.logPoolExhaustedLocked()
-		e.bindings[slot.Index] = slotBinding{}
-		e.markCoolingLocked(oldKey)
-		e.mu.Unlock()
-		e.free.give(slot.Index)
-		e.counters.Exhausted.Add(1)
-		return nil, fmt.Errorf("%w: rotate slot %d: available=%d in_use=%d cooling=%d",
-			ErrExhausted, slot.Index, available, inUse, cooling)
-	}
-
-	e.slotEpoch++
-	epoch := e.slotEpoch
-	e.bindings[slot.Index] = slotBinding{key: candidate.Key, epoch: epoch}
-	e.mu.Unlock()
-
-	definition := e.slots[slot.Index]
-	if err := e.core.OverrideBalancerTarget(ctx, definition.balancer, candidate.Tag); err != nil {
-		e.mu.Lock()
-		if ctx.Err() != nil {
-			e.markCoolingLocked(candidate.Key)
-		} else {
-			e.markRemovedLocked(candidate.Key)
-		}
-		e.bindings[slot.Index] = slotBinding{}
-		e.markCoolingLocked(oldKey)
-		e.mu.Unlock()
-		e.free.give(slot.Index)
-		e.counters.OverrideFailures.Add(1)
-		return nil, fmt.Errorf("rotate: slot %d rotate %s -> %s: %w",
-			slot.Index, definition.balancer, candidate.Tag, err)
-	}
-
-	// The exit we just left is returned by the trigger's policy (or the pool
-	// policy, or the built-in cycle).
-	e.mu.Lock()
-	e.applyPlanLocked(oldKey, e.planForRelease(trigger, facts))
-	e.mu.Unlock()
-	e.counters.Overrides.Add(1)
-
-	established := newSlot(slot.Index, definition, candidate.Tag, e.clock.Now(), epoch)
-	if open == nil {
-		return established, nil
-	}
-	if err := open(established); err != nil {
-		// The tunnel belongs to the new binding, so a failed establishment is
-		// a rotation failure for that node, not the node just left.
-		e.mu.Lock()
-		e.bindings[slot.Index] = slotBinding{}
-		e.markCoolingLocked(candidate.Key)
-		e.mu.Unlock()
-		e.free.give(slot.Index)
-		e.counters.OverrideFailures.Add(1)
-		return nil, fmt.Errorf("rotate: slot %d establish %s -> %s: %w",
-			slot.Index, definition.balancer, candidate.Tag, err)
-	}
-	return established, nil
-}
-
-// realClock is the production Clock.
-type realClock struct{}
-
-func (realClock) Now() time.Time { return time.Now() }
-
-// NewTimer returns the Timer seam: the Clock contract (§18.4) fixes the
-// interface return so Task 7's fake clocks can drive the same seam.
-//
-//nolint:ireturn // the Clock interface requires returning the Timer seam type.
-func (realClock) NewTimer(after time.Duration) Timer { return realTimer{timer: time.NewTimer(after)} }
-
-type realTimer struct {
-	timer *time.Timer
-}
-
-func (t realTimer) C() <-chan time.Time { return t.timer.C }
-
-func (t realTimer) Stop() bool { return t.timer.Stop() }
-
-// realRandom is the production Random (math/rand/v2, §6.5.3).
-type realRandom struct{}
-
-func (realRandom) Float64() float64 { return rand.Float64() }
+// FirstByteTimeout returns the configured first-byte deadline.
+func (e *Engine) FirstByteTimeout() time.Duration { return e.cfg.FirstByteTimeout }

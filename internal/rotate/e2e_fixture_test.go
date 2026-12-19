@@ -24,7 +24,11 @@ import (
 
 	"assay/internal/hotapply"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"assay/internal/model"
+	"assay/internal/pool"
 )
 
 // The pinned core and the reserved port band (design §19.4). The band belongs
@@ -755,4 +759,167 @@ func (f *e2eFixture) e2eRequest(slot *Slot) (status int, exitHeader, body string
 	defer response.Body.Close()
 	raw, readErr := io.ReadAll(response.Body)
 	return response.StatusCode, response.Header.Get("X-Exit"), string(raw), readErr
+}
+
+// e2eNewClosedPortExit reserves a loopback port and closes it so the xray
+// outbound sees a local connect failure. The assay proxy's tunnel to xray still
+// handshakes (HTTP 200 Connection Established from in-rot); the upstream exit
+// then produces no first response byte and xray closes the tunnel.
+func e2eNewClosedPortExit(t *testing.T, tag string) (string, int) {
+	t.Helper()
+	for range 100 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		if port >= e2eReservedPortLow && port <= e2eReservedPortHigh {
+			_ = listener.Close()
+			continue
+		}
+		_ = listener.Close()
+		return tag, port
+	}
+	t.Fatalf("no free loopback port outside %d-%d", e2eReservedPortLow, e2eReservedPortHigh)
+	return "", 0
+}
+
+func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
+	e2eRequirePinnedCore(t)
+
+	base := e2eCacheDir(t)
+	dir, err := os.MkdirTemp(base, "run-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	fixture := &e2eFixture{
+		dir:      dir,
+		stderr:   &e2eTailBuffer{},
+		coreDone: make(chan error, 1),
+	}
+	t.Cleanup(func() { fixture.stop() })
+
+	fixture.secretPath = filepath.Join(dir, "rotate", "slot.secret")
+	fixture.secret, err = loadOrCreateSlotSecret(fixture.secretPath)
+	require.NoError(t, err)
+
+	// Slot 0 points at a closed local port. Whether xray surfaces this as a
+	// connect-stage/local failure or as a no-first-byte close depends on the
+	// pinned core's transport details; either way the proxy must not strand the
+	// hit when a healthy slot exists. Slot 1 is a healthy exit.
+	closedTag, closedPort := e2eNewClosedPortExit(t, "pool-dead-01")
+	fixture.exits[0] = &e2eExit{id: "dead-01", tag: closedTag, port: closedPort}
+	fixture.exits[1] = e2eNewExit(t, "exit-02", "pool-test-02")
+	fixture.echo, fixture.echoAddr = e2eNewEcho(t)
+	fixture.udpExits[0] = e2eNewUDPExit(t, "udp-exit-01", "pool-udp-01", net.IPv4(127, 0, 0, 2), fixture.echoAddr)
+	fixture.udpExits[1] = e2eNewUDPExit(t, "udp-exit-02", "pool-udp-02", net.IPv4(127, 0, 0, 3), fixture.echoAddr)
+
+	rotPort, rotListener := e2eReservePort(t)
+	udpPort, udpListener := e2eReservePort(t)
+	apiPort, apiListener := e2eReservePort(t)
+	fixture.rotPort = rotPort
+	fixture.udpPort = udpPort
+	fixture.apiPort = apiPort
+
+	// Build config with the dead exit as first outbound target.
+	config := e2eConfig(fixture, rotPort, apiPort)
+	// Replace first healthy exit outbound with dead closed-port outbound.
+	outbounds := config["outbounds"].([]any)
+	for i, out := range outbounds {
+		m, ok := out.(map[string]any)
+		if !ok || m["tag"] != closedTag {
+			continue
+		}
+		m["settings"] = map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": closedPort}}}
+		outbounds[i] = m
+	}
+	config["outbounds"] = outbounds
+
+	raw, err := json.MarshalIndent(config, "", "  ")
+	require.NoError(t, err)
+	fixture.cfgPath = filepath.Join(dir, "config.json")
+	require.NoError(t, os.WriteFile(fixture.cfgPath, raw, 0o600))
+
+	require.NoError(t, rotListener.Close())
+	require.NoError(t, udpListener.Close())
+	require.NoError(t, apiListener.Close())
+
+	for _, sub := range []string{"home", "xdg-config", "xdg-cache", "tmp"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o700))
+	}
+
+	fixture.core = exec.Command(e2eXrayBin, "run", "-c", fixture.cfgPath)
+	fixture.core.Env = append(os.Environ(),
+		"HOME="+filepath.Join(dir, "home"),
+		"XDG_CONFIG_HOME="+filepath.Join(dir, "xdg-config"),
+		"XDG_CACHE_HOME="+filepath.Join(dir, "xdg-cache"),
+		"TMPDIR="+filepath.Join(dir, "tmp"),
+		"GOENV=off",
+	)
+	fixture.core.Stdout = fixture.stderr
+	fixture.core.Stderr = fixture.stderr
+	require.NoError(t, fixture.core.Start())
+	go func() { fixture.coreDone <- fixture.core.Wait() }()
+
+	fixture.client = hotapply.NewClient(e2eXrayBin, fixture.apiPort)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		select {
+		case err := <-fixture.coreDone:
+			t.Fatalf("core exited before the API answered: %v\n%s", err, fixture.stderr.tail())
+		default:
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := fixture.client.Reachable(probeCtx)
+		cancel()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("core API did not answer within 20s: %v\n%s", err, fixture.stderr.tail())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Configure both slots to pin to dead and healthy exits respectively.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, fixture.client.OverrideBalancerTarget(ctx, "rot_0", "pool-dead-01"))
+	require.NoError(t, fixture.client.OverrideBalancerTarget(ctx, "rot_1", "pool-test-02"))
+
+	var logs safeLog
+	engine, err := New(EngineConfig{Slots: 2, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: fixture.secretPath, FirstByteTimeout: 2 * time.Second, RepinInterval: 10 * time.Second}, EngineDeps{Core: HotapplyCore{Client: fixture.client}, Clock: realClock{}, LogOut: &logs})
+	require.NoError(t, err)
+	engine.Update(&model.Selection{Nodes: []model.SelectedNode{{Tag: "pool-dead-01", Key: "dead", RTTMs: 1}, {Tag: "pool-test-02", Key: "ok", RTTMs: 2}}}, nil, []string{"pool-dead-01", "pool-test-02"})
+	require.NoError(t, engine.ReapplyPins(ctx))
+
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
+	}})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	srvDone := make(chan error, 1)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	go func() { srvDone <- srv.Serve(serveCtx, serveCtx, ln) }()
+	t.Cleanup(func() { serveCancel(); _ = ln.Close(); <-srvDone })
+
+	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String(), User: url.UserPassword(slotUser(0), deriveSlotPassword(fixture.secret, 0))}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test/exit", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	t.Logf("status=%d exit=%q body=%q log=%q slots=%+v", resp.StatusCode, resp.Header.Get("X-Exit"), string(body), logs.String(), engine.LiveSlots())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status; log=%s", logs.String())
+	}
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "exit-02", resp.Header.Get("X-Exit"))
+	assert.Equal(t, "exit-02", string(body))
 }

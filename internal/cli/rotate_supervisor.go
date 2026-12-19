@@ -21,7 +21,7 @@ import (
 	"io"
 	"math"
 	"net"
-	"strconv"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +30,7 @@ import (
 	"assay/internal/hotapply"
 	"assay/internal/pool"
 	"assay/internal/rotate"
+	"assay/internal/store"
 )
 
 const (
@@ -170,28 +171,24 @@ func newRotationSupervisor(
 	sup.engine = engine
 	// N1: the control server is ALWAYS built over this non-nil engine, and this
 	// supervisor is the only owner that closes it (Stop).
-	server, err := sup.newProxy(engine)
-	if err != nil {
-		sup.Stop()
-		return nil, err
-	}
+	server := sup.newProxy(engine)
 	sup.server = server
 	if err := sup.startControl(server); err != nil {
 		sup.Stop()
 		return nil, err
 	}
-	if err := sup.startListener(server); err != nil {
-		sup.Stop()
-		return nil, err
-	}
-
 	installRotationState(sup.state)
+	sup.seedInitialPool()
 	engineDone := make(chan struct{})
 	sup.engineDone = engineDone
 	go func() {
 		defer close(engineDone)
 		engine.Run(sup.engineCtx)
 	}()
+	if err := sup.startListener(server); err != nil {
+		sup.Stop()
+		return nil, err
+	}
 
 	addr := cfg.RotateListenAddress()
 	if laddr, ok := sup.listener.Addr().(*net.TCPAddr); ok {
@@ -215,70 +212,54 @@ func (s *rotationSupervisor) logWriter() io.Writer {
 // predicates the render uses (design §11.1).
 func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, error) {
 	cfg := s.cfg
-	stateDir := rotate.StateDir(cfg.DataDir)
-	triggerReturns := make(map[string]string, len(cfg.Rotate.Triggers))
-	for _, trigger := range cfg.Rotate.Triggers {
-		if trigger.Return != "" {
-			triggerReturns[trigger.Name] = trigger.Return
-		}
-	}
-	engineDeps := rotate.EngineDeps{Core: core, LogOut: s.logWriter(), ProbeDial: s.probeDialer()}
 	engine, err := rotate.New(rotate.EngineConfig{
-		Slots:            cfg.Rotate.Slots,
-		AcquireTimeout:   cfg.Rotate.AcquireTimeout.Duration,
-		ExhaustionWait:   cfg.Rotate.ExhaustionWait.Duration,
-		BalancerPrefix:   rotateBalancerPrefix,
-		Selector:         rotateSelector(cfg.Rotate.Pool),
-		SecretFile:       rotate.SlotSecretFile(cfg.DataDir),
-		ProbeMaxParallel: cfg.Rotate.ProbeMaxParallel,
-		StateFileDir:     stateDir,
-		PoolReturn:       cfg.Rotate.Pool.Return,
-		TriggerReturns:   triggerReturns,
-		ReturnPolicies:   cfg.Rotate.ReturnPolicies,
-	}, engineDeps)
+		Slots:          cfg.Rotate.Slots,
+		BalancerPrefix: rotateBalancerPrefix,
+		Selector:       rotateSelector(cfg.Rotate.Pool),
+		SecretFile:     rotate.SlotSecretFile(cfg.DataDir),
+	}, rotate.EngineDeps{Core: core, LogOut: s.logWriter()})
 	if err != nil {
 		return nil, fmt.Errorf("rotate: engine: %w", err)
 	}
-	// The pipeline hooks need the live outbound set for R20 intersections. The
-	// error path is logged by the hook itself (the ring keeps its pool).
-	s.state = &rotationState{
-		engine: engine,
-		live:   core.ListOutbounds,
-		out:    s.logWriter(),
-	}
-
+	s.state = &rotationState{engine: engine, live: core.ListOutbounds, out: s.logWriter()}
 	return engine, nil
 }
 
-// probeDialer opens the probe/extract connection to the loopback in-rot
-// inbound. The renderer binds it on the core loopback address (render emits
-// 127.0.0.1), and the proxy's own upstream dial uses the same address.
-func (s *rotationSupervisor) probeDialer() func(ctx context.Context, _ *rotate.Slot) (net.Conn, error) {
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(rotate.InternalHTTPPort))
-	dialer := &net.Dialer{Timeout: s.cfg.Rotate.DialTimeout.Duration}
-	return func(ctx context.Context, _ *rotate.Slot) (net.Conn, error) {
-		return dialer.DialContext(ctx, "tcp", address)
+// seedInitialPool populates the rotation ring at daemon startup from the
+// already-persisted selection, nodes and geo-base stores when present, so the
+// rotation proxy is immediately usable without waiting for the first maintain
+// wave to finish. Missing files on a fresh install are ignored cleanly.
+func (s *rotationSupervisor) seedInitialPool() {
+	if s.cfg == nil || s.cfg.DataDir == "" {
+		return
 	}
+	p := newPaths(s.cfg)
+	sel, err := store.ReadSelection(p.selection)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			outf(s.logWriter(), "rotation: initial pool seed skipped (selection): %v\n", err)
+		}
+		return
+	}
+	if sel == nil || len(sel.Nodes) == 0 {
+		return
+	}
+	nodes, err := store.ReadNodes(p.nodes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		outf(s.logWriter(), "rotation: initial pool seed skipped (nodes): %v\n", err)
+		return
+	}
+	geoRecs, err := store.ReadGeo(p.geoBase)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		outf(s.logWriter(), "rotation: initial pool seed skipped (geo-base): %v\n", err)
+		return
+	}
+	updateRotationAfterSelection(sel, nodes, geoRecs)
 }
 
-// newProxy compiles the triggers and builds the client-facing server.
-func (s *rotationSupervisor) newProxy(engine *rotate.Engine) (*rotate.Server, error) {
-	triggers := make([]rotate.Trigger, 0, len(s.cfg.Rotate.Triggers))
-	for _, trigger := range s.cfg.Rotate.Triggers {
-		compiled := rotate.Trigger{Name: trigger.Name, SilentSwap: trigger.SilentSwap}
-		if trigger.When != nil {
-			when, err := rotate.Compile(*trigger.When)
-			if err != nil {
-				return nil, fmt.Errorf("rotate: trigger %q: %w", trigger.Name, err)
-			}
-			compiled.When = when
-		}
-		triggers = append(triggers, compiled)
-	}
-	server := rotate.NewServer(engine, s.cfg.Rotate, triggers, rotate.ServerOptions{
-		LogOut: s.logWriter(),
-	})
-	return server, nil
+// newProxy builds the client-facing server.
+func (s *rotationSupervisor) newProxy(engine *rotate.Engine) *rotate.Server {
+	return rotate.NewServer(engine, rotate.ServerOptions{LogOut: s.logWriter()})
 }
 
 // serverDialForTest exposes the server dial seam for hermetic internal tests.
@@ -300,11 +281,7 @@ func (s *rotationSupervisor) setServerDialForTest(dial func(context.Context, str
 // token is loaded or generated (NewControlServer owns that ordering) and the
 // parent directory is 0700.
 func (s *rotationSupervisor) startControl(server *rotate.Server) error {
-	policies := make([]string, 0, len(s.cfg.Rotate.ReturnPolicies))
-	for _, policy := range s.cfg.Rotate.ReturnPolicies {
-		policies = append(policies, policy.Name)
-	}
-	control, err := rotate.NewControlServer(server, s.cfg.DataDir, s.cfg.RotateListenAddress(), policies, s.logWriter())
+	control, err := rotate.NewControlServer(server, s.cfg.DataDir, s.cfg.RotateListenAddress(), nil, s.logWriter())
 	if err != nil {
 		return fmt.Errorf("rotate: control socket: %w", err)
 	}
@@ -339,28 +316,9 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 }
 
 // startReadinessPoll launches the single health poller behind the cached
-// readiness snapshot (design §12.1 step 2). Accept never calls the gate: a slow
-// health round trip can only delay the snapshot, never a client, where a
-// synchronous gate would hold every connection in the backlog behind it. The
-// price is a deliberate, justified deviation from the strict reading of design
-// §12.1 step 4 ("new connections get 503 until healthy"): the snapshot can stay
-// healthy for up to readinessPollTimeout (10s) + readinessPollInterval (1s)
-// after the core dies, and a client accepted inside that window is admitted
-// instead of refused, then fails inside acquire: the balancer-override RPC to
-// the dead core answers 502 Bad Gateway ("rotation acquire failed") and the
-// slot index goes straight back. Only an empty or exhausted pool reaches that
-// helper's 503 + Retry-After: 1, the answer the strict reading promises
-// unconditionally. The slot is not the whole price: Acquire's override failure
-// takes a node out of the ring — a cancelled acquire only cools it until the
-// next lap (markCoolingLocked, engine.go:616-626), any other failure drops it
-// until a later snapshot re-admits it, so a burst can drain the ring and
-// recovery waits for the next wave's Update: Reconcile early-returns on an
-// unchanged tag set (engine.go:389-391). When the core itself returns,
-// rotation can therefore answer 503 "rotation pool exhausted" until that wave,
-// whereas under the strict gate no client ever reaches Acquire and recovery is
-// instant. Usually sub-second, because a dead core fails the health dial fast
-// (Healthy dials the core's SOCKS port) and only a HUNG core costs the full
-// timeout. A stale-unready window merely answers 503 for at most one cycle.
+// readiness snapshot (design §12.1 step 2). Accept never calls the gate
+// directly: a slow health round trip can only delay the snapshot, never a
+// client. New connections get 503 until the snapshot becomes healthy.
 func (s *rotationSupervisor) startReadinessPoll() {
 	done := make(chan struct{})
 	s.readyDone = done
@@ -382,12 +340,6 @@ func (s *rotationSupervisor) startReadinessPoll() {
 	}()
 }
 
-// Stop unwinds the supervisor in the design's fixed order and is idempotent
-// (§12.1 step 3): stop accepting → close the control socket and unlink it →
-// drain the active TCP sessions up to the stop bound → flush return-state.json
-// → stop the scheduler (the pipeline sink). The session context stays alive
-// until the drain has joined every accepted session, so closing the listener
-// never aborts an in-flight request.
 func (s *rotationSupervisor) Stop() {
 	s.stopOnce.Do(s.stop)
 }
@@ -451,14 +403,12 @@ func (s *rotationSupervisor) stop() {
 	// return-state.json. No panic and no deadlock either way — the slot pool is
 	// buffered to its slot count, the dirty signal is a non-blocking cap-1 send,
 	// and the probe queue is never closed — only that one write is missing.
-	// 5. The root context now ends: the readiness poller and anything else
-	// still observing it stop.
+	// 5. End the root context so the readiness poller stops.
 	if s.rootCancel != nil {
 		s.rootCancel()
 	}
 	s.waitDone(s.readyDone, grace, "readiness poller")
-	// 6. Cancel the engine context and WAIT: Engine.Run flushes
-	// return-state.json inside Run before it returns.
+	// 6. Cancel the engine context and WAIT: Engine.Run flushes state before it returns.
 	if s.engineStop != nil {
 		s.engineStop()
 	}

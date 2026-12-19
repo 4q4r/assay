@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"assay/internal/config"
 	"assay/internal/rotate"
 
 	"github.com/stretchr/testify/assert"
@@ -37,7 +36,7 @@ const refusalTestSlack = 500 * time.Millisecond
 // Windows aborts it with RST. Refuse never touches the wrapped listener, so a
 // nil inner listener is sufficient.
 func TestReadinessRefusalDrainsTheRequest(t *testing.T) {
-	listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
+	listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -82,7 +81,7 @@ func TestReadinessRefusalDrainsTheRequest(t *testing.T) {
 // immediately instead of waiting out the drain budget (design §12.1 step 2,
 // "fail loud, no hang").
 func TestReadinessRefusalAnswersBeforeDraining(t *testing.T) {
-	listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
+	listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -151,7 +150,7 @@ func TestRefusedDrainDeadlineBoundsAZeroDeadline(t *testing.T) {
 // towards rotationRefuseDeadline, and the response is always written first.
 func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	t.Run("silent client", func(t *testing.T) {
-		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -174,7 +173,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	})
 
 	t.Run("over-cap client", func(t *testing.T) {
-		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -222,7 +221,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 	})
 
 	t.Run("peer that never reads", func(t *testing.T) {
-		listener := newReadinessListener(nil, rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{}), func(string, ...any) {})
+		listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 		server, client := net.Pipe()
 		t.Cleanup(func() { _ = client.Close() })
 
@@ -242,7 +241,7 @@ func TestReadinessRefusalDrainIsBounded(t *testing.T) {
 }
 
 func TestReadinessRefusalSOCKS5GetsSOCKS5Failure(t *testing.T) {
-	srv := rotate.NewServer(nil, config.RotateConfig{}, nil, rotate.ServerOptions{})
+	srv := rotate.NewServer(nil, rotate.ServerOptions{})
 	listener := newReadinessListener(nil, srv, func(string, ...any) {})
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
