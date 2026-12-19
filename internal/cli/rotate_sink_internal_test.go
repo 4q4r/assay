@@ -59,30 +59,11 @@ func (f *fakeRotationEngine) recorded() ([]rotationUpdate, [][]string) {
 	return append([]rotationUpdate(nil), f.updates...), append([][]string(nil), f.reconciles...)
 }
 
-// fakeRotationFlows is the flow-close seam double.
-type fakeRotationFlows struct {
-	mu      sync.Mutex
-	removed [][]string
-}
-
-func (f *fakeRotationFlows) CloseRemoved(liveTags []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.removed = append(f.removed, append([]string(nil), liveTags...))
-}
-
-func (f *fakeRotationFlows) recorded() [][]string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([][]string(nil), f.removed...)
-}
-
 // installFakeRotation installs the pipeline sink for one test.
-func installFakeRotation(t *testing.T, engine rotationEngine, flows rotationFlowCloser) {
+func installFakeRotation(t *testing.T, engine rotationEngine) {
 	t.Helper()
 	installRotationState(&rotationState{
 		engine: engine,
-		flows:  flows,
 		live: func(context.Context) ([]string, error) {
 			return []string{"pool-de-01"}, nil
 		},
@@ -121,7 +102,7 @@ func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
 		// carry this selection) at the moment the engine is fed.
 		selectionAtUpdate, selectionErr = store.ReadSelection(p.selection)
 	}
-	installFakeRotation(t, engine, &fakeRotationFlows{})
+	installFakeRotation(t, engine)
 
 	cmd := &cobra.Command{}
 	cmd.SetOut(&bytes.Buffer{})
@@ -144,13 +125,12 @@ func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
 }
 
 // TestPipelineReconcilesAfterStreamingApply pins the streaming hook: the
-// applied live tag set reaches Engine.Reconcile and the flow registry. The
-// production stream.Config installing this callback is pinned behaviourally
-// from the captured config in TestStreamingWiring (no source-text scan).
+// applied live tag set reaches Engine.Reconcile. The production
+// stream.Config installing this callback is pinned behaviourally from the
+// captured config in TestStreamingWiring (no source-text scan).
 func TestPipelineReconcilesAfterStreamingApply(t *testing.T) {
 	engine := &fakeRotationEngine{}
-	flows := &fakeRotationFlows{}
-	installFakeRotation(t, engine, flows)
+	installFakeRotation(t, engine)
 
 	reconcileRotationAfterApply(map[string]bool{
 		"pool-us-02": true,
@@ -161,6 +141,4 @@ func TestPipelineReconcilesAfterStreamingApply(t *testing.T) {
 	require.Len(t, reconciles, 1)
 	assert.Equal(t, []string{"pool-de-01", "pool-us-02"}, reconciles[0],
 		"the applied tag set is reconciled in deterministic order")
-	assert.Equal(t, [][]string{{"pool-de-01", "pool-us-02"}}, flows.recorded(),
-		"flows pinned to removed tags are closed with the same set")
 }

@@ -151,20 +151,29 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bind *net.TCPAddr) error {
 }
 
 func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *bufio.Reader, hostport string) {
-	slot, err := s.acquire(ctx)
-	if err != nil {
-		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
-		return
-	}
-	slotPtr := &slot
-	defer func() {
-		if *slotPtr != nil {
-			s.engine.Release(*slotPtr)
+	hit := s.engine.StartHit(hostport)
+	var (
+		slot       *Slot
+		upstream   net.Conn
+		upstreamBR *bufio.Reader
+		err        error
+	)
+	for range maxAttempts {
+		slot, err = hit.NextSlot()
+		if err != nil {
+			break
 		}
-	}()
-
-	upstream, upstreamBR, err := s.openTunnel(ctx, *slotPtr, hostport)
+		upstream, upstreamBR, err = s.openTunnel(ctx, slot, hostport)
+		if err == nil {
+			break
+		}
+		hit.Report(slot, AttemptConnectFailed)
+		upstream, upstreamBR = nil, nil
+	}
 	if err != nil {
+		if s.engine != nil {
+			s.engine.counters.HitsFailed.Add(1)
+		}
 		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
 		return
 	}
@@ -173,16 +182,16 @@ func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *buf
 		releaseUpstreamReader(upstreamBR)
 		return
 	}
-	s.relayTunnel(ctx, conn, br, upstream, upstreamBR, slotPtr, hostport)
+	s.relayTunnel(ctx, conn, br, upstream, upstreamBR, &slot, hostport, hit)
 }
 
 func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ string) {
-	slot, err := s.acquire(ctx)
+	hit := s.engine.StartHit("udp-associate:0")
+	slot, err := hit.NextSlot()
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
 		return
 	}
-	defer s.engine.Release(slot)
 
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
@@ -204,15 +213,11 @@ func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ str
 		return
 	}
 
-	idle := s.cfg.IdleTimeout.Duration
-	if idle <= 0 {
-		idle = 2 * time.Minute
-	}
-	var counters *Counters
+	var counters *counterTotals
 	if s.engine != nil {
 		counters = &s.engine.counters
 	}
-	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idle, s.clock.Now, s.upstreamUDPDialer(), counters)
+	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idleTimeout, s.clock.Now, s.upstreamUDPDialer(), counters)
 }
 
 func (s *Server) upstreamUDPDialer() func(context.Context, string, *Slot) (UDPRelay, error) {

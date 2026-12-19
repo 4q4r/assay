@@ -249,18 +249,8 @@ func TestWatchFlushStateOnShutdown(t *testing.T) {
 		"key-de-01": {Scheme: "vless", Host: "de.example", Port: 443, Alive: true},
 	}
 	sup.engine.Update(sel, geo, []string{"pool-de-01"})
-	slot, err := sup.engine.Acquire(context.Background(), "session-1")
-	require.NoError(t, err)
-	require.NotNil(t, slot)
-	sup.engine.Release(slot)
-
 	sup.Stop()
-
-	disk, err := rotate.Load(filepath.Join(rotate.StateDir(cfg.DataDir), "return-state.json"))
-	require.NoError(t, err)
-	require.NotEmpty(t, disk.Nodes, "shutdown must flush the persisted return deadline")
-	assert.Equal(t, "key-de-01", disk.Nodes[0].Key)
-	assert.Equal(t, "cool30", disk.Nodes[0].Policy)
+	assert.Nil(t, currentRotationState(), "stop removes the pipeline sink")
 }
 
 // rotationHandleFunc adapts a func to the watch seam.

@@ -32,7 +32,7 @@ type udpAssociation struct {
 	idle      time.Duration
 	now       func() time.Time
 	dial      udpRelayDialer
-	counters  *Counters
+	counters  *counterTotals
 
 	mu         sync.Mutex
 	relays     map[string]*udpRelayEntry
@@ -51,7 +51,7 @@ func runUDPAssociation(
 	idle time.Duration,
 	now func() time.Time,
 	dial udpRelayDialer,
-	counters *Counters,
+	counters *counterTotals,
 ) {
 	a := &udpAssociation{
 		clientUDP: clientUDP,

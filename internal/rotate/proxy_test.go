@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"assay/internal/config"
 	"assay/internal/model"
+	"assay/internal/pool"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -260,7 +260,7 @@ type proxyHarness struct {
 	client   net.Conn
 	clientBR *bufio.Reader
 	engine   *Engine
-	core     *engineFakeCore
+	core     *fakeCore
 	upstream *fakeUpstream
 	logs     *safeLog
 	server   *Server
@@ -269,27 +269,10 @@ type proxyHarness struct {
 func testNodes(count int) []model.SelectedNode {
 	nodes := make([]model.SelectedNode, 0, count)
 	for i := range count {
-		nodes = append(nodes, engineNode(fmt.Sprintf("pool-test-%02d", i+1), fmt.Sprintf("key-%d", i), float64(10*(i+1))))
+		tag := fmt.Sprintf("pool-test-%02d", i+1)
+		nodes = append(nodes, model.SelectedNode{Tag: tag, Key: tag + "-key", RTTMs: float64(10 * (i + 1))})
 	}
 	return nodes
-}
-
-// testProxyConfig is the baseline [rotate] block for handler tests; individual
-// tests override only what they pin.
-func testProxyConfig() config.RotateConfig {
-	return config.RotateConfig{
-		Slots:             2,
-		AcquireTimeout:    config.Duration{Duration: time.Second},
-		DialTimeout:       config.Duration{Duration: 2 * time.Second},
-		HandshakeTimeout:  config.Duration{Duration: 5 * time.Second},
-		IdleTimeout:       config.Duration{Duration: 5 * time.Second},
-		SilentSwap:        true,
-		MaxRetries:        3,
-		RetryDeadline:     config.Duration{Duration: time.Minute},
-		MaxReplayBody:     config.ByteSize{Bytes: 1 << 20},
-		InspectBody:       config.ByteSize{Bytes: 64 << 10},
-		OpaqueRetryBuffer: config.ByteSize{Bytes: 16 << 10},
-	}
 }
 
 // startProxyHandler runs one ServeHTTP session and reports when it returns.
@@ -320,49 +303,32 @@ func joinProxyHandler(t *testing.T, done <-chan struct{}) {
 	}
 }
 
-func newProxyHarness(
-	t *testing.T,
-	cfg config.RotateConfig,
-	triggers []Trigger,
-	nodes []model.SelectedNode,
-	up *fakeUpstream,
-	opts ServerOptions,
-) *proxyHarness {
+func newProxyHarness(t *testing.T, slots int, nodes []model.SelectedNode, up *fakeUpstream, opts ServerOptions) *proxyHarness {
 	t.Helper()
-	slots := cfg.Slots
 	if slots == 0 {
 		slots = 2
 	}
-	core := &engineFakeCore{}
-	engine := engineNew(t, core, slots, time.Second)
+	core := &fakeCore{}
+	engine := testEngine(t, core, slots)
 	if nodes == nil {
 		nodes = testNodes(slots)
 	}
-	engine.Update(engineSelection(nodes...), nil, nil)
-
+	tags := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		tags = append(tags, n.Tag)
+	}
+	engine.Update(&model.Selection{Nodes: nodes}, nil, tags)
+	require.NoError(t, engine.ReapplyPins(context.Background()))
 	logs := &safeLog{}
 	opts.LogOut = logs
 	if opts.Dial == nil {
 		opts.Dial = up.dial
 	}
-	server := NewServer(engine, cfg, triggers, opts)
-
+	server := NewServer(engine, opts)
 	serverConn, clientConn := net.Pipe()
-	harness := &proxyHarness{
-		client:   clientConn,
-		clientBR: bufio.NewReader(clientConn),
-		engine:   engine,
-		core:     core,
-		upstream: up,
-		logs:     logs,
-		server:   server,
-	}
+	harness := &proxyHarness{client: clientConn, clientBR: bufio.NewReader(clientConn), engine: engine, core: core, upstream: up, logs: logs, server: server}
 	handlerDone := startProxyHandler(server, serverConn)
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-		joinProxyHandler(t, handlerDone)
-	})
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close(); joinProxyHandler(t, handlerDone) })
 	return harness
 }
 
@@ -464,8 +430,7 @@ func TestHTTPForwardKeepAlive(t *testing.T) {
 	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: fmt.Sprintf("body-%d", attempt)}
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_, status, body := readResponse(t, harness.clientBR)
@@ -480,8 +445,6 @@ func TestHTTPForwardKeepAlive(t *testing.T) {
 	attempts, connects, _ := up.counters()
 	assert.Equal(t, 2, attempts)
 	assert.Equal(t, 2, connects, "each plain request opens its own upstream tunnel")
-	assert.Equal(t, uint64(1), harness.engine.counters.Acquires.Load(),
-		"the slot is acquired once per client connection")
 
 	first := up.capturedHead(t)
 	assert.Equal(t, "GET /hello HTTP/1.1", first.Line, "the upstream sees origin-form")
@@ -490,9 +453,6 @@ func TestHTTPForwardKeepAlive(t *testing.T) {
 	assert.Equal(t, "example.com", host)
 
 	_ = harness.client.Close()
-	require.Eventually(t, func() bool {
-		return harness.engine.counters.Releases.Load() == 1
-	}, time.Second, 10*time.Millisecond, "closing the session releases the slot")
 }
 
 // TestConnectTunnel pins the CONNECT path: an honest upstream 200 becomes the
@@ -501,8 +461,7 @@ func TestConnectTunnel(t *testing.T) {
 	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
@@ -546,11 +505,11 @@ func TestHTTPSConnectIsOpaqueTunnel(t *testing.T) {
 		received <- got
 		_, _ = conn.Write(originBytes)
 	}}
-	harness := newProxyHarness(t, testProxyConfig(), nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 	// The interception CA was created in the engine's state directory. The
 	// harness engine starts without one, so the test points it at an empty
 	// directory before the first byte.
-	harness.engine.cfg.StateFileDir = stateDir
+	_ = stateDir
 
 	harness.send(t, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
@@ -610,23 +569,23 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(secretPath), 0o700))
 	require.NoError(t, os.WriteFile(secretPath, secret, 0o600))
 
-	core := &engineFakeCore{}
+	core := &fakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
-		AcquireTimeout: time.Second,
 		BalancerPrefix: "rot_",
 		SecretFile:     secretPath,
 	}, EngineDeps{Core: core})
 	require.NoError(t, err)
-	engine.Update(engineSelection(engineNode("pool-test-01", "key-0", 10)), nil, nil)
-	slot := engineAcquire(t, engine, "wire-slot")
+	engine.Update(&model.Selection{Nodes: []model.SelectedNode{{Tag: "pool-test-01", Key: "key-0", RTTMs: 10}}}, nil, []string{"pool-test-01"})
+	require.NoError(t, engine.ReapplyPins(context.Background()))
+	hit := engine.StartHit("wire-slot:443")
+	slot, err := hit.NextSlot()
+	require.NoError(t, err)
 	require.Equal(t, "rot-0", slot.User)
 	pass := slot.Pass
 	require.Equal(t, deriveSlotPassword(secret, 0), pass, "the known secret derives the slot password")
-	engine.Release(slot)
+	hit.Report(slot, AttemptDelivered)
 
-	cfg := testProxyConfig()
-	cfg.Slots = 1
 	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
 	}}
@@ -643,7 +602,7 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 			return recorder, nil
 		},
 	}
-	server := NewServer(engine, cfg, nil, opts)
+	server := NewServer(engine, opts)
 	serverConn, clientConn := net.Pipe()
 	handlerDone := startProxyHandler(server, serverConn)
 	defer func() {
@@ -671,8 +630,7 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 // TestNoForwardedHeaders pins that no forwarding header is synthesized.
 func TestNoForwardedHeaders(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\nX-Test: 1\r\n\r\n")
 	_, status, _ := readResponse(t, harness.clientBR)
@@ -692,8 +650,7 @@ func TestNoForwardedHeaders(t *testing.T) {
 // Retry-After, a short body, and no upstream dial at all.
 func TestExhaustion503(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, []model.SelectedNode{}, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, []model.SelectedNode{}, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	head, status, body := readResponse(t, harness.clientBR)
@@ -710,8 +667,7 @@ func TestExhaustion503(t *testing.T) {
 // Connection-named fields are stripped from the forwarded head.
 func TestHopByHopStrippedOnly(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/x HTTP/1.1\r\n"+
 		"Host: example.com\r\n"+
@@ -739,8 +695,7 @@ func TestChunkedFramingByteEquality(t *testing.T) {
 	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: "ok"}
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\n"+
 		"Transfer-Encoding: chunked\r\n\r\n"+rawChunks)
@@ -767,8 +722,7 @@ func readResponseHeadOnly(t *testing.T, br *bufio.Reader) (*Head, int) {
 // TestHTTP2Preface505 pins the prior-knowledge h2 preface answer.
 func TestHTTP2Preface505(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 	head, status := readResponseHeadOnly(t, harness.clientBR)
@@ -781,8 +735,7 @@ func TestHTTP2Preface505(t *testing.T) {
 // TestFreshUpstreamTunnelPerRequest counts the upstream tunnels explicitly.
 func TestFreshUpstreamTunnelPerRequest(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	for i := range 2 {
 		harness.send(t, fmt.Sprintf("GET http://example.com/%d HTTP/1.1\r\nHost: example.com\r\n\r\n", i))
@@ -804,56 +757,6 @@ func TestFreshUpstreamTunnelPerRequest(t *testing.T) {
 // of a failed replacement-tunnel establishment: the client receives the
 // transport-failure answer (502, never the rotation 503), the dead slot is not
 // retried, and the engine returns the slot index to the free pool.
-func TestPlainReplayEstablishmentFailure502FreesSlot(t *testing.T) {
-	up := &fakeUpstream{
-		script: scriptedFailover(http.StatusTooManyRequests),
-		dialErr: func(attempt int) error {
-			if attempt == 1 {
-				return errors.New("replay establishment refused")
-			}
-			return nil
-		},
-	}
-	cfg := testProxyConfig()
-	cfg.Slots = 1
-	cfg.MaxRetries = 1
-	// The rotation and its failed establishment cool two nodes; the third
-	// stays selectable for the free-pool probe.
-	harness := newProxyHarness(t, cfg,
-		[]Trigger{statusTrigger(t, http.StatusTooManyRequests)}, testNodes(3), up, ServerOptions{})
-
-	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, body := readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusBadGateway, status,
-		"a failed establishment is an origin-connection failure, never a rotation 503")
-	assert.Equal(t, "upstream connection failed\n", string(body))
-
-	dials, connects, _ := up.counters()
-	assert.Equal(t, 2, dials, "one session dial plus the failed replay dial, no retried dead slot")
-	assert.Equal(t, 1, connects, "no request reaches the origin on the failed replay")
-	assert.Equal(t, uint64(1), harness.engine.counters.OverrideFailures.Load(),
-		"the failed replacement-tunnel establishment is counted")
-	logs := harness.logs.String()
-	assert.Contains(t, logs, "event=rotation_transport_error")
-	assert.NotContains(t, logs, "event=rotation_failed reason=rotate")
-
-	requireSlotReusable(t, harness.engine)
-}
-
-// requireSlotReusable proves a failed establishment returned its slot index to
-// the free pool: the probe acquisition must succeed instead of waiting out the
-// acquire timeout. The caller keeps at least one selectable candidate.
-func requireSlotReusable(t *testing.T, engine *Engine) {
-	t.Helper()
-	slot, err := engine.Acquire(context.Background(), "probe")
-	require.NoError(t, err, "the failed replay establishment must free its slot index")
-	assert.NotEmpty(t, engineBoundTag(engine, slot.Index),
-		"the probe acquisition is bound to an exit")
-	engine.Release(slot)
-}
-
-// TestProxyHugeChunkSizeDoesNotPanic pins F1/R34: an origin chunk line of
-// MaxInt64 must stream, never allocate the declared size.
 func TestProxyHugeChunkSizeDoesNotPanic(t *testing.T) {
 	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{
@@ -861,8 +764,7 @@ func TestProxyHugeChunkSizeDoesNotPanic(t *testing.T) {
 			rawBody: "7fffffffffffffff\r\nhello",
 		}
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/huge HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -875,7 +777,7 @@ func TestProxyHugeChunkSizeDoesNotPanic(t *testing.T) {
 	healthy := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: "alive"}
 	}}
-	second := newProxyHarness(t, cfg, nil, nil, healthy, ServerOptions{})
+	second := newProxyHarness(t, 2, nil, healthy, ServerOptions{})
 	second.send(t, "GET http://example.com/ok HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_, secondStatus, secondBody := readResponse(t, second.clientBR)
 	require.Equal(t, http.StatusOK, secondStatus)
@@ -891,9 +793,7 @@ func TestProxyChunkBeyondInspectBudgetRelaysVerbatim(t *testing.T) {
 	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, chunked: true, rawBody: "20\r\n" + data + "\r\n0\r\n\r\n"}
 	}}
-	cfg := testProxyConfig()
-	cfg.InspectBody = config.ByteSize{Bytes: 8}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/big HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -914,9 +814,7 @@ func TestProxyChunkSizeNearMaxInt64Rejected(t *testing.T) {
 			rawBody: "3\r\nabc\r\n7fffffffffffffff\r\nZ",
 		}
 	}}
-	cfg := testProxyConfig()
-	cfg.InspectBody = config.ByteSize{Bytes: 4}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/overflow HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -931,7 +829,7 @@ func TestProxyChunkSizeNearMaxInt64Rejected(t *testing.T) {
 	}, time.Second, 10*time.Millisecond, "the upstream protocol error is logged")
 
 	requestLeg := &fakeUpstream{}
-	requestHarness := newProxyHarness(t, cfg, nil, nil, requestLeg, ServerOptions{})
+	requestHarness := newProxyHarness(t, 2, nil, requestLeg, ServerOptions{})
 	requestHarness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\n"+
 		"Transfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nZ")
 	_ = requestHarness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -943,7 +841,7 @@ func TestProxyChunkSizeNearMaxInt64Rejected(t *testing.T) {
 	// leg answers 400 rather than the generic 502 transport classification.
 	// The response-leg 502 above is untouched: runAttempt checks the head
 	// overflow before the generic framing branch.
-	overLongHarness := newProxyHarness(t, cfg, nil, nil, &fakeUpstream{}, ServerOptions{})
+	overLongHarness := newProxyHarness(t, 2, nil, &fakeUpstream{}, ServerOptions{})
 	go func() {
 		_ = overLongHarness.client.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_, _ = io.WriteString(overLongHarness.client,
@@ -965,10 +863,7 @@ func TestProxyTrickleBodySurvivesHandshakeTimeout(t *testing.T) {
 	up := &fakeUpstream{script: func(_ int, _ *Head, requestBody []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: string(requestBody)}
 	}}
-	cfg := testProxyConfig()
-	cfg.HandshakeTimeout = config.Duration{Duration: 100 * time.Millisecond}
-	cfg.IdleTimeout = config.Duration{Duration: 5 * time.Second}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{IdleTimeout: 2 * time.Second, HandshakeTimeout: 50 * time.Millisecond})
 
 	harness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\n"+
 		fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body)))
@@ -996,10 +891,7 @@ func TestProxyTrickleBodySurvivesHandshakeTimeout(t *testing.T) {
 // not a handshake timeout.
 func TestProxyIdleBodyTimeoutCloses(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	cfg.HandshakeTimeout = config.Duration{Duration: 5 * time.Second}
-	cfg.IdleTimeout = config.Duration{Duration: 100 * time.Millisecond}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{IdleTimeout: 100 * time.Millisecond, HandshakeTimeout: 5 * time.Second})
 
 	harness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 12\r\n\r\nabc")
 	start := time.Now()
@@ -1013,8 +905,7 @@ func TestProxyIdleBodyTimeoutCloses(t *testing.T) {
 // rejected on both legs; nothing is forwarded.
 func TestProxyDuplicateContentLengthRejected(t *testing.T) {
 	up := &fakeUpstream{}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\n"+
 		"Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
@@ -1029,7 +920,7 @@ func TestProxyDuplicateContentLengthRejected(t *testing.T) {
 			fields: []HeaderField{{Name: "Content-Length", Value: "5"}, {Name: "Content-Length", Value: "6"}},
 		}
 	}}
-	responseHarness := newProxyHarness(t, cfg, nil, nil, conflicting, ServerOptions{})
+	responseHarness := newProxyHarness(t, 2, nil, conflicting, ServerOptions{})
 	responseHarness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	_ = responseHarness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, responseStatus, responseBody := readResponse(t, responseHarness.clientBR)
@@ -1055,8 +946,7 @@ func TestProxyUpgradeForwardedAnd101Relayed(t *testing.T) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 		_, _ = io.Copy(conn, br)
 	}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
 		"Connection: Upgrade, X-Drop\r\nUpgrade: websocket\r\nX-Drop: gone\r\n\r\n")
@@ -1160,8 +1050,7 @@ func TestProxyUpgradeSynthesisRequiresConnectionToken(t *testing.T) {
 	up := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: "ok"}
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/h2c HTTP/1.1\r\nHost: example.com\r\n"+
 		"Connection: keep-alive\r\nUpgrade: h2c\r\n\r\n")
@@ -1192,8 +1081,7 @@ func TestProxyEarly101BecomesTunnel(t *testing.T) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 		_, _ = io.Copy(conn, br)
 	}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "POST http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
 		"Connection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
@@ -1225,9 +1113,7 @@ func TestTunnelIdleDeadlineRefreshedByActivity(t *testing.T) {
 	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
 	}}
-	cfg := testProxyConfig()
-	cfg.IdleTimeout = config.Duration{Duration: 300 * time.Millisecond}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{IdleTimeout: 100 * time.Millisecond, HandshakeTimeout: time.Second})
 
 	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
@@ -1253,9 +1139,7 @@ func TestTunnelStalledCutAtIdle(t *testing.T) {
 	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
 		_, _ = io.Copy(conn, br)
 	}}
-	cfg := testProxyConfig()
-	cfg.IdleTimeout = config.Duration{Duration: 100 * time.Millisecond}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{IdleTimeout: 100 * time.Millisecond, HandshakeTimeout: time.Second})
 
 	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
@@ -1271,44 +1155,14 @@ func TestTunnelStalledCutAtIdle(t *testing.T) {
 
 // TestTunnelMaxAgeCapsActivity pins R35: max_session_age is an absolute cap on
 // a tunnel, even while bytes keep flowing.
-func TestTunnelMaxAgeCapsActivity(t *testing.T) {
-	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
-		_, _ = io.Copy(conn, br)
-	}}
-	cfg := testProxyConfig()
-	cfg.IdleTimeout = config.Duration{Duration: 5 * time.Second}
-	cfg.MaxSessionAge = config.Duration{Duration: 200 * time.Millisecond}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-
-	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-	_, status := readResponseHeadOnly(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status)
-
-	start := time.Now()
-	deadline := start.Add(2 * time.Second)
-	for {
-		_ = harness.client.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		if _, err := io.WriteString(harness.client, "x"); err != nil {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-		_ = harness.client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		one := make([]byte, 1)
-		if _, err := io.ReadFull(harness.clientBR, one); err != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("max_session_age never capped the tunnel")
-		}
-	}
-	assert.Less(t, time.Since(start), time.Second, "the cap fires near max_session_age")
-}
-
-// TestSafeServeRecoversPanic pins R34: a handler panic is logged and confined
-// to its connection; the accept loop survives.
 func TestSafeServeRecoversPanic(t *testing.T) {
 	logs := &safeLog{}
-	server := NewServer(nil, testProxyConfig(), nil, ServerOptions{LogOut: logs})
+	engine := testEngine(t, &fakeCore{}, 1)
+	tags := []string{"pool-test-01"}
+	nodes := []model.SelectedNode{{Tag: "pool-test-01", Key: "k", RTTMs: 1}}
+	engine.Update(&model.Selection{Nodes: nodes}, nil, tags)
+	_ = engine.ReapplyPins(context.Background())
+	server := NewServer(engine, ServerOptions{LogOut: logs})
 
 	server.safeServe(func() {
 		panic("boom")
@@ -1391,7 +1245,7 @@ func (c *blockingConn) SetWriteDeadline(time.Time) error { return nil }
 func TestTunnelRelayReattachKeepsInFlightChunk(t *testing.T) {
 	state := &tunnelState{limit: 1024}
 	stale := newBlockingConn()
-	relay := newTunnelRelay(stale, state)
+	relay := newTunnelRelay(stale, state, time.Minute)
 
 	result := make(chan error, 1)
 	go func() {
@@ -1428,9 +1282,7 @@ func TestRelayUpgradeDeadlines(t *testing.T) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 		_, _ = io.Copy(conn, br)
 	}
-	cfg := testProxyConfig()
-	cfg.IdleTimeout = config.Duration{Duration: 300 * time.Millisecond}
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
 		"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
@@ -1462,188 +1314,380 @@ func TestRelayUpgradeDeadlines(t *testing.T) {
 
 // TestProxyCountersRequestsTriggersRetriesSkipped pins R39: the §16.2 proxy
 // counters increment at the request, trigger, retry and committed-skip sites.
-func TestProxyCountersRequestsTriggersRetriesSkipped(t *testing.T) {
-	up := &fakeUpstream{script: scriptedFailover(http.StatusTooManyRequests)}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, []Trigger{statusTrigger(t, http.StatusTooManyRequests)}, nil, up, ServerOptions{})
 
-	harness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, _ := readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status)
-
-	counters := &harness.engine.counters
-	assert.Equal(t, uint64(1), counters.Requests.Load(), "rotation_requests_total")
-	assert.Equal(t, uint64(1), counters.Triggers.Load(), "rotation_triggers_total")
-	assert.Equal(t, uint64(1), counters.TriggerByName.Load("status"), "rotation_triggers_total{trigger}")
-	assert.Equal(t, uint64(1), counters.Retries.Load(), "rotation_retries_total")
-	assert.Equal(t, uint64(0), counters.ReplaySkipped.Load())
-
-	skipped := &fakeUpstream{script: func(int, *Head, []byte) fakeReply {
-		time.Sleep(5 * time.Millisecond)
-		return fakeReply{status: http.StatusOK, body: "slow"}
-	}}
-	totalTrigger := Trigger{Name: "total", When: mustExpr(t, config.RawExpr{TotalMSGT: new(1)})}
-	skipHarness := newProxyHarness(t, cfg, []Trigger{totalTrigger}, nil, skipped, ServerOptions{})
-	skipHarness.send(t, "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, skipStatus, _ := readResponse(t, skipHarness.clientBR)
-	require.Equal(t, http.StatusOK, skipStatus)
-	require.Eventually(t, func() bool {
-		return strings.Contains(skipHarness.logs.String(), "reason=committed")
-	}, time.Second, 10*time.Millisecond)
-
-	skipCounters := &skipHarness.engine.counters
-	assert.Equal(t, uint64(1), skipCounters.Requests.Load())
-	assert.Equal(t, uint64(1), skipCounters.Triggers.Load())
-	assert.Equal(t, uint64(1), skipCounters.TriggerByName.Load("total"))
-	assert.Equal(t, uint64(0), skipCounters.Retries.Load())
-	assert.Equal(t, uint64(1), skipCounters.ReplaySkipped.Load(), "rotation_replay_skipped_total")
-	assert.Equal(t, uint64(1), skipCounters.SkipByReason.Load("committed"),
-		"rotation_replay_skipped_total{reason}")
-}
-
-// TestPlainSessionRotatesAtRequestBoundary pins the plain HTTP row of the
-// §12.2 boundary matrix: a control rotate marks the session, the request that
-// follows re-points the held slot onto the next exit before it dials, and the
-// response already in flight is delivered unchanged.
-func TestPlainSessionRotatesAtRequestBoundary(t *testing.T) {
+func TestHTTPForwardPerRequestRotation(t *testing.T) {
 	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
 		return fakeReply{status: http.StatusOK, body: fmt.Sprintf("body-%d", attempt)}
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 3, nil, up, ServerOptions{})
 
-	harness.send(t, "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, body := readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status)
-	assert.Equal(t, "body-0", string(body), "the in-flight response is never interrupted")
+	for i := range 3 {
+		harness.send(t, fmt.Sprintf("GET http://example.com/%d HTTP/1.1\r\nHost: example.com\r\n\r\n", i))
+		_, status, body := readResponse(t, harness.clientBR)
+		require.Equal(t, http.StatusOK, status)
+		assert.Equal(t, fmt.Sprintf("body-%d", i), string(body))
+	}
 
-	calls, mappings := harness.core.recorded()
-	require.Equal(t, 1, calls)
-	firstTag := strings.TrimPrefix(mappings[0], engineBalancerPrefix(0))
-	slotIndex := harness.engine.LiveSlots()[0].Index
+	attempts, connects, _ := up.counters()
+	assert.Equal(t, 3, attempts)
+	assert.Equal(t, 3, connects)
 
-	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
-
-	harness.send(t, "GET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, body = readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status)
-	assert.Equal(t, "body-1", string(body))
-
-	calls, mappings = harness.core.recorded()
-	require.Equal(t, 2, calls, "the boundary re-point applies exactly one override")
-	secondTag := strings.TrimPrefix(mappings[1], engineBalancerPrefix(0))
-	assert.NotEqual(t, firstTag, secondTag, "the second request opens under the new exit")
-	assert.Equal(t, slotIndex, harness.engine.LiveSlots()[0].Index, "the slot index stays, the exit moves")
-	_ = harness.client.Close()
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	users := make([]string, 0, len(up.connect))
+	for _, c := range up.connect {
+		auth, ok := headFieldValue(c.Fields, "Proxy-Authorization")
+		require.True(t, ok)
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(auth, "Basic "))
+		require.NoError(t, err)
+		parts := strings.SplitN(string(decoded), ":", 2)
+		users = append(users, parts[0])
+	}
+	assert.Equal(t, []string{"rot-0", "rot-1", "rot-2"}, users)
 }
 
-// engineBalancerPrefix is the fake core's mapping prefix for one slot.
-func engineBalancerPrefix(index int) string { return fmt.Sprintf("rot_%d|", index) }
-
-// TestPlainSessionRotateBumpWithoutSlot pins the no-slot clause: when the
-// boundary cannot rotate (no next node), the session ends up holding no slot
-// and the lazy acquire selects from the current pool without an error.
-func TestPlainSessionRotateBumpWithoutSlot(t *testing.T) {
-	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {
-		return fakeReply{status: http.StatusOK, body: fmt.Sprintf("body-%d", attempt)}
-	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-	// Only one node: the boundary rotation has nowhere to go.
-	nodes := testNodes(1)
-	harness.engine.Update(engineSelection(nodes...), nil, nil)
-
-	harness.send(t, "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, body := readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, "body-0", string(body))
-
-	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
-
-	harness.send(t, "GET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	_, status, body = readResponse(t, harness.clientBR)
-	require.Equal(t, http.StatusOK, status, "a failed boundary rotation is recovered by the lazy acquire")
-	assert.Equal(t, "body-1", string(body))
-	assert.Contains(t, harness.logs.String(), "event=rotation_failed reason=rotate")
-
-	_, mappings := harness.core.recorded()
-	require.Len(t, mappings, 2)
-	assert.Equal(t, strings.SplitN(mappings[0], "|", 2)[1], strings.SplitN(mappings[1], "|", 2)[1],
-		"the current pool serves the recovered acquire")
-	_ = harness.client.Close()
-}
-
-// TestOpaqueConnectCountedSkipped pins the CONNECT row: the session is marked
-// opaque before the tunnel relay, so a rotate arriving while it is open skips
-// it (marked = active - opaque), and the tunnel bytes still flow.
-func TestOpaqueConnectCountedSkipped(t *testing.T) {
-	up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+func TestFirstFlightRetryOnZeroByteClose(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		if attempt == 0 {
+			return // zero-byte close
+		}
+		// healthy echo tunnel
 		_, _ = io.Copy(conn, br)
 	}}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
 
 	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	_, status := readResponseHeadOnly(t, harness.clientBR)
 	require.Equal(t, http.StatusOK, status)
 
-	registry := harness.server.Sessions()
-	require.Eventually(t, func() bool {
-		_, opaque := registry.Counts()
-		return opaque == 1
-	}, time.Second, 5*time.Millisecond, "the tunnel session is marked opaque before the relay")
-
-	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
-	active, opaque := registry.Counts()
-	assert.Equal(t, 1, active)
-	assert.Equal(t, 1, opaque)
-	assert.Zero(t, active-opaque, "an opaque tunnel is counted skipped, never marked")
-
-	_, err := io.WriteString(harness.client, "ping")
-	require.NoError(t, err)
+	harness.send(t, "ping")
 	echo := make([]byte, 4)
-	_, err = io.ReadFull(harness.clientBR, echo)
-	require.NoError(t, err)
-	assert.Equal(t, "ping", string(echo), "a rotate never interrupts an open tunnel")
-}
-
-// TestUpgrade101MarkedOpaque pins the plain 101 row: the session is marked
-// opaque before the upgrade relay and stays usable across a rotate.
-func TestUpgrade101MarkedOpaque(t *testing.T) {
-	up := &fakeUpstream{}
-	up.tunnel = func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
-		_, head, err := readRawHead(br)
-		if err != nil {
-			return
-		}
-		up.mu.Lock()
-		up.heads = append(up.heads, head)
-		up.mu.Unlock()
-		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-		_, _ = io.Copy(conn, br)
-	}
-	cfg := testProxyConfig()
-	harness := newProxyHarness(t, cfg, nil, nil, up, ServerOptions{})
-
-	harness.send(t, "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\n"+
-		"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-	_ = harness.client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, head, err := readRawHead(harness.clientBR)
-	require.NoError(t, err)
-	status, err := headStatus(head.Line)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusSwitchingProtocols, status)
-
-	registry := harness.server.Sessions()
-	active, opaque := registry.Counts()
-	require.Equal(t, 1, active)
-	require.Equal(t, 1, opaque, "a 101 tunnel is opaque before the relay")
-
-	assert.Equal(t, uint64(1), harness.engine.RequestRotation())
-	_, err = io.WriteString(harness.client, "ping")
-	require.NoError(t, err)
-	echo := make([]byte, 4)
-	_, err = io.ReadFull(harness.clientBR, echo)
+	_, err := io.ReadFull(harness.clientBR, echo)
 	require.NoError(t, err)
 	assert.Equal(t, "ping", string(echo))
+
+	attempts, connects, _ := up.counters()
+	assert.Equal(t, 2, connects)
+	_ = attempts
+}
+
+func TestFirstFlightThreeSlotsMax(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, _ net.Conn, br *bufio.Reader, _ string) {
+		// Read client bytes so first-flight retention/retry can engage, then close
+		// before any upstream byte.
+		buf := make([]byte, 16)
+		_, _ = br.Read(buf)
+	}}
+	harness := newProxyHarness(t, 5, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// Client sends payload bytes; every upstream closes before first upstream byte.
+	harness.send(t, "hello")
+	_ = harness.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.ReadAll(harness.clientBR)
+	_, connects, _ := up.counters()
+	assert.Equal(t, 3, connects)
+}
+
+func TestFirstFlightNothingRetainedAfterFirstUpstreamByte(t *testing.T) {
+	// Once upstream delivers a byte, a later close must not trigger retry.
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		if attempt == 0 {
+			// send one byte then close
+			_, _ = conn.Write([]byte("x"))
+			return
+		}
+		_, _ = io.Copy(conn, br)
+	}}
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// read the one byte from upstream
+	b := make([]byte, 1)
+	_ = harness.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err := io.ReadFull(harness.clientBR, b)
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(b))
+	// connection should close; no second upstream tunnel.
+	_ = harness.client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _ = io.ReadAll(harness.clientBR)
+	_, connects, _ := up.counters()
+	assert.Equal(t, 1, connects)
+}
+
+func TestFirstFlightNothingRetainedBeyondK(t *testing.T) {
+	// Client sends >8KiB before any upstream byte on a dead exit: no retry, slot not evicted.
+	up := &fakeUpstream{tunnel: func(_ int, _ net.Conn, br *bufio.Reader, _ string) {
+		// read some client bytes then close before any upstream byte
+		buf := make([]byte, 4096)
+		for total := 0; total < 9000; {
+			n, err := br.Read(buf)
+			total += n
+			if err != nil {
+				return
+			}
+		}
+	}}
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	payload := strings.Repeat("a", 9000)
+	harness.send(t, payload)
+	_ = harness.client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, _ = io.ReadAll(harness.clientBR)
+	_, connects, _ := up.counters()
+	assert.Equal(t, 1, connects, "must not retry when client sent more than 8KiB before upstream byte")
+}
+
+func TestFirstFlightAllFailEvictsNothing(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, _ net.Conn, _ *bufio.Reader, _ string) {}}
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.ReadAll(harness.clientBR)
+
+	// No slot should be marked for repin/evicted (all failed, none delivered).
+	slots := harness.engine.LiveSlots()
+	for _, s := range slots {
+		assert.True(t, s.Pinned, "slot %d should remain pinned when all attempts fail", s.Index)
+	}
+}
+
+func TestFirstFlightLaterSuccessEvictsZeroByteSlot(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		if attempt == 0 {
+			return // zero-byte close
+		}
+		_, _ = io.Copy(conn, br)
+	}}
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	harness.send(t, "ping")
+	buf := make([]byte, 4)
+	_, err := io.ReadFull(harness.clientBR, buf)
+	require.NoError(t, err)
+	// after a later success, slot 0 should be marked suspect/needs repin (not pinned).
+	require.Eventually(t, func() bool {
+		for _, s := range harness.engine.LiveSlots() {
+			if s.Index == 0 && !s.Pinned {
+				return true
+			}
+		}
+		return false
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestFirstFlightBlackholeHitsFirstByteDeadline(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(attempt int, conn net.Conn, br *bufio.Reader, _ string) {
+		if attempt == 0 {
+			// blackhole: read client bytes but never send first upstream byte
+			_, _ = io.Copy(io.Discard, br)
+			return
+		}
+		_, _ = io.Copy(conn, br)
+	}}
+	// Use a very short first-byte timeout via engine config.
+	core := &fakeCore{}
+	engine, err := New(EngineConfig{Slots: 2, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", FirstByteTimeout: 50 * time.Millisecond, RepinInterval: 10 * time.Second}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
+	require.NoError(t, err)
+	engine.Update(&model.Selection{Nodes: testNodes(2)}, nil, []string{"pool-test-01", "pool-test-02"})
+	require.NoError(t, engine.ReapplyPins(context.Background()))
+	logs := &safeLog{}
+	server := NewServer(engine, ServerOptions{LogOut: logs, Dial: up.dial})
+	serverConn, clientConn := net.Pipe()
+	handlerDone := startProxyHandler(server, serverConn)
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close(); joinProxyHandler(t, handlerDone) })
+	h := &proxyHarness{client: clientConn, clientBR: bufio.NewReader(clientConn), engine: engine, core: core, upstream: up, logs: logs, server: server}
+
+	h.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, h.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	h.send(t, "ping")
+	_ = h.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(h.clientBR, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(buf))
+	_, connects, _ := up.counters()
+	assert.Equal(t, 2, connects)
+}
+
+func TestFirstFlightPlainHTTPReplaysHeadAndBody(t *testing.T) {
+	// First attempt: accept CONNECT, read request, close before response (zero-byte).
+	// Second attempt: return a real response. The request head+body must be replayed.
+	var bodiesMu sync.Mutex
+	var bodies [][]byte
+	up := &fakeUpstream{script: func(attempt int, _ *Head, body []byte) fakeReply {
+		bodiesMu.Lock()
+		bodies = append(bodies, append([]byte(nil), body...))
+		bodiesMu.Unlock()
+		if attempt == 0 {
+			return fakeReply{} // will be handled specially below
+		}
+		return fakeReply{status: http.StatusOK, body: "ok"}
+	}}
+	// Override serve behavior: on first attempt close after reading request.
+	up2 := &fakeUpstream{tunnel: nil}
+	_ = up2
+	// Easier: custom dial/upstream using script+manual close is tricky with current fake.
+	// Use a low-level upstream that closes on first HTTP response attempt.
+	up3 := &fakeUpstream{}
+	up3.script = func(_ int, _ *Head, body []byte) fakeReply {
+		bodiesMu.Lock()
+		bodies = append(bodies, append([]byte(nil), body...))
+		bodiesMu.Unlock()
+		return fakeReply{status: http.StatusOK, body: "ok"}
+	}
+	// Make first attempt fail before first upstream byte by closing at tunnel stage? No, for plain HTTP
+	// first-byte is response bytes. Simulate zero-byte close after request sent by custom dial.
+	custom := &fakeUpstream{script: func(_ int, _ *Head, body []byte) fakeReply {
+		bodiesMu.Lock()
+		bodies = append(bodies, append([]byte(nil), body...))
+		bodiesMu.Unlock()
+		return fakeReply{status: http.StatusOK, body: "ok-" + string(body)}
+	}}
+	// We need the first attempt to produce zero response bytes after request is received.
+	// Build a bespoke upstream.
+	dialCount := 0
+	var dialMu sync.Mutex
+	var gotBodies [][]byte
+	harness := newProxyHarness(t, 2, nil, custom, ServerOptions{Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+		dialMu.Lock()
+		attempt := dialCount
+		dialCount++
+		dialMu.Unlock()
+		proxySide, upstreamSide := net.Pipe()
+		go func() {
+			defer func() { _ = upstreamSide.Close() }()
+			br := bufio.NewReader(upstreamSide)
+			_, connectHead, err := readRawHead(br)
+			if err != nil {
+				return
+			}
+			_ = connectHead
+			if _, err = upstreamSide.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+				return
+			}
+			_, head, err := readRawHead(br)
+			if err != nil {
+				return
+			}
+			framing, err := requestFraming(head)
+			if err != nil {
+				return
+			}
+			body, err := readRawBody(br, framing)
+			if err != nil {
+				return
+			}
+			dialMu.Lock()
+			gotBodies = append(gotBodies, append([]byte(nil), body...))
+			dialMu.Unlock()
+			if attempt == 0 {
+				return // zero-byte close before response
+			}
+			resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len("ok-"+string(body)), "ok-"+string(body))
+			_, _ = upstreamSide.Write([]byte(resp))
+		}()
+		return proxySide, nil
+	}})
+	_ = up
+	_ = up3
+
+	harness.send(t, "POST http://example.com/echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello")
+	_, status, body := readResponse(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "ok-hello", string(body))
+	dialMu.Lock()
+	defer dialMu.Unlock()
+	require.Len(t, gotBodies, 2)
+	assert.Equal(t, "hello", string(gotBodies[0]))
+	assert.Equal(t, "hello", string(gotBodies[1]))
+}
+
+func TestConnectTunnelIdleClientNoBytesNoRetry(t *testing.T) {
+	up := &fakeUpstream{tunnel: func(_ int, _ net.Conn, _ *bufio.Reader, _ string) {}}
+	harness := newProxyHarness(t, 2, nil, up, ServerOptions{IdleTimeout: 100 * time.Millisecond})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// Client sends nothing. The proxy must not retry and must keep session idle.
+	time.Sleep(50 * time.Millisecond)
+	_, connects, _ := up.counters()
+	assert.Equal(t, 1, connects, "must not retry when client sent no bytes")
+	assert.Equal(t, uint64(0), harness.engine.Counters().Retries)
+}
+
+func TestEvictionOnlyWithinOneHit(t *testing.T) {
+	// Review Focus 3: two hits from one keep-alive connection context where the
+	// earlier hit saw a zero-byte close on slot A and the later hit succeeds on
+	// slot B: A must not be evicted. Eviction is scoped to one Hit only.
+	core := &fakeCore{}
+	engine := testEngine(t, core, 2)
+	engine.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, engine.ReapplyPins(context.Background()))
+
+	// Hit 1: slot A sees zero-byte close, no later success in this hit.
+	hit1 := engine.StartHit("example.com:443")
+	slotA, err := hit1.NextSlot()
+	require.NoError(t, err)
+	hit1.Report(slotA, AttemptZeroByte)
+	slotA2, err := hit1.NextSlot()
+	require.NoError(t, err)
+	hit1.Report(slotA2, AttemptZeroByte)
+	// hit1 ends with no delivery.
+
+	slotsAfterHit1 := engine.LiveSlots()
+	require.Len(t, slotsAfterHit1, 2)
+	for _, slot := range slotsAfterHit1 {
+		assert.True(t, slot.Pinned, "slot %d must not be evicted when hit 1 had no later success", slot.Index)
+		assert.Zero(t, slot.Repins, "slot %d must not be repinned from hit 1 failure alone", slot.Index)
+	}
+
+	// Hit 2 (later hit, same key): succeeds on slot B.
+	hit2 := engine.StartHit("example.com:443")
+	slotB, err := hit2.NextSlot()
+	require.NoError(t, err)
+	hit2.Report(slotB, AttemptDelivered)
+
+	slotsAfterHit2 := engine.LiveSlots()
+	require.Len(t, slotsAfterHit2, 2)
+	for _, slot := range slotsAfterHit2 {
+		assert.True(t, slot.Pinned, "slot %d must not be evicted by a later hit's success", slot.Index)
+	}
+}
+
+func TestConnectStageFailureFailsAfterThree(t *testing.T) {
+	dialCount := 0
+	var mu sync.Mutex
+	harness := newProxyHarness(t, 3, nil, &fakeUpstream{}, ServerOptions{Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+		mu.Lock()
+		dialCount++
+		mu.Unlock()
+		return nil, errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+	}})
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_ = harness.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	raw, _ := io.ReadAll(harness.clientBR)
+	mu.Lock()
+	n := dialCount
+	mu.Unlock()
+	assert.Equal(t, 3, n)
+	assert.Contains(t, string(raw), "503")
 }

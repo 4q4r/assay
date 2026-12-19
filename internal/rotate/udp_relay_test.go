@@ -162,7 +162,7 @@ func TestUDPRelayDropsOversize(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var sent atomic.Int32
-	counters := &Counters{}
+	counters := &counterTotals{}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) {
 		return &fakeUDPRelay{
 			sendFn: func(_ []byte, _ *net.UDPAddr) error { sent.Add(1); return nil },
@@ -187,7 +187,7 @@ func TestUDPRelayDropsFragments(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var sent atomic.Int32
-	counters := &Counters{}
+	counters := &counterTotals{}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) {
 		return &fakeUDPRelay{
 			sendFn: func(_ []byte, _ *net.UDPAddr) error { sent.Add(1); return nil },
@@ -211,7 +211,7 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 	controlServer, controlClient := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	counters := &Counters{}
+	counters := &counterTotals{}
 	relay := &fakeUDPRelay{
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
@@ -238,7 +238,7 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	defer func() { _ = controlClient.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	counters := &Counters{}
+	counters := &counterTotals{}
 	relay := &fakeUDPRelay{
 		sendFn: func(_ []byte, _ *net.UDPAddr) error { return nil },
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },

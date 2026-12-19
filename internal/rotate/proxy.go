@@ -3,6 +3,7 @@ package rotate
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -13,14 +14,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"assay/internal/config"
 )
 
 const (
 	proxyReadBuffer        = 16 << 10
-	proxyDefaultInternal   = 10812
 	proxyMaxInspectBytes   = 1 << 20
 	proxyByteCeiling       = 1 << 30
 	proxyStartLineHTTP11   = "HTTP/1.1"
@@ -28,69 +27,59 @@ const (
 )
 
 var (
-	errSessionFinished = errors.New("rotate: client session finished")
-	errTunnelClosed    = errors.New("rotate: tunnel is closed")
+	proxyUpstreamReaders = make(chan *bufio.Reader, 64)
+
+	errTunnelClosed     = errors.New("rotate: tunnel is closed")
+	errUpstreamZeroByte = errors.New("rotate: upstream closed before first byte")
 )
 
-// Trigger is one compiled rotation trigger the handler evaluates (§8).
-type Trigger struct {
-	Name       string
-	When       *Expr
-	SilentSwap *bool // D9 tri-state override; nil inherits [rotate].silent_swap
-}
-
-// ServerOptions are the handler seams: Clock drives replay/session decisions,
-// LogOut is the event sink (nil = discard) and Dial opens the upstream tunnel
-// (nil = net.Dialer, tests inject net.Pipe fakes).
+// ServerOptions are the handler seams.
 type ServerOptions struct {
-	Clock  Clock
-	LogOut io.Writer
-	Dial   func(ctx context.Context, network, address string) (net.Conn, error)
+	Clock            Clock
+	LogOut           io.Writer
+	Dial             func(ctx context.Context, network, address string) (net.Conn, error)
+	IdleTimeout      time.Duration
+	HandshakeTimeout time.Duration
 }
 
-// Server is the client-facing rotation proxy (§4.2). One ServeHTTP call is one
-// client TCP session; the slot is acquired lazily at the first request head and
-// held until the connection closes.
+// Server is the client-facing mixed rotation proxy.
 type Server struct {
-	engine   *Engine
-	cfg      config.RotateConfig
-	triggers []Trigger
-	// inspectBody records whether any configured trigger tree reads the
-	// response body prefix. It is computed once at construction.
-	inspectBody bool
-	clock       Clock
-	logOut      io.Writer
-	dial        func(ctx context.Context, network, address string) (net.Conn, error)
-	sessions    *sessionRegistry
-	// internalUDPPort overrides InternalUDPPort for same-package tests.
-	internalUDPPort int
+	engine           *Engine
+	clock            Clock
+	logOut           io.Writer
+	dial             func(ctx context.Context, network, address string) (net.Conn, error)
+	sessions         *sessionRegistry
+	internalUDPPort  int
+	startedAt        time.Time
+	activeConns      atomic.Int64
+	idleTimeout      time.Duration
+	handshakeTimeout time.Duration
 }
 
-// NewServer builds the client-facing rotation proxy from the merged engine, the
-// [rotate] block and the compiled triggers.
-func NewServer(engine *Engine, cfg config.RotateConfig, triggers []Trigger, opts ServerOptions) *Server {
+// NewServer builds the client-facing rotation proxy.
+func NewServer(engine *Engine, opts ServerOptions) *Server {
 	if opts.Clock == nil {
 		opts.Clock = realClock{}
 	}
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	server := &Server{
-		engine:   engine,
-		cfg:      cfg,
-		triggers: triggers,
-		clock:    opts.Clock,
-		logOut:   opts.LogOut,
-		dial:     opts.Dial,
-		sessions: newSessionRegistry(engine),
+	if opts.IdleTimeout <= 0 {
+		opts.IdleTimeout = idleTimeout
 	}
-	for i := range triggers {
-		if triggers[i].When != nil && triggers[i].When.InspectsBody() {
-			server.inspectBody = true
-			break
-		}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = handshakeTimeout
 	}
-	return server
+	return &Server{
+		engine:           engine,
+		clock:            opts.Clock,
+		logOut:           opts.LogOut,
+		dial:             opts.Dial,
+		sessions:         newSessionRegistry(),
+		startedAt:        opts.Clock.Now(),
+		idleTimeout:      opts.IdleTimeout,
+		handshakeTimeout: opts.HandshakeTimeout,
+	}
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -103,6 +92,13 @@ func (s *Server) logf(format string, args ...any) {
 // DialForTest exposes the upstream dial seam for same-package/internal tests.
 func (s *Server) DialForTest() func(ctx context.Context, network, address string) (net.Conn, error) {
 	return s.dial
+}
+
+func (s *Server) engineFirstByteTimeout() time.Duration {
+	if s == nil || s.engine == nil {
+		return DefaultFirstByteTimeout
+	}
+	return s.engine.FirstByteTimeout()
 }
 
 // SetDialForTest replaces the upstream dial seam for same-package/internal tests.
@@ -198,26 +194,23 @@ func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 
 // serveSession runs one client session: keep-alive head loop, lazy slot
 // acquisition, CONNECT tunnels and the plain replay pipeline.
-func (s *Server) serveSession( //nolint:cyclop // mixed-protocol dispatch
+func (s *Server) serveSession(
 	ctx context.Context,
 	conn net.Conn,
-	handle *sessionHandle,
+	_ *sessionHandle,
 ) {
 	defer func() { _ = conn.Close() }()
-	conn = newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
+	s.activeConns.Add(1)
+	defer s.activeConns.Add(-1)
+	conn = newDeadlineConn(conn, newIdleMeter(s.idleTimeoutDuration()))
 	clientBR := bufio.NewReaderSize(conn, proxyReadBuffer)
-	sessionStart := s.clock.Now()
-	requests := 0
-	var slot *Slot
-	defer func() {
-		if slot != nil {
-			s.engine.Release(slot)
-		}
-	}()
 
-	armHeadRead(conn, s.cfg.HandshakeTimeout.Duration)
-	firstByte, err := clientBR.Peek(1)
-	if err != nil {
+	armHeadRead(conn, s.handshakeTimeoutDuration())
+	firstByte, peekErr := clientBR.Peek(1)
+	if peekErr != nil {
+		if !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) && !isTimeoutError(peekErr) {
+			s.logf("event=rotation_session_dropped stage=first_byte err=%v", peekErr)
+		}
 		return
 	}
 	if firstByte[0] == socks5Version {
@@ -225,14 +218,11 @@ func (s *Server) serveSession( //nolint:cyclop // mixed-protocol dispatch
 		return
 	}
 	if !looksLikeHTTPRequestStart(firstByte[0]) {
-		return
+		s.logf("event=rotation_non_http_probe first_byte=0x%02x", firstByte[0])
 	}
 
 	first := true
 	for {
-		if s.sessionExpired(sessionStart) {
-			return
-		}
 		head, ok := s.acceptHead(conn, clientBR, first)
 		if !ok {
 			return
@@ -242,51 +232,20 @@ func (s *Server) serveSession( //nolint:cyclop // mixed-protocol dispatch
 		if !ok {
 			return
 		}
-		s.engine.counters.Requests.Add(1)
-		if !s.authorize(conn, head) {
-			return
-		}
-		// Control-plane rotation boundary (§12.2): the epoch is applied once
-		// per bump, before any slot use or origin dial. An in-flight response
-		// was already delivered; the next request opens under the new exit. A
-		// session with no slot only records the bump — its lazy acquire
-		// already selects from the current pool.
-		if s.engine != nil && handle.epochStale() {
-			if slot != nil {
-				slot = s.rotateForNextRequest(ctx, slot)
-			}
-		}
 		if strings.EqualFold(method, "CONNECT") {
-			s.handleConnect(ctx, conn, clientBR, head, method, target, &slot, handle)
+			s.handleConnect(ctx, conn, clientBR, head, target)
 			return
 		}
-		if !s.prepareSlot(ctx, conn, &slot, &requests) {
-			return
-		}
-		keepAlive, err := s.handleRequest(ctx, conn, clientBR, head, method, target, version,
-			&slot, sessionStart, requests+1, handle)
-		if err != nil {
-			return
-		}
-		requests++
-		if !keepAlive {
+		keepAlive, err := s.handleRequest(ctx, conn, clientBR, head, method, target, version)
+		if err != nil || !keepAlive {
 			return
 		}
 	}
 }
 
-func (s *Server) sessionExpired(sessionStart time.Time) bool {
-	maxAge := s.cfg.MaxSessionAge.Duration
-	return maxAge > 0 && s.clock.Now().Sub(sessionStart) >= maxAge
-}
-
-// acceptHead reads one head within the session deadline regime: handshake_timeout
-// covers the first client head only, idle_timeout covers every later read. The
-// idle meter re-arms after a successful head so handshake never leaks into a
-// body.
 func (s *Server) acceptHead(conn net.Conn, clientBR *bufio.Reader, first bool) (*Head, bool) {
 	if first {
-		armHeadRead(conn, s.cfg.HandshakeTimeout.Duration)
+		armHeadRead(conn, s.handshakeTimeoutDuration())
 	}
 	head, err := readHead(clientBR)
 	if err != nil {
@@ -300,11 +259,45 @@ func (s *Server) acceptHead(conn net.Conn, clientBR *bufio.Reader, first bool) (
 		rearmIdle(conn)
 	}
 	if head.Line == "PRI * HTTP/2.0" {
-		s.writeStatus(conn, http.StatusHTTPVersionNotSupported, "HTTP Version Not Supported",
-			nil, "HTTP/2 prior knowledge is not supported\n")
+		s.writeStatus(
+			conn,
+			http.StatusHTTPVersionNotSupported,
+			"HTTP Version Not Supported",
+			nil,
+			"HTTP/2 prior knowledge is not supported\n",
+		)
 		return nil, false
 	}
 	return head, true
+}
+
+func (s *Server) idleTimeoutDuration() time.Duration {
+	if s == nil || s.idleTimeout <= 0 {
+		return idleTimeout
+	}
+	return s.idleTimeout
+}
+
+func (s *Server) handshakeTimeoutDuration() time.Duration {
+	if s == nil || s.handshakeTimeout <= 0 {
+		return handshakeTimeout
+	}
+	return s.handshakeTimeout
+}
+
+func (s *Server) writeStatus(w io.Writer, status int, reason string, extra []HeaderField, body string) {
+	_, _ = fmt.Fprintf(
+		w,
+		"HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n",
+		status,
+		reason,
+		len(body),
+	)
+	for _, field := range extra {
+		_, _ = io.WriteString(w, field.Name+": "+field.Value+"\r\n")
+	}
+	_, _ = io.WriteString(w, "\r\n")
+	_, _ = io.WriteString(w, body)
 }
 
 func (s *Server) readRequestLine(conn net.Conn, head *Head) (string, string, string, bool) {
@@ -330,158 +323,73 @@ func looksLikeHTTPRequestStart(b byte) bool {
 	}
 }
 
-func (s *Server) authorize(conn net.Conn, head *Head) bool {
-	if !s.authRequired() || s.authorized(head.Fields) {
-		return true
+func requestDestinationTarget(target string, isConnect bool) (string, string, error) {
+	method := "GET"
+	if isConnect {
+		method = "CONNECT"
 	}
-	s.writeStatus(conn, http.StatusProxyAuthRequired, "Proxy Authentication Required",
-		[]HeaderField{{Name: "Proxy-Authenticate", Value: `Basic realm="assay"`}},
-		"proxy authentication required\n")
-	return false
+	return requestDestination(&Head{Line: method + " " + target + " HTTP/1.1", Fields: nil}, method, target)
 }
 
-func (s *Server) prepareSlot(ctx context.Context, conn net.Conn, slotPtr **Slot, requests *int) bool {
-	if s.cfg.MaxSessionRequests > 0 && *requests >= s.cfg.MaxSessionRequests {
-		*slotPtr = s.rotateForNextRequest(ctx, *slotPtr)
-		*requests = 0
-	}
-	return s.ensureSlot(ctx, conn, slotPtr)
-}
-
-func (s *Server) ensureSlot(ctx context.Context, conn net.Conn, slotPtr **Slot) bool {
-	if *slotPtr != nil {
-		return true
-	}
-	acquired, err := s.acquire(ctx)
+func requestHostPort(target string, isConnect bool) (string, string, string, error) {
+	originTarget, hostport, err := requestDestinationTarget(target, isConnect)
 	if err != nil {
-		s.writeAcquireFailure(conn, err)
-		return false
+		return "", "", "", err
 	}
-	*slotPtr = acquired
-	return true
-}
-
-func (s *Server) acquire(ctx context.Context) (*Slot, error) {
-	if s.cfg.AcquireTimeout.Duration > 0 {
-		acquireCtx, cancel := context.WithTimeout(ctx, s.cfg.AcquireTimeout.Duration)
-		defer cancel()
-		return s.engine.Acquire(acquireCtx, "")
-	}
-	return s.engine.Acquire(ctx, "")
-}
-
-func (s *Server) rotateForNextRequest(ctx context.Context, slot *Slot) *Slot {
-	rotated, err := s.engine.Rotate(ctx, slot, "")
+	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
-		s.logf("event=rotation_failed reason=rotate\n")
+		return "", "", "", err
+	}
+	return originTarget, rotationKey(host, port), hostport, nil
+}
+
+// boundedCapture writes to dst and retains only the first limit bytes.
+// Once more than limit bytes are seen, the retained copy is dropped.
+type boundedCapture struct {
+	dst      io.Writer
+	limit    int
+	retained []byte
+	overflow bool
+}
+
+func newBoundedCapture(dst io.Writer, limit int) *boundedCapture {
+	return &boundedCapture{dst: dst, limit: limit}
+}
+
+func (b *boundedCapture) Write(p []byte) (int, error) {
+	n, err := b.dst.Write(p)
+	if n > 0 && !b.overflow {
+		remaining := b.limit - len(b.retained)
+		switch {
+		case remaining <= 0:
+			b.overflow = true
+			b.retained = nil
+		case n > remaining:
+			b.overflow = true
+			b.retained = nil
+		default:
+			b.retained = append(b.retained, p[:n]...)
+		}
+	}
+	return n, err
+}
+
+func (b *boundedCapture) Retained() []byte {
+	if b.overflow {
 		return nil
 	}
-	return rotated
+	return append([]byte(nil), b.retained...)
 }
 
-// errEstablishTunnel marks a failed replacement-tunnel handshake inside
-// RotateEstablished's open callback, so a replay call site answers it as a
-// transport failure of the attempt rather than as a rotation of the slot.
-var errEstablishTunnel = errors.New("replacement tunnel failed")
-
-// rotateSlot rotates the live slot and opens the replacement upstream tunnel
-// as one critical section (§9.7): the engine keeps the slot's establishment
-// lock across the override and the CONNECT handshake, so a concurrent rotation
-// cannot move the balancer between them. The opened tunnel is returned for the
-// retry attempt. When the rotation itself fails, the R33 contract has already
-// freed the index, so the caller falls back to a fresh acquisition and the
-// returned tunnel is nil. A tunnel-open failure is returned as err so each
-// caller reports it the way its own path reports transport failures.
-func (s *Server) rotateSlot(
-	ctx context.Context, conn net.Conn, slotPtr **Slot, trigger, hostport string,
-) (*establishedTunnel, bool, error) {
-	var tunnel *establishedTunnel
-	rotated, err := s.engine.RotateEstablished(ctx, *slotPtr, trigger, nil, func(slot *Slot) error {
-		opened, openedBR, openErr := s.openTunnel(ctx, slot, hostport)
-		if openErr != nil {
-			return fmt.Errorf("%w: %w", errEstablishTunnel, openErr)
-		}
-		tunnel = &establishedTunnel{conn: opened, br: openedBR}
-		return nil
-	})
-	if err == nil {
-		*slotPtr = rotated
-		return tunnel, true, nil
+func (b *boundedCapture) CanReplay() bool  { return !b.overflow && len(b.retained) <= b.limit }
+func (b *boundedCapture) Overflowed() bool { return b.overflow }
+func (b *boundedCapture) Len() int {
+	if b.overflow {
+		return b.limit + 1
 	}
-	*slotPtr = nil
-	if errors.Is(err, errEstablishTunnel) {
-		// The engine already freed the slot and cooled the new node; the
-		// attempt then fails exactly like any other transport failure.
-		return nil, true, err
-	}
-	s.logf("event=rotation_failed reason=rotate host=%s\n", logHost(hostport))
-	if !s.ensureSlot(ctx, conn, slotPtr) {
-		return nil, false, nil
-	}
-	return nil, true, nil
+	return len(b.retained)
 }
 
-func (s *Server) writeAcquireFailure(w io.Writer, err error) {
-	s.logf("event=rotation_acquire_failed\n")
-	if errors.Is(err, ErrExhausted) || errors.Is(err, ErrPoolEmpty) {
-		s.writeStatus(w, http.StatusServiceUnavailable, "Service Unavailable",
-			[]HeaderField{{Name: "Retry-After", Value: "1"}}, "rotation pool exhausted\n")
-		return
-	}
-	s.writeStatus(w, http.StatusBadGateway, "Bad Gateway", nil, "rotation acquire failed\n")
-}
-
-func (s *Server) writeStatus(w io.Writer, status int, reason string, extra []HeaderField, body string) {
-	if conn, ok := w.(*deadlineConn); ok {
-		// An idle read timeout leaves the shared deadline in the past. The
-		// final error response still deserves a fresh budget before the close.
-		conn.freshWriteDeadline(s.cfg.IdleTimeout.Duration)
-	}
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "%s %d %s\r\n", proxyStartLineHTTP11, status, reason)
-	fmt.Fprintf(&builder, "Content-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n", len(body))
-	for _, field := range extra {
-		fmt.Fprintf(&builder, "%s: %s\r\n", field.Name, field.Value)
-	}
-	builder.WriteString("\r\n")
-	builder.WriteString(body)
-	_, _ = io.WriteString(w, builder.String())
-}
-
-func (s *Server) authRequired() bool { return false }
-
-func (s *Server) authorized(_ []HeaderField) bool { return true }
-
-// handleRequest routes one validated plain-HTTP request.
-func (s *Server) handleRequest(
-	ctx context.Context,
-	client net.Conn,
-	clientBR *bufio.Reader,
-	head *Head,
-	method, target, version string,
-	slotPtr **Slot,
-	sessionStart time.Time,
-	requestNumber int,
-	handle *sessionHandle,
-) (bool, error) {
-	originTarget, hostport, err := requestDestination(head, method, target)
-	if err != nil {
-		if strings.HasPrefix(target, "/") && !strings.EqualFold(method, "CONNECT") {
-			if _, ok := firstFieldValue(head.Fields, "Host"); !ok {
-				return false, nil
-			}
-		}
-		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "invalid request target\n")
-		return false, err
-	}
-	return s.forwardPlain(ctx, client, clientBR, head, method, originTarget, version, hostport,
-		slotPtr, sessionStart, requestNumber, handle)
-}
-
-// forwardedFields strips hop-by-hop fields and, only when the client asked for
-// an upgrade with the Connection: upgrade token (RFC 9110 §7.8), restores
-// exactly one Upgrade field plus a synthesized Connection: Upgrade (§7.1, R41).
-// A bare Upgrade field without the token stays stripped entirely.
 func forwardedFields(fields []HeaderField) []HeaderField {
 	forwarded := stripHopByHop(fields)
 	upgrade, hasUpgrade := firstFieldValue(fields, "Upgrade")
@@ -494,471 +402,299 @@ func forwardedFields(fields []HeaderField) []HeaderField {
 	return forwarded
 }
 
-// attemptOutcome is one received final response and the tunnel it arrived on.
 type attemptOutcome struct {
 	attempt    *plainAttempt
 	prefix     bodyPrefix
 	upstream   net.Conn
 	upstreamBR *bufio.Reader
-	start      time.Time
 }
 
-// forwardPlain runs the bounded replay pipeline for one plain HTTP request
-// (§7.3, §9): one fresh upstream CONNECT per attempt, the ordered head, the
-// buffered body and a pre-commit replay decision.
-func (s *Server) forwardPlain(
+//
+//nolint:gocognit,gocyclo,cyclop,funlen,maintidx // request retry/first-flight state machine
+func (s *Server) handleRequest(
 	ctx context.Context,
 	client net.Conn,
 	clientBR *bufio.Reader,
 	head *Head,
-	method, originTarget, version, hostport string,
-	slotPtr **Slot,
-	sessionStart time.Time,
-	requestNumber int,
-	handle *sessionHandle,
+	method, target, version string,
 ) (bool, error) {
-	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
-	retries := 0
-
+	originTarget, key, hostport, err := requestHostPort(target, false)
+	if err != nil {
+		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request target\n")
+		return false, err
+	}
+	hit := s.engine.StartHit(key)
 	framing, err := requestFraming(head)
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "invalid request framing\n")
 		return false, err
 	}
-	bodyless := framing.mode == framingNone
-	bodyBuffer := newReplayBuffer(clampBytes(s.cfg.MaxReplayBody.Bytes))
-	bodySent := false
-	expectContinue := !bodyless && headHasToken(head.Fields, "Expect", "100-continue")
 	forwarded := forwardedFields(head.Fields)
+	expectContinue := framing.mode != framingNone && headHasToken(head.Fields, "Expect", "100-continue")
+	bodyCapture := newBoundedCapture(io.Discard, firstFlightBytes)
+	if framing.mode != framingNone {
+		bodyCapture = newBoundedCapture(io.Discard, firstFlightBytes)
+	}
+	var sentBody []byte
+	sentBodyKnown := false
 
-	var pending *establishedTunnel
-	for {
-		if !s.ensureSlot(ctx, client, slotPtr) {
-			return false, nil
+	var lastErr error
+	for range maxAttempts {
+		slot, err := hit.NextSlot()
+		if err != nil {
+			lastErr = err
+			break
 		}
-		outcome, attemptErr := s.runAttempt(ctx, client, clientBR, forwarded, method, originTarget, version, hostport,
-			*slotPtr, framing, expectContinue, &bodySent, bodyBuffer, pending, handle)
-		if attemptErr != nil {
-			return false, attemptErr
-		}
-		if outcome.attempt.status == http.StatusSwitchingProtocols {
-			s.relayPlainUpgrade(client, clientBR, outcome.upstream, outcome.upstreamBR, outcome.attempt, handle)
-			return false, nil
-		}
-
-		var trigger *Trigger
-		if len(s.triggers) > 0 {
-			// Facts exist only to feed trigger evaluation. With no compiled
-			// triggers nothing can consume them, and building them costs a
-			// header map plus a cookie parse per response.
-			trigger = s.firstTrigger(s.responseFacts(outcome, sessionStart, requestNumber))
-		}
-		if trigger != nil && s.silentSwapEffective(trigger) &&
-			canReplay(replayDecision{
-				SilentSwap:   true,
-				BodyBuffered: !bodyBuffer.Overflowed(),
-				BytesWritten: 0,
-				Retries:      retries,
-				MaxRetries:   s.cfg.MaxRetries,
-				Now:          s.clock.Now(),
-				Deadline:     retryDeadline,
-			}) {
-			s.logf("event=rotation_replay transport=h1.1 method=%s host=%s attempt=%d\n",
-				method, logHost(hostport), retries+2)
-			s.engine.counters.Retries.Add(1)
-			_ = outcome.upstream.Close()
-			releaseUpstreamReader(outcome.upstreamBR)
-			retries++
-			opened, ok, openErr := s.rotateSlot(ctx, client, slotPtr, trigger.Name, hostport)
-			if !ok {
-				return false, nil
-			}
-			if openErr != nil {
-				s.logTransportError(hostport)
-				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
-				return false, openErr
-			}
-			pending = opened
+		upstream, upstreamBR, err := s.openTunnel(ctx, slot, hostport)
+		if err != nil {
+			lastErr = err
+			hit.Report(slot, AttemptConnectFailed)
 			continue
 		}
-
-		return s.finishPlain(ctx, client, head, version, outcome, sessionStart, requestNumber, trigger, slotPtr)
-	}
-}
-
-// finishPlain delivers the final response, records a trigger that only fired
-// after the response was committed, and rotates the slot for the next request.
-// It is the sole tail of forwardPlain so the replay loop stays readable.
-func (s *Server) finishPlain(
-	ctx context.Context,
-	client net.Conn,
-	head *Head,
-	version string,
-	outcome *attemptOutcome,
-	sessionStart time.Time,
-	requestNumber int,
-	trigger *Trigger,
-	slotPtr **Slot,
-) (bool, error) {
-	if deliverErr := s.deliverResponse(client, outcome.upstreamBR, outcome.attempt, outcome.prefix); deliverErr != nil {
-		_ = outcome.upstream.Close()
-		releaseUpstreamReader(outcome.upstreamBR)
-		return false, deliverErr
-	}
-	if trigger == nil && len(s.triggers) > 0 {
-		completion := s.responseFacts(outcome, sessionStart, requestNumber)
-		completion.Total = s.clock.Now().Sub(outcome.start)
-		if fired := s.firstTrigger(completion); fired != nil {
-			trigger = fired
-			s.engine.counters.ReplaySkipped.Add(1)
-			s.engine.counters.SkipByReason.Add("committed")
-			s.logf("event=rotation_replay_skipped reason=committed\n")
-		}
-	}
-	keepAlive := s.clientKeepAlive(head, outcome.attempt.head, version)
-	_ = outcome.upstream.Close()
-	releaseUpstreamReader(outcome.upstreamBR)
-	if trigger != nil {
-		*slotPtr = s.rotateForNextRequest(ctx, *slotPtr)
-	}
-	return keepAlive, nil
-}
-
-// establishedTunnel is one upstream CONNECT whose 200 handshake is already
-// complete: the exit is pinned and the balancer override cannot move it (§9.7).
-type establishedTunnel struct {
-	conn net.Conn
-	br   *bufio.Reader
-}
-
-// attemptTunnel returns the upstream tunnel for one attempt: the one a
-// rotation opened inside the establishment lock (§9.7), or a freshly opened
-// one. A failed open is answered with the same 502 on both paths.
-func (s *Server) attemptTunnel(
-	ctx context.Context, client net.Conn, slot *Slot, hostport string, pending *establishedTunnel,
-) (net.Conn, *bufio.Reader, error) {
-	if pending != nil {
-		return pending.conn, pending.br, nil
-	}
-	upstream, upstreamBR, err := s.openTunnel(ctx, slot, hostport)
-	if err != nil {
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
-		return nil, nil, err
-	}
-	return upstream, upstreamBR, nil
-}
-
-// runAttempt performs one upstream attempt: tunnel, head, body, final response
-// and the bounded body inspection. Every failure is answered to the client and
-// returned so the session ends.
-func (s *Server) runAttempt(
-	ctx context.Context,
-	client net.Conn,
-	clientBR *bufio.Reader,
-	forwarded []HeaderField,
-	method, target, version, hostport string,
-	slot *Slot,
-	framing bodyFraming,
-	expectContinue bool,
-	bodySent *bool,
-	bodyBuffer *replayBuffer,
-	pending *establishedTunnel,
-	handle *sessionHandle,
-) (*attemptOutcome, error) {
-	upstream, upstreamBR, err := s.attemptTunnel(ctx, client, slot, hostport, pending)
-	if err != nil {
-		return nil, err
-	}
-	attemptStart := s.clock.Now()
-	if writeErr := writeForwardedHead(upstream, method, target, version, forwarded); writeErr != nil {
-		_ = upstream.Close()
-		releaseUpstreamReader(upstreamBR)
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream write failed\n")
-		return nil, writeErr
-	}
-	if expectContinue && !*bodySent {
-		upgrade, finished := s.relayEarlyResponse(client, upstreamBR, method)
-		if upgrade != nil {
-			// §7.1/R42: after a 101 the connection is an opaque tunnel. It uses
-			// the same relay and R35 deadlines as the post-body 101 path, and no
-			// path may close the upstream instead.
-			s.relayPlainUpgrade(client, clientBR, upstream, upstreamBR, upgrade, handle)
-			return nil, errSessionFinished
-		}
-		if finished {
+		if err := writeForwardedHead(upstream, method, originTarget, version, forwarded); err != nil {
 			_ = upstream.Close()
 			releaseUpstreamReader(upstreamBR)
-			return nil, errSessionFinished
+			lastErr = err
+			hit.Report(slot, AttemptConnectFailed)
+			continue
 		}
-	}
-	if bodyErr := s.sendBody(upstream, clientBR, framing, bodySent, bodyBuffer); bodyErr != nil {
-		_ = upstream.Close()
-		releaseUpstreamReader(upstreamBR)
-		if isFramingProtocolError(bodyErr) {
-			// The same framing sentinels identify a malformed client body: on
-			// the request leg that is a 400, not an origin failure (R40).
-			s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request body framing\n")
-			return nil, bodyErr
+		if expectContinue {
+			attemptResp, prefix, continued, earlyErr := s.relayEarlyResponse(client, upstreamBR, method)
+			if earlyErr != nil {
+				_ = upstream.Close()
+				releaseUpstreamReader(upstreamBR)
+				lastErr = earlyErr
+				if !sentBodyKnown && bodyCapture.CanReplay() && !bodyCapture.Overflowed() {
+					hit.Report(slot, AttemptZeroByte)
+					continue
+				}
+				hit.Report(slot, AttemptZeroByte)
+				if s.engine != nil {
+					s.engine.counters.HitsFailed.Add(1)
+				}
+				return false, lastErr
+			}
+			if !continued && attemptResp != nil {
+				hit.Report(slot, AttemptDelivered)
+				if attemptResp.status == http.StatusSwitchingProtocols {
+					s.relayUpgrade(client, clientBR, upstream, upstreamBR, attemptResp)
+					return false, nil
+				}
+				outcome := &attemptOutcome{attempt: attemptResp, prefix: prefix, upstream: upstream, upstreamBR: upstreamBR}
+				return s.finishPlain(client, head, version, outcome)
+			}
 		}
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "request body relay failed\n")
-		return nil, bodyErr
-	}
-	attempt, readErr := s.readFinalResponse(client, upstreamBR, method)
-	if readErr != nil {
-		_ = upstream.Close()
-		releaseUpstreamReader(upstreamBR)
-		if errors.Is(readErr, errHeadTooLarge) {
-			s.logf("event=rotation_head_overflow\n")
-			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream head too large\n")
-			return nil, readErr
+		if framing.mode != framingNone {
+			var bodyErr error
+			if sentBodyKnown {
+				_, bodyErr = upstream.Write(sentBody)
+			} else {
+				bodyCapture = newBoundedCapture(upstream, firstFlightBytes)
+				bodyErr = s.sendRequestBodyCapture(bodyCapture, clientBR, framing)
+				if bodyErr == nil {
+					sentBodyKnown = true
+					sentBody = bodyCapture.Retained()
+				}
+			}
+			if bodyErr != nil {
+				_ = upstream.Close()
+				releaseUpstreamReader(upstreamBR)
+				if isFramingProtocolError(bodyErr) {
+					s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request body framing\n")
+					return false, bodyErr
+				}
+				// Body bytes may already have been committed to upstream; do not retry.
+				hit.Report(slot, AttemptConnectFailed)
+				if s.engine != nil {
+					s.engine.counters.HitsFailed.Add(1)
+				}
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+				return false, bodyErr
+			}
 		}
-		if isFramingProtocolError(readErr) {
-			s.logUpstreamProtocol(hostport)
-			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
-			return nil, readErr
+		if conn, ok := upstream.(*deadlineConn); ok {
+			conn.armHead(s.engineFirstByteTimeout())
 		}
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
-		return nil, readErr
-	}
-	if attempt.status == http.StatusSwitchingProtocols {
-		return &attemptOutcome{
-			attempt: attempt, upstream: upstream, upstreamBR: upstreamBR, start: attemptStart,
-		}, nil
-	}
-	prefix, prefixErr := readResponsePrefix(upstreamBR, attempt.framing, s.inspectLimit(attempt.framing))
-	if prefixErr != nil {
-		_ = upstream.Close()
-		releaseUpstreamReader(upstreamBR)
-		if isFramingProtocolError(prefixErr) {
-			s.logUpstreamProtocol(hostport)
-			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
-			return nil, prefixErr
+		attemptResp, readErr := s.readFinalResponse(client, upstreamBR, method)
+		rearmIdleErr(upstream)
+		if readErr != nil {
+			_ = upstream.Close()
+			releaseUpstreamReader(upstreamBR)
+			lastErr = readErr
+			if isFramingProtocolError(readErr) || errors.Is(readErr, errHeadConflictingContentLength) {
+				hit.Report(slot, AttemptDelivered)
+				if s.engine != nil {
+					s.engine.counters.HitsFailed.Add(1)
+				}
+				s.logUpstreamProtocol(hostport)
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
+				return false, readErr
+			}
+			canRetry := (!sentBodyKnown || len(sentBody) <= firstFlightBytes) &&
+				bodyCapture.CanReplay() && !bodyCapture.Overflowed()
+			retryableRead := errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) ||
+				isTimeoutError(readErr) || errors.Is(readErr, errUpstreamZeroByte)
+			if retryableRead && canRetry {
+				result := AttemptZeroByte
+				if isTimeoutError(readErr) {
+					result = AttemptTimeout
+				}
+				hit.Report(slot, result)
+				continue
+			}
+			if s.engine != nil {
+				s.engine.counters.HitsFailed.Add(1)
+			}
+			// no retry once a replay is impossible or bytes were committed beyond cap
+			if isTimeoutError(readErr) {
+				hit.Report(slot, AttemptTimeout)
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+				return false, readErr
+			}
+			// A client-side timeout on the body stream is not an upstream failure.
+			if isTimeoutError(errors.Join(readErr, context.Cause(ctx))) || isClientBodyReadError(readErr) {
+				hit.Report(slot, AttemptZeroByte)
+				return false, readErr
+			}
+			hit.Report(slot, AttemptZeroByte)
+			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+			return false, readErr
 		}
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream body failed\n")
-		return nil, prefixErr
-	}
-	return &attemptOutcome{
-		attempt: attempt, prefix: prefix, upstream: upstream, upstreamBR: upstreamBR, start: attemptStart,
-	}, nil
-}
-
-// sendBody relays the request body once, then replays the buffered copy on
-// subsequent attempts.
-func (s *Server) sendBody(
-	upstream net.Conn,
-	clientBR *bufio.Reader,
-	framing bodyFraming,
-	bodySent *bool,
-	bodyBuffer *replayBuffer,
-) error {
-	if framing.mode == framingNone {
-		*bodySent = true
-		return nil
-	}
-	if *bodySent {
-		_, err := upstream.Write(bodyBuffer.Body())
-		return err
-	}
-	if err := s.sendRequestBody(upstream, clientBR, framing, bodyBuffer); err != nil {
-		return err
-	}
-	*bodySent = true
-	return nil
-}
-
-// responseFacts builds the immutable trigger input for one attempt (§8.1).
-func (s *Server) responseFacts(
-	outcome *attemptOutcome,
-	sessionStart time.Time,
-	requestNumber int,
-) Facts {
-	attempt := outcome.attempt
-	headers := make(http.Header, len(attempt.head.Fields))
-	for _, field := range attempt.head.Fields {
-		headers.Add(field.Name, field.Value)
-	}
-	response := http.Response{Header: headers} //nolint:exhaustruct // only Header feeds Cookies().
-	return Facts{
-		Status:     attempt.status,
-		Headers:    headers,
-		Cookies:    response.Cookies(),
-		BodyPrefix: outcome.prefix.facts,
-		TTFB:       s.clock.Now().Sub(outcome.start),
-		SessionAge: s.clock.Now().Sub(sessionStart),
-		Requests:   requestNumber,
-	}
-}
-
-func (s *Server) firstTrigger(facts Facts) *Trigger {
-	for i := range s.triggers {
-		trigger := &s.triggers[i]
-		if trigger.When != nil && trigger.When.Eval(facts) {
-			s.engine.counters.Triggers.Add(1)
-			s.engine.counters.TriggerByName.Add(trigger.Name)
-			return trigger
+		if attemptResp.status == http.StatusSwitchingProtocols {
+			hit.Report(slot, AttemptDelivered)
+			s.relayUpgrade(client, clientBR, upstream, upstreamBR, attemptResp)
+			return false, nil
 		}
+		respLimit := 0
+		if attemptResp.framing.mode == framingChunked {
+			respLimit = firstFlightBytes
+		}
+		if dc, ok := upstream.(*deadlineConn); ok {
+			dc.armHead(s.idleTimeoutDuration())
+		}
+		prefix, prefixErr := readResponsePrefix(upstreamBR, attemptResp.framing, respLimit)
+		if dc, ok := upstream.(*deadlineConn); ok {
+			dc.disarmHead()
+			rearmIdle(dc)
+		}
+		if prefixErr != nil {
+			_ = upstream.Close()
+			releaseUpstreamReader(upstreamBR)
+			if s.engine != nil {
+				s.engine.counters.HitsFailed.Add(1)
+			}
+			// Response head was already received, so upstream bytes were delivered.
+			hit.Report(slot, AttemptDelivered)
+			if isFramingProtocolError(prefixErr) || errors.Is(prefixErr, errHeadConflictingContentLength) {
+				s.logUpstreamProtocol(hostport)
+				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream protocol error\n")
+				return false, prefixErr
+			}
+			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+			return false, prefixErr
+		}
+		hit.Report(slot, AttemptDelivered)
+		outcome := &attemptOutcome{attempt: attemptResp, prefix: prefix, upstream: upstream, upstreamBR: upstreamBR}
+		return s.finishPlain(client, head, version, outcome)
 	}
-	return nil
+	if errors.Is(lastErr, ErrPoolEmpty) {
+		s.writeStatus(client, http.StatusServiceUnavailable, "Service Unavailable",
+			[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, "rotation pool is empty\n")
+		keepAlive := s.clientKeepAlive(head, nil, version)
+		if keepAlive {
+			rearmIdle(client)
+			return true, nil
+		}
+		return false, lastErr
+	}
+	if s.engine != nil {
+		s.engine.counters.HitsFailed.Add(1)
+	}
+	s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
+	keepAlive := s.clientKeepAlive(head, nil, version)
+	if keepAlive {
+		rearmIdle(client)
+		return true, nil
+	}
+	return false, lastErr
 }
 
-func (s *Server) silentSwapEffective(trigger *Trigger) bool {
-	if trigger != nil && trigger.SilentSwap != nil {
-		return *trigger.SilentSwap
-	}
-	return s.cfg.SilentSwap
-}
-
-// inspectLimit is the response-body inspection budget for one origin framing.
-// A configuration whose trigger trees never read the body prefix does not
-// materialize the window: content-length and close bodies stream straight to
-// the client. Chunked keeps the configured budget because its bounded walk is
-// also the pre-commit framing validation (R40).
-//
-// A zero budget also moves where an under-delivered Content-Length is noticed:
-// the head is committed before the body is read, so a body shorter than its
-// declared length surfaces as a short body followed by a connection close
-// rather than as a pre-commit 502. That is the intended consequence of the
-// commit-before-body ordering — bytes already on the wire are never retracted
-// by injecting an error into a valid response — and the old 502 was a buffering
-// artifact of the window, which only ever covered bodies below its limit.
-func (s *Server) inspectLimit(framing bodyFraming) int {
-	if !s.inspectBody && framing.mode != framingChunked {
-		return 0
-	}
-	return int(min(s.cfg.InspectBody.Bytes, proxyMaxInspectBytes))
-}
-
-// clampBytes converts a configuration byte size to an int with a hard ceiling,
-// so an absurd value can never wrap into a negative buffer size.
-func clampBytes(value uint64) int {
-	bounded := min(value, proxyByteCeiling)
-	return int(bounded)
-}
-
-// proxyUpstreamReaderCapacity bounds the free list of upstream CONNECT readers.
-// The readers stay reachable, so unlike sync.Pool they are not cleared by the
-// garbage collector and the 16 KiB buffer stays deterministic.
-const proxyUpstreamReaderCapacity = 64
-
-// proxyUpstreamReaders is the free list of upstream CONNECT readers. Every
-// forwarded request opens a fresh tunnel and reads its CONNECT answer through a
-// reader that then carries the whole response, so the 16 KiB buffer is per
-// request, not per session. Borrowing keeps it off the per-request allocation
-// path. The tunnel that owns a borrow releases it only at a point where no
-// goroutine can read it again: synchronously wherever the CONNECT handshake was
-// the last read; in the opaque tunnel once the reader's upstream pump has
-// returned (the pump's own result is what the relay receives); and, for a retry
-// tunnel that fails before any pump is started on it, after that tunnel is
-// closed. A relay whose pump may still be reading (the 101 upgrade, the client
-// arm of the opaque relay) never releases it.
-var proxyUpstreamReaders = make(chan *bufio.Reader, proxyUpstreamReaderCapacity)
-
-// upstreamReader borrows the buffered reader for one upstream tunnel and points
-// it at conn. Being reused, it starts with an empty buffer: bytes buffered for
-// a tunnel that already ended are discarded exactly as they were when the
-// reader itself was dropped.
-func upstreamReader(conn net.Conn) *bufio.Reader {
-	select {
-	case reader := <-proxyUpstreamReaders:
-		reader.Reset(conn)
-		return reader
-	default:
-		return bufio.NewReaderSize(conn, proxyReadBuffer)
-	}
-}
-
-// parkedReader is the source a released reader is reset onto: a read at the
-// parked state returns io.EOF, so a stale pointer can never block on a closed
-// connection. io.Discard is a writer, so the reader needs this one method.
-type parkedReader struct{}
-
-func (parkedReader) Read([]byte) (int, error) { return 0, io.EOF }
-
-// releaseUpstreamReader returns a reader whose tunnel is finished to the free
-// list, dropping it when the list is full. The reader is reset onto a parked
-// source so it never keeps a closed connection reachable.
-func releaseUpstreamReader(reader *bufio.Reader) {
-	reader.Reset(parkedReader{})
-	select {
-	case proxyUpstreamReaders <- reader:
-	default:
-	}
-}
-
-// openTunnel dials the internal listener and completes the upstream CONNECT
-// with the slot credentials (§7.3). Every call is one fresh tunnel.
-func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (net.Conn, *bufio.Reader, error) {
-	if slot == nil {
-		return nil, nil, errors.New("rotate: no slot for the upstream tunnel")
-	}
-	dialCtx := ctx
-	if s.cfg.DialTimeout.Duration > 0 {
-		var cancel context.CancelFunc
-		dialCtx, cancel = context.WithTimeout(ctx, s.cfg.DialTimeout.Duration)
-		defer cancel()
-	}
-	conn, err := s.dial(dialCtx, "tcp", s.upstreamAddr())
-	if err != nil {
-		return nil, nil, err
-	}
-	tunneled := newDeadlineConn(conn, newIdleMeter(s.cfg.IdleTimeout.Duration))
-	if _, err = tunneled.Write(slot.connectHead(hostport)); err != nil {
-		_ = tunneled.Close()
-		return nil, nil, err
-	}
-	tunneled.armHead(s.cfg.HandshakeTimeout.Duration)
-	upstreamBR := upstreamReader(tunneled)
-	// The CONNECT answer is only inspected, never re-emitted, so the raw copy
-	// readRawHead would return is discarded. readHead runs the same scan with
-	// wantRaw=false: same bytes consumed, same head and error.
-	responseHead, err := readHead(upstreamBR)
-	if err != nil {
-		releaseUpstreamReader(upstreamBR)
-		_ = tunneled.Close()
-		return nil, nil, err
-	}
-	status, err := headStatus(responseHead.Line)
-	if err != nil {
-		releaseUpstreamReader(upstreamBR)
-		_ = tunneled.Close()
-		return nil, nil, err
-	}
-	if status != http.StatusOK {
-		releaseUpstreamReader(upstreamBR)
-		_ = tunneled.Close()
-		return nil, nil, fmt.Errorf("rotate: upstream CONNECT answered %d", status)
-	}
-	tunneled.disarmHead()
-	return tunneled, upstreamBR, nil
-}
-
-// sendRequestBody relays the client body once, teeing it into the replay
-// buffer. Chunk framing is copied verbatim.
-func (s *Server) sendRequestBody(
-	upstream io.Writer,
-	clientBR *bufio.Reader,
-	framing bodyFraming,
-	buffer *replayBuffer,
-) error {
-	capture := io.MultiWriter(upstream, buffer)
+func (s *Server) sendRequestBodyCapture(dst io.Writer, clientBR *bufio.Reader, framing bodyFraming) error {
 	switch framing.mode {
 	case framingNone:
 		return nil
 	case framingContentLength:
-		_, err := io.CopyN(capture, clientBR, framing.length)
+		_, err := io.CopyN(dst, clientBR, framing.length)
 		return err
 	case framingChunked:
-		return copyChunked(capture, clientBR)
+		return copyChunked(dst, clientBR)
 	case framingClose:
-		_, err := io.Copy(capture, clientBR)
+		_, err := io.Copy(dst, clientBR)
 		return err
 	}
-	return fmt.Errorf("rotate: unsupported request framing %d", framing.mode)
+	return nil
+}
+
+func (s *Server) finishPlain(client net.Conn, head *Head, version string, outcome *attemptOutcome) (bool, error) {
+	if err := s.deliverResponse(client, outcome.upstreamBR, outcome.attempt, outcome.prefix); err != nil {
+		_ = outcome.upstream.Close()
+		releaseUpstreamReader(outcome.upstreamBR)
+		return false, err
+	}
+	keepAlive := s.clientKeepAlive(head, outcome.attempt.head, version)
+	_ = outcome.upstream.Close()
+	releaseUpstreamReader(outcome.upstreamBR)
+	if keepAlive {
+		rearmIdle(client)
+	}
+	return keepAlive, nil
+}
+
+func (s *Server) openTunnel(ctx context.Context, slot *Slot, hostport string) (net.Conn, *bufio.Reader, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	conn, err := s.dial(dialCtx, "tcp", s.upstreamAddr())
+	cancel()
+	if err != nil {
+		return nil, nil, err
+	}
+	tunneled := newDeadlineConn(conn, newIdleMeter(s.idleTimeoutDuration()))
+	if err := tunneled.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	tunneled.armHead(s.handshakeTimeoutDuration())
+	auth := basicAuth(slot.User, slot.Pass)
+	connectLine := fmt.Sprintf(
+		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n",
+		hostport,
+		hostport,
+		auth,
+	)
+	if _, err := io.WriteString(tunneled, connectLine); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	br := upstreamReader(tunneled)
+	raw, head, err := readRawHead(br)
+	if err != nil {
+		releaseUpstreamReader(br)
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	status, err := headStatus(head.Line)
+	if err != nil {
+		releaseUpstreamReader(br)
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if status != http.StatusOK {
+		releaseUpstreamReader(br)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("rotate: upstream CONNECT status %d (%s)", status, strings.TrimSpace(string(raw)))
+	}
+	_ = tunneled.SetDeadline(time.Time{})
+	tunneled.disarmHead()
+	return tunneled, br, nil
 }
 
 // plainAttempt is one received final response: its exact head bytes plus the
@@ -1001,57 +737,55 @@ func (s *Server) readFinalResponse(
 }
 
 // relayEarlyResponse handles an Expect: 100-continue request: the interim 100
-// is relayed before the body is sent. A final response that arrives first is
-// delivered immediately and reported as finished; the caller then ends the
-// session. A 101 is returned to the caller so it can become an opaque tunnel
-// (§7.1, R42) instead of being mistaken for a final response.
+// is relayed before the body is sent. A final response that arrives before the
+// body is returned to the caller for normal delivery; a 101 is returned for
+// upgrade relay. Errors are reported to the client and returned as terminal.
 func (s *Server) relayEarlyResponse(
 	client net.Conn,
 	upstreamBR *bufio.Reader,
 	method string,
-) (*plainAttempt, bool) {
+) (*plainAttempt, bodyPrefix, bool, error) {
 	for {
 		raw, responseHead, err := readRawHead(upstreamBR)
 		if err != nil {
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream read failed\n")
-			return nil, true
+			return nil, bodyPrefix{}, false, err
 		}
 		status, err := headStatus(responseHead.Line)
 		if err != nil {
 			s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream read failed\n")
-			return nil, true
+			return nil, bodyPrefix{}, false, err
 		}
 		if status == http.StatusContinue {
 			if _, writeErr := client.Write(raw); writeErr != nil {
-				return nil, true
+				return nil, bodyPrefix{}, false, writeErr
 			}
-			return nil, false
+			return nil, bodyPrefix{}, true, nil
 		}
 		if status == http.StatusSwitchingProtocols {
 			framing, framingErr := responseFraming(responseHead, status, method)
 			if framingErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
-				return nil, true
+				return nil, bodyPrefix{}, false, framingErr
 			}
-			return &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}, true
+			return &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}, bodyPrefix{}, false, nil
 		}
 		if status >= 200 {
 			framing, framingErr := responseFraming(responseHead, status, method)
 			if framingErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream response failed\n")
-				return nil, true
+				return nil, bodyPrefix{}, false, framingErr
 			}
 			attempt := &plainAttempt{rawHead: raw, head: responseHead, status: status, framing: framing}
-			prefix, prefixErr := readResponsePrefix(upstreamBR, framing, s.inspectLimit(framing))
+			prefix, prefixErr := readResponsePrefix(upstreamBR, framing, 0)
 			if prefixErr != nil {
 				s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream body failed\n")
-				return nil, true
+				return nil, bodyPrefix{}, false, prefixErr
 			}
-			_ = s.deliverResponse(client, upstreamBR, attempt, prefix)
-			return nil, true
+			return attempt, prefix, false, nil
 		}
 		if _, writeErr := client.Write(raw); writeErr != nil {
-			return nil, true
+			return nil, bodyPrefix{}, false, writeErr
 		}
 	}
 }
@@ -1294,24 +1028,7 @@ func requireChunkCRLFTo(dst io.Writer, src *bufio.Reader) error {
 }
 
 // relayUpgrade forwards a 101 response and then relays both directions raw.
-// The upgraded connection is an opaque tunnel under the same idle/hard deadline
-// regime as CONNECT (§7.1, §12.3).
-// relayPlainUpgrade marks the session opaque before handing a plain 101
-// connection to the upgrade relay (§12.2): once the tunnel starts, a rotate
-// arriving later counts the session skipped and never interrupts it.
-func (s *Server) relayPlainUpgrade(
-	client net.Conn,
-	clientBR *bufio.Reader,
-	upstream net.Conn,
-	upstreamBR *bufio.Reader,
-	attempt *plainAttempt,
-	handle *sessionHandle,
-) {
-	if handle != nil {
-		handle.markOpaque()
-	}
-	s.relayUpgrade(client, clientBR, upstream, upstreamBR, attempt)
-}
+// The upgraded connection is an opaque tunnel under idle deadlines (§7.1, §12.3).
 
 func (s *Server) relayUpgrade(
 	client net.Conn,
@@ -1320,12 +1037,9 @@ func (s *Server) relayUpgrade(
 	upstreamBR *bufio.Reader,
 	attempt *plainAttempt,
 ) {
-	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
+	meter := newIdleMeter(s.idleTimeoutDuration())
 	attachMeter(client, meter)
 	attachMeter(upstream, meter)
-	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
-		meter.setHard(time.Now().Add(maxAge))
-	}
 	if _, err := client.Write(attempt.rawHead); err != nil {
 		_ = upstream.Close()
 		return
@@ -1377,7 +1091,13 @@ func unwrapDeadlineConn(conn net.Conn) *deadlineConn {
 }
 
 func (s *Server) clientKeepAlive(requestHead, responseHead *Head, version string) bool {
+	if requestHead == nil {
+		return false
+	}
 	if headHasToken(requestHead.Fields, "Connection", "close") {
+		return false
+	}
+	if responseHead == nil {
 		return false
 	}
 	if headHasToken(responseHead.Fields, "Connection", "close") {
@@ -1401,10 +1121,6 @@ func headHasToken(fields []HeaderField, name, token string) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) logTransportError(hostport string) {
-	s.logf("event=rotation_transport_error class=transport host=%s\n", logHost(hostport))
 }
 
 // isFramingProtocolError reports a malformed peer head or body framing
@@ -1457,6 +1173,16 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+func isClientBodyReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return isTimeoutError(err)
+}
+
 // idleMeter owns the absolute deadlines shared by every connection of one
 // session or tunnel. Activity in either direction re-arms all attached
 // connections, so idle_timeout means "no bytes in either direction". The hard
@@ -1502,14 +1228,6 @@ func (m *idleMeter) touch() {
 	m.mu.Unlock()
 }
 
-// setHard installs the absolute tunnel cap; the zero time removes it.
-func (m *idleMeter) setHard(deadline time.Time) {
-	m.mu.Lock()
-	m.hard = deadline
-	m.armLocked()
-	m.mu.Unlock()
-}
-
 func (m *idleMeter) armLocked() {
 	deadline := time.Time{}
 	if m.idle > 0 {
@@ -1550,10 +1268,10 @@ func (c *deadlineConn) Read(p []byte) (int, error) {
 }
 
 func (c *deadlineConn) Write(p []byte) (int, error) {
+	// Re-arm before writing so a timeout/error response can still be sent after
+	// an idle read deadline fired. Writes are activity for idle_timeout.
+	c.meter.touch()
 	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.meter.touch()
-	}
 	return n, err
 }
 
@@ -1574,15 +1292,6 @@ func (c *deadlineConn) disarmHead() {
 	c.headDeadline = time.Time{}
 	c.mu.Unlock()
 	c.meter.touch()
-}
-
-// freshWriteDeadline gives a final error response a write budget even when a
-// read timeout already pushed the shared deadline into the past.
-func (c *deadlineConn) freshWriteDeadline(timeout time.Duration) {
-	if timeout <= 0 {
-		return
-	}
-	_ = c.SetWriteDeadline(time.Now().Add(timeout))
 }
 
 func (c *deadlineConn) applyHeadDeadline() {
@@ -1621,6 +1330,10 @@ func rearmIdle(conn net.Conn) {
 	}
 }
 
+func rearmIdleErr(conn net.Conn) {
+	rearmIdle(conn)
+}
+
 // handleConnect is the opaque CONNECT path (§4.2, §9.5): honest upstream 200,
 // then the bidirectional relay with the pre-first-server-byte retry window.
 func (s *Server) handleConnect(
@@ -1628,37 +1341,54 @@ func (s *Server) handleConnect(
 	client net.Conn,
 	clientBR *bufio.Reader,
 	head *Head,
-	method, target string,
-	slotPtr **Slot,
-	handle *sessionHandle,
+	target string,
 ) {
-	_, hostport, err := requestDestination(head, method, target)
+	_, key, hostport, err := requestHostPort(target, true)
 	if err != nil {
-		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "CONNECT requires host:port\n")
+		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed CONNECT target\n")
 		return
 	}
-	if !s.ensureSlot(ctx, client, slotPtr) {
+	hit := s.engine.StartHit(key)
+	var (
+		slot       *Slot
+		upstream   net.Conn
+		upstreamBR *bufio.Reader
+		lastErr    error
+	)
+	for range maxAttempts {
+		slot, err = hit.NextSlot()
+		if err != nil {
+			lastErr = err
+			break
+		}
+		upstream, upstreamBR, err = s.openTunnel(ctx, slot, hostport)
+		if err == nil {
+			break
+		}
+		lastErr = err
+		hit.Report(slot, AttemptConnectFailed)
+		upstream, upstreamBR = nil, nil
+	}
+	if err != nil {
+		if s.engine != nil {
+			s.engine.counters.HitsFailed.Add(1)
+		}
+		if errors.Is(lastErr, ErrPoolEmpty) {
+			s.writeStatus(client, http.StatusServiceUnavailable, "Service Unavailable",
+				[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, "rotation pool is empty\n")
+			return
+		}
+		s.writeStatus(client, http.StatusServiceUnavailable, "Service Unavailable",
+			[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, "upstream connection failed\n")
 		return
 	}
-	upstream, upstreamBR, tunnelErr := s.openTunnel(ctx, *slotPtr, hostport)
-	if tunnelErr != nil {
-		s.logTransportError(hostport)
-		s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream tunnel failed\n")
-		return
-	}
-	if _, writeErr := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); writeErr != nil {
-		// No relay was started, so this goroutine is the only reader the
-		// borrowed reader ever had: it goes back to the free list.
+	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		_ = upstream.Close()
 		releaseUpstreamReader(upstreamBR)
 		return
 	}
-	// The opaque tunnel runs to session end: mark before the relay so a rotate
-	// arriving while it is open only counts it skipped (§12.2).
-	if handle != nil {
-		handle.markOpaque()
-	}
-	s.relayTunnel(ctx, client, clientBR, upstream, upstreamBR, slotPtr, hostport)
+	s.relayTunnel(ctx, client, clientBR, upstream, upstreamBR, &slot, hostport, hit)
+	_ = head
 }
 
 // tunnelState shares the commit flag and retained client bytes between the two
@@ -1668,19 +1398,53 @@ type tunnelState struct {
 	committed bool
 	retained  []byte
 	limit     int
+	overflow  bool
+	sawWrite  bool
+	writeCh   chan struct{}
+}
+
+func (t *tunnelState) writeSeenC() <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sawWrite {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if t.writeCh == nil {
+		t.writeCh = make(chan struct{})
+	}
+	return t.writeCh
 }
 
 func (t *tunnelState) retain(p []byte) {
+	if len(p) == 0 {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.sawWrite {
+		t.sawWrite = true
+		if t.writeCh != nil {
+			close(t.writeCh)
+			t.writeCh = nil
+		}
+	}
 	if t.committed {
 		return
 	}
 	remaining := t.limit - len(t.retained)
 	if remaining <= 0 {
+		t.overflow = true
+		t.retained = nil
 		return
 	}
-	t.retained = append(t.retained, p[:min(remaining, len(p))]...)
+	if len(p) > remaining {
+		t.overflow = true
+		t.retained = nil
+		return
+	}
+	t.retained = append(t.retained, p...)
 }
 
 func (t *tunnelState) markCommitted() {
@@ -1702,6 +1466,18 @@ func (t *tunnelState) retainedBytes() []byte {
 	return append([]byte(nil), t.retained...)
 }
 
+func (t *tunnelState) canRetry() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.committed && !t.overflow && len(t.retained) > 0 && len(t.retained) <= t.limit
+}
+
+func (t *tunnelState) clientSentAnything() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sawWrite || len(t.retained) > 0 || t.overflow
+}
+
 type tunnelResult struct {
 	fromClient bool
 	err        error
@@ -1712,17 +1488,19 @@ type tunnelResult struct {
 // and forwarded under one lock, so a replay on a fresh tunnel can never
 // interleave with a concurrent forward (§9.5).
 type tunnelRelay struct {
-	mu             sync.Mutex
-	cond           *sync.Cond
-	upstream       net.Conn
-	closed         bool
-	state          *tunnelState
-	writesInFlight int
-	generation     uint64
+	mu               sync.Mutex
+	cond             *sync.Cond
+	upstream         net.Conn
+	closed           bool
+	state            *tunnelState
+	writesInFlight   int
+	generation       uint64
+	firstByteTimeout time.Duration
+	firstByteArmed   bool
 }
 
-func newTunnelRelay(upstream net.Conn, state *tunnelState) *tunnelRelay {
-	relay := &tunnelRelay{upstream: upstream, state: state}
+func newTunnelRelay(upstream net.Conn, state *tunnelState, firstByteTimeout time.Duration) *tunnelRelay {
+	relay := &tunnelRelay{upstream: upstream, state: state, firstByteTimeout: firstByteTimeout}
 	relay.cond = sync.NewCond(&relay.mu)
 	return relay
 }
@@ -1732,35 +1510,74 @@ func newTunnelRelay(upstream net.Conn, state *tunnelState) *tunnelRelay {
 // replayed, at worst once more than the origin saw (§9.5 allows the duplicate).
 // A write caught by a tunnel rewrite is reported as success: reattach replays
 // the retained chunk on the fresh tunnel.
+//
+//nolint:cyclop,gocognit // bounded tunnel write/retry coordination
 func (r *tunnelRelay) write(p []byte) error {
-	r.mu.Lock()
-	for r.upstream == nil && !r.closed {
-		r.cond.Wait()
-	}
-	dst := r.upstream
-	closed := r.closed
-	generation := r.generation
-	if closed || dst == nil {
+	for {
+		r.mu.Lock()
+		for r.upstream == nil && !r.closed {
+			r.cond.Wait()
+		}
+		dst := r.upstream
+		closed := r.closed
+		generation := r.generation
+		arm := !r.firstByteArmed && r.firstByteTimeout > 0 && len(p) > 0 && dst != nil
+		if arm {
+			r.firstByteArmed = true
+		}
+		if closed || dst == nil {
+			r.mu.Unlock()
+			return errTunnelClosed
+		}
+		r.writesInFlight++
 		r.mu.Unlock()
-		return errTunnelClosed
-	}
-	r.writesInFlight++
-	r.mu.Unlock()
 
-	r.state.retain(p)
-	_, err := dst.Write(p)
+		r.state.retain(p)
+		_, err := dst.Write(p)
+		if arm {
+			armHeadRead(dst, r.firstByteTimeout)
+		}
 
-	r.mu.Lock()
-	r.writesInFlight--
-	if r.writesInFlight == 0 {
-		r.cond.Broadcast()
+		r.mu.Lock()
+		r.writesInFlight--
+		if r.writesInFlight == 0 {
+			r.cond.Broadcast()
+		}
+		superseded := generation != r.generation
+		retryable := !r.closed && r.state.canRetry()
+		if err != nil && !superseded && retryable {
+			if r.upstream == dst {
+				r.upstream = nil
+				r.cond.Broadcast()
+			}
+		}
+		r.mu.Unlock()
+
+		if err == nil {
+			return nil
+		}
+		if superseded {
+			continue
+		}
+		if !retryable {
+			return err
+		}
+		r.mu.Lock()
+		for !r.closed && r.state.canRetry() && r.upstream == nil {
+			r.cond.Wait()
+		}
+		closed = r.closed
+		hasUpstream := r.upstream != nil
+		canRetryNow := r.state.canRetry()
+		committed := r.state.isCommitted()
+		r.mu.Unlock()
+		if committed || closed || !canRetryNow || !hasUpstream {
+			return nil
+		}
+		if len(r.state.retainedBytes()) > 0 {
+			return nil
+		}
 	}
-	superseded := generation != r.generation
-	r.mu.Unlock()
-	if err != nil && superseded {
-		return nil
-	}
-	return err
 }
 
 // detach removes the current upstream and returns it to the caller for closing.
@@ -1789,11 +1606,20 @@ func (r *tunnelRelay) reattach(conn net.Conn) error {
 	}
 	replay := r.state.retainedBytes()
 	r.upstream = conn
+	r.firstByteArmed = false
 	r.cond.Broadcast()
 	if len(replay) == 0 {
 		return nil
 	}
 	_, err := conn.Write(replay)
+	if err == nil && r.firstByteTimeout > 0 {
+		armHeadRead(conn, r.firstByteTimeout)
+		r.firstByteArmed = true
+	}
+	if err != nil {
+		r.upstream = nil
+		r.cond.Broadcast()
+	}
 	return err
 }
 
@@ -1808,9 +1634,68 @@ func (r *tunnelRelay) close() {
 	r.cond.Broadcast()
 }
 
-// relayTunnel relays bytes both ways and, while the upstream has not sent a
-// single byte, reopens the tunnel and replays the retained client bytes on a
-// transport error (§9.5). The client pump survives rewrites of the relay.
+func (s *Server) waitForClientBytesOrClose(
+	clientDone <-chan tunnelResult,
+	state *tunnelState,
+	relay *tunnelRelay,
+	upConn net.Conn,
+	upBR *bufio.Reader,
+) bool {
+	waitCh := state.writeSeenC()
+	select {
+	case <-clientDone:
+		relay.detach()
+		_ = upConn.Close()
+		releaseUpstreamReader(upBR)
+		return false
+	case <-waitCh:
+		relay.detach()
+		_ = upConn.Close()
+		releaseUpstreamReader(upBR)
+		return true
+	}
+}
+
+func (s *Server) nextTunnelAttempt(
+	ctx context.Context,
+	hit *Hit,
+	hostport string,
+	attemptsUsed *int,
+) (*Slot, net.Conn, *bufio.Reader, bool) {
+	var lastErr error
+	for *attemptsUsed < maxAttempts {
+		*attemptsUsed++
+		nextSlot, err := hit.NextSlot()
+		if err != nil {
+			if s.engine != nil {
+				s.engine.counters.HitsFailed.Add(1)
+			}
+			return nil, nil, nil, false
+		}
+		nextConn, nextBR, err := s.openTunnel(ctx, nextSlot, hostport)
+		if err == nil {
+			return nextSlot, nextConn, nextBR, true
+		}
+		lastErr = err
+		if hit != nil {
+			hit.Report(nextSlot, AttemptConnectFailed)
+		}
+		if nextConn != nil {
+			_ = nextConn.Close()
+		}
+		releaseUpstreamReader(nextBR)
+	}
+	if lastErr != nil && s.engine != nil {
+		s.engine.counters.HitsFailed.Add(1)
+	}
+	return nil, nil, nil, false
+}
+
+// relayTunnel relays bytes both ways after a CONNECT 200 response.
+// First-flight retry is bounded to pre-first-upstream-byte and only when
+// client payload was retained (<=8 KiB) and another slot can be tried.
+//
+//nolint:gocognit,gocyclo,cyclop,nestif // retry state machine
 func (s *Server) relayTunnel(
 	ctx context.Context,
 	client net.Conn,
@@ -1819,128 +1704,167 @@ func (s *Server) relayTunnel(
 	upstreamBR *bufio.Reader,
 	slotPtr **Slot,
 	hostport string,
+	hit *Hit,
 ) {
-	state := &tunnelState{limit: clampBytes(s.cfg.OpaqueRetryBuffer.Bytes)}
-	relay := newTunnelRelay(upstream, state)
+	state := &tunnelState{limit: firstFlightBytes}
+	relay := newTunnelRelay(upstream, state, s.engineFirstByteTimeout())
 	defer relay.close()
 
-	relayStart := time.Now()
-	meter := newIdleMeter(s.cfg.IdleTimeout.Duration)
-	attachMeter(client, meter)
-	attachMeter(upstream, meter)
-	if maxAge := s.cfg.MaxSessionAge.Duration; maxAge > 0 {
-		meter.setHard(relayStart.Add(maxAge))
+	var upstreamMu sync.Mutex
+	currentUpstream := upstream
+	currentBR := upstreamBR
+	currentSlot := *slotPtr
+	attemptsUsed := 1
+	setCurrent := func(c net.Conn, br *bufio.Reader, sl *Slot) {
+		upstreamMu.Lock()
+		currentUpstream = c
+		currentBR = br
+		currentSlot = sl
+		upstreamMu.Unlock()
 	}
-	retryDeadline := s.clock.Now().Add(s.cfg.RetryDeadline.Duration)
-	retries := 0
+	getCurrent := func() (net.Conn, *bufio.Reader, *Slot) {
+		upstreamMu.Lock()
+		defer upstreamMu.Unlock()
+		return currentUpstream, currentBR, currentSlot
+	}
+
 	clientDone := make(chan tunnelResult, 1)
-	clientRunning := true
 	go func() {
 		clientDone <- pumpClientToRelay(clientBR, relay)
 		close(clientDone)
 	}()
 
-	for {
-		upstreamDone := make(chan tunnelResult, 1)
-		go func() {
-			upstreamDone <- pumpUpstreamToClient(upstreamBR, client, state)
-			close(upstreamDone)
-		}()
-
-		var first tunnelResult
-		select {
-		case first = <-upstreamDone:
-		case first = <-clientDone:
-			clientRunning = false
-		}
-		if old := relay.detach(); old != nil {
-			_ = old.Close()
-		}
-		// A result from the upstream pump proves that pump returned; the reader
-		// goes back to the free list here, once, so every exit below is covered:
-		// the committed short-circuit, the retry gate (budget or deadline), a
-		// failed rotation, a failed retry dial and a failed reattach. Nothing
-		// below dereferences upstreamBR before it is reassigned to freshBR, and
-		// the client arm releases nothing because its pump may still be running.
-		releaseSupersededReader(first, upstreamBR)
-		if first.fromClient || state.isCommitted() {
-			return
-		}
-		if !s.tunnelRetryAllowed(first, state, retries, retryDeadline) {
-			return
-		}
-
-		s.logf("event=rotation_tunnel_retry host=%s attempt=%d\n", logHost(hostport), retries+2)
-		retries++
-		s.engine.counters.Retries.Add(1)
-		opened, ok, openErr := s.rotateSlot(ctx, client, slotPtr, "", hostport)
-		if !ok {
-			return
-		}
-		if openErr != nil {
-			s.logTransportError(hostport)
-			return
-		}
-		var fresh net.Conn
-		var freshBR *bufio.Reader
-		if opened != nil {
-			fresh, freshBR = opened.conn, opened.br
-		} else {
-			var dialErr error
-			fresh, freshBR, dialErr = s.openTunnel(ctx, *slotPtr, hostport)
-			if dialErr != nil {
-				s.logTransportError(hostport)
+	upstreamDone := make(chan bool, 1) // true = close client session now
+	go func() {
+		closeSession := true
+		defer func() { upstreamDone <- closeSession }()
+		for {
+			upConn, upBR, upSlot := getCurrent()
+			res := pumpUpstreamToClient(upConn, upBR, client, state, hit, upSlot, s.engineFirstByteTimeout())
+			if res.err == nil || state.isCommitted() {
 				return
 			}
+			// Upstream closed/failed before first upstream byte.
+			if !state.clientSentAnything() {
+				if !s.waitForClientBytesOrClose(clientDone, state, relay, upConn, upBR) {
+					closeSession = false
+					return
+				}
+				if hit != nil && upSlot != nil {
+					result := AttemptZeroByte
+					if res.timeout {
+						result = AttemptTimeout
+					}
+					hit.Report(upSlot, result)
+				}
+				if !state.canRetry() || len(state.retainedBytes()) == 0 {
+					if s.engine != nil {
+						s.engine.counters.HitsFailed.Add(1)
+					}
+					return
+				}
+				nextSlot, nextConn, nextBR, ok := s.nextTunnelAttempt(ctx, hit, hostport, &attemptsUsed)
+				if !ok {
+					return
+				}
+				if err := relay.reattach(nextConn); err != nil {
+					_ = nextConn.Close()
+					releaseUpstreamReader(nextBR)
+					if s.engine != nil {
+						s.engine.counters.HitsFailed.Add(1)
+					}
+					return
+				}
+				setCurrent(nextConn, nextBR, nextSlot)
+				if slotPtr != nil {
+					*slotPtr = nextSlot
+				}
+				continue
+			}
+			if !state.canRetry() || len(state.retainedBytes()) == 0 {
+				if hit != nil && upSlot != nil && !state.isCommitted() {
+					result := AttemptZeroByte
+					if res.timeout {
+						result = AttemptTimeout
+					}
+					hit.Report(upSlot, result)
+				}
+				if s.engine != nil {
+					s.engine.counters.HitsFailed.Add(1)
+				}
+				return
+			}
+			relay.detach()
+			_ = upConn.Close()
+			releaseUpstreamReader(upBR)
+			if hit != nil && upSlot != nil {
+				result := AttemptZeroByte
+				if res.timeout {
+					result = AttemptTimeout
+				}
+				hit.Report(upSlot, result)
+			}
+			nextSlot, nextConn, nextBR, ok := s.nextTunnelAttempt(ctx, hit, hostport, &attemptsUsed)
+			if !ok {
+				return
+			}
+			if err := relay.reattach(nextConn); err != nil {
+				_ = nextConn.Close()
+				releaseUpstreamReader(nextBR)
+				if s.engine != nil {
+					s.engine.counters.HitsFailed.Add(1)
+				}
+				return
+			}
+			setCurrent(nextConn, nextBR, nextSlot)
+			if slotPtr != nil {
+				*slotPtr = nextSlot
+			}
 		}
-		attachMeter(fresh, meter)
-		if reattachErr := relay.reattach(fresh); reattachErr != nil {
-			// The fresh tunnel never got an upstream pump, so its reader is
-			// dead here and goes back to the free list.
-			_ = fresh.Close()
-			releaseUpstreamReader(freshBR)
-			return
+	}()
+
+	select {
+	case closeSession := <-upstreamDone:
+		if closeSession {
+			relay.close()
+			_ = client.Close()
 		}
-		// The superseded reader was already released above, on the arm that
-		// proved its pump returned; the fresh tunnel owns freshBR from here.
-		upstreamBR = freshBR
-		if !clientRunning {
-			clientDone = make(chan tunnelResult, 1)
-			go func() {
-				clientDone <- pumpClientToRelay(clientBR, relay)
-				close(clientDone)
-			}()
-			clientRunning = true
+		// closeSession==false: clientDone already finished (idle timeout/close);
+		// leave client/relay lifecycle to the deferred cleanup.
+	case <-clientDone:
+		relay.close()
+		upConn, _, _ := getCurrent()
+		if upConn != nil {
+			_ = upConn.Close()
 		}
+		<-upstreamDone
 	}
 }
 
-// releaseSupersededReader returns the reader of an upstream pump that has
-// provably returned to the free list. Only the upstream arm carries that proof:
-// the pump goroutine sends pumpUpstreamToClient's own return value, and
-// pumpClientToRelay has exactly two returns, both with fromClient=true, so a
-// fromClient=false result can only be that send. On the client arm the upstream
-// pump may still be reading, so that arm releases nothing.
-func releaseSupersededReader(first tunnelResult, reader *bufio.Reader) {
-	if !first.fromClient {
-		releaseUpstreamReader(reader)
+func releaseUpstreamReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	select {
+	case proxyUpstreamReaders <- br:
+	default:
 	}
 }
 
-func (s *Server) tunnelRetryAllowed(
-	first tunnelResult,
-	state *tunnelState,
-	retries int,
-	deadline time.Time,
-) bool {
-	return !first.timeout &&
-		len(state.retainedBytes()) > 0 &&
-		retries < s.cfg.MaxRetries &&
-		s.clock.Now().Before(deadline)
+func upstreamReader(conn net.Conn) *bufio.Reader {
+	select {
+	case br := <-proxyUpstreamReaders:
+		br.Reset(conn)
+		return br
+	default:
+		return bufio.NewReaderSize(conn, proxyReadBuffer)
+	}
 }
 
-// pumpClientToRelay is the single client reader for the tunnel's lifetime: it
-// stops only when the relay is closed or the client side fails.
+func basicAuth(user, pass string) string {
+	return base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+}
+
 func pumpClientToRelay(src *bufio.Reader, relay *tunnelRelay) tunnelResult {
 	buf := make([]byte, proxyReadBuffer)
 	for {
@@ -1956,12 +1880,31 @@ func pumpClientToRelay(src *bufio.Reader, relay *tunnelRelay) tunnelResult {
 	}
 }
 
-func pumpUpstreamToClient(src *bufio.Reader, dst net.Conn, state *tunnelState) tunnelResult {
+func pumpUpstreamToClient(
+	srcConn net.Conn,
+	src *bufio.Reader,
+	dst net.Conn,
+	state *tunnelState,
+	hit *Hit,
+	slot *Slot,
+	firstByteTimeout time.Duration,
+) tunnelResult {
 	buf := make([]byte, proxyReadBuffer)
+	first := true
 	for {
+		if first && firstByteTimeout > 0 && state.clientSentAnything() {
+			armHeadRead(srcConn, firstByteTimeout)
+		}
 		n, err := src.Read(buf)
 		if n > 0 {
-			state.markCommitted()
+			if first {
+				state.markCommitted()
+				if hit != nil && slot != nil {
+					hit.Report(slot, AttemptDelivered)
+				}
+				rearmIdle(srcConn)
+				first = false
+			}
 			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
 				return tunnelResult{err: writeErr, timeout: isTimeoutError(writeErr)}
 			}

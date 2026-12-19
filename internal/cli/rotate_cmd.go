@@ -9,8 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +26,6 @@ const (
 	rotateDialTimeout   = 2 * time.Second
 	rotateCallTimeout   = 4 * time.Second
 	rotateReplyLimit    = 1 << 20
-	rotateControlRotate = "rotate"
 	rotateControlStatus = "status"
 )
 
@@ -49,9 +46,7 @@ func newRotateCommand(cfgPath *string) *cobra.Command {
 	// anywhere in the rotate subtree is a usage failure (exit 2).
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageWrap(err) })
 	cmd.AddCommand(
-		newRotateNowCommand(cfgPath),
 		newRotateStatusCommand(cfgPath),
-		newRotatePoliciesCommand(cfgPath),
 	)
 	return cmd
 }
@@ -94,39 +89,6 @@ func rotateNoArgs(cmd *cobra.Command, args []string) error {
 
 // newRotateNowCommand asks the daemon to bump the rotation epoch and prints
 // the immediate accounting. It never waits for a session to move.
-func newRotateNowCommand(cfgPath *string) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "now",
-		Short: "Mark every session for rotation at its next boundary (returns immediately)",
-		Args:  rotateNoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := resolveCommand(*cfgPath)
-			if err != nil {
-				return usageWrap(err)
-			}
-			color, err := commandColor(cmd, cmd.OutOrStdout())
-			if err != nil {
-				return usageWrap(err)
-			}
-			var reply struct {
-				Marked  int    `json:"marked"`
-				Skipped int    `json:"skipped"`
-				Epoch   uint64 `json:"epoch"`
-			}
-			if err := controlCall(res.Config, rotateControlRotate, &reply); err != nil {
-				return err
-			}
-			outln(cmd.OutOrStdout(), ui.Chip("rotate:", fmt.Sprintf(
-				"marked %d, skipped %d, epoch %d", reply.Marked, reply.Skipped, reply.Epoch), color))
-			return nil
-		},
-	}
-	attachColorFlags(cmd)
-	return cmd
-}
-
-// newRotateStatusCommand prints the rotation status: offline from config +
-// return-state.json by default, or the live object with --live.
 func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	var (
 		live    bool
@@ -171,70 +133,51 @@ func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	return cmd
 }
 
-// offlineStatus is the documented offline JSON shape: the persisted state
-// file contents plus the paths, never live process data.
-type offlineStatus struct {
-	Mode      string `json:"mode"`
-	Daemon    bool   `json:"daemon"`
-	StateFile string `json:"state_file"`
-	State     any    `json:"state"`
-}
-
 // runRotateStatusOffline reads config + return-state.json. It never opens the
 // control socket: the command works with the daemon down.
 func runRotateStatusOffline(w io.Writer, res *config.Resolved, jsonOut, color bool) error {
-	statePath := rotate.ControlTokenPath(res.Config.DataDir)
-	_ = statePath
-	statePath = filepath.Join(rotate.StateDir(res.Config.DataDir), "return-state.json")
-	disk, err := rotate.Load(statePath)
-	if err != nil {
-		return err
-	}
+	socket := rotate.ControlSocketPath(res.Config.DataDir)
+	token := rotate.ControlTokenPath(res.Config.DataDir)
 	if jsonOut {
-		payload := offlineStatus{Mode: "offline", Daemon: false, StateFile: statePath, State: disk}
-		raw, marshalErr := json.Marshal(payload)
-		if marshalErr != nil {
-			return marshalErr
+		payload := map[string]any{"mode": "offline", "daemon": false, "socket": socket, "token": token}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
 		}
 		_, _ = fmt.Fprintln(w, string(raw))
 		return nil
 	}
 	outln(w, ui.Header("🔄 rotation status (offline — daemon not running)", color))
-	_, _ = fmt.Fprintln(w, ui.Chip("state:", statePath, color))
-	if len(disk.Nodes) == 0 && len(disk.Gates) == 0 {
-		outln(w, "no persisted cooling deadlines")
-		return nil
-	}
-	for _, node := range disk.Nodes {
-		_, _ = fmt.Fprintf(w, "%s cooling until %s (%s)\n",
-			node.Key, node.DueAt.Format(time.RFC3339), node.Policy)
-	}
-	for _, gate := range disk.Gates {
-		_, _ = fmt.Fprintf(w, "%s/%s gate until %s\n",
-			gate.Scope, gate.Gate, gate.DueAt.Format(time.RFC3339))
-	}
+	_, _ = fmt.Fprintln(w, ui.Chip("socket:", socket, color))
+	_, _ = fmt.Fprintln(w, ui.Chip("token:", token, color))
 	return nil
 }
 
 // liveStatus is the human-render subset of the control status object.
 type liveStatus struct {
 	Readiness string `json:"readiness"`
-	Listener  struct {
-		Enabled bool   `json:"enabled"`
-		Address string `json:"address"`
-	} `json:"listener"`
-	Pool struct {
-		Available int `json:"available"`
-		InUse     int `json:"in_use"`
-		Cooling   int `json:"cooling"`
-		Removed   int `json:"removed"`
-	} `json:"pool"`
-	Sessions struct {
-		Active int `json:"active"`
-		Opaque int `json:"opaque"`
-	} `json:"sessions"`
-	Slots         []rotate.LiveSlot `json:"slots"`
-	RotationEpoch uint64            `json:"rotation_epoch"`
+	Listener  string `json:"listener"`
+	StartedAt string `json:"started_at"`
+	Slots     []struct {
+		Index       int    `json:"index"`
+		Tag         string `json:"tag"`
+		Country     string `json:"country"`
+		City        string `json:"city"`
+		Pinned      bool   `json:"pinned"`
+		Hits        uint64 `json:"hits"`
+		Failures    uint64 `json:"failures"`
+		Repins      uint64 `json:"repins"`
+		LastFailure string `json:"last_failure"`
+	} `json:"slots"`
+	Counters struct {
+		Hits            uint64 `json:"hits"`
+		Retries         uint64 `json:"retries"`
+		HitsFailed      uint64 `json:"hits_failed"`
+		PinsApplied     uint64 `json:"pins_applied"`
+		PinFailures     uint64 `json:"pin_failures"`
+		PoolEmpty       uint64 `json:"pool_empty"`
+		UDPAssociations uint64 `json:"udp_associations"`
+	} `json:"counters"`
 }
 
 // printLiveStatus renders the live object for a terminal; --json prints the
@@ -246,98 +189,18 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	}
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
-	_, _ = fmt.Fprintln(w, ui.Chip("listener:", fmt.Sprintf("enabled=%t address=%s",
-		status.Listener.Enabled, status.Listener.Address), color))
-	_, _ = fmt.Fprintln(w, ui.Chip("pool:", fmt.Sprintf(
-		"available=%d in_use=%d cooling=%d removed=%d",
-		status.Pool.Available, status.Pool.InUse, status.Pool.Cooling, status.Pool.Removed), color))
-	_, _ = fmt.Fprintln(w, ui.Chip("sessions:", fmt.Sprintf(
-		"active=%d opaque=%d", status.Sessions.Active, status.Sessions.Opaque), color))
-	_, _ = fmt.Fprintln(w, ui.Chip("epoch:", strconv.FormatUint(status.RotationEpoch, 10), color))
+	_, _ = fmt.Fprintln(w, ui.Chip("listener:", status.Listener, color))
+	_, _ = fmt.Fprintln(w, ui.Chip("hits:", strconv.FormatUint(status.Counters.Hits, 10), color))
 	for _, slot := range status.Slots {
-		_, _ = fmt.Fprintf(w, "slot %d -> %s\n", slot.Index, slot.Tag)
+		_, _ = fmt.Fprintf(w, "slot %d -> %s pinned=%t hits=%d failures=%d repins=%d\n",
+			slot.Index, slot.Tag, slot.Pinned, slot.Hits, slot.Failures, slot.Repins)
 	}
 	return nil
-}
-
-// policyRow is one line of `rotate policies`.
-type policyRow struct {
-	Name       string
-	Kind       string
-	Referenced []string
 }
 
 // newRotatePoliciesCommand lists the compiled return policies and their
 // references from the same config/compiler path the daemon uses, without
 // starting a listener.
-func newRotatePoliciesCommand(cfgPath *string) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "policies",
-		Short: "List compiled return policies, kinds and the pool/trigger references",
-		Args:  rotateNoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := resolveCommand(*cfgPath)
-			if err != nil {
-				return usageWrap(err)
-			}
-			rows, err := compilePolicies(res.Config)
-			if err != nil {
-				return usageWrap(err)
-			}
-			out := cmd.OutOrStdout()
-			_, _ = fmt.Fprintf(out, "%-24s %-10s %s\n", "policy", "kind", "referenced by")
-			for _, row := range rows {
-				references := strings.Join(row.Referenced, ",")
-				if references == "" {
-					references = "-"
-				}
-				_, _ = fmt.Fprintf(out, "%-24s %-10s %s\n", row.Name, row.Kind, references)
-			}
-			return nil
-		},
-	}
-	return cmd
-}
-
-// compilePolicies validates the policy set through BuildPlan and returns the
-// config-level names, kinds and references.
-func compilePolicies(cfg *config.Config) ([]policyRow, error) {
-	triggerReturns := make(map[string]string)
-	for _, trigger := range cfg.Rotate.Triggers {
-		if trigger.Return != "" {
-			triggerReturns[trigger.Name] = trigger.Return
-		}
-	}
-	if _, err := rotate.BuildPlan(
-		cfg.Rotate.ReturnPolicies, cfg.Rotate.Pool.Return, triggerReturns, policyRandom{},
-	); err != nil {
-		return nil, err
-	}
-	rows := make([]policyRow, 0, len(cfg.Rotate.ReturnPolicies))
-	for _, policy := range cfg.Rotate.ReturnPolicies {
-		row := policyRow{Name: policy.Name, Kind: policy.Kind}
-		if cfg.Rotate.Pool.Return == policy.Name {
-			row.Referenced = append(row.Referenced, "pool")
-		}
-		for _, trigger := range cfg.Rotate.Triggers {
-			if trigger.Return == policy.Name {
-				row.Referenced = append(row.Referenced, "trigger:"+trigger.Name)
-			}
-		}
-		rows = append(rows, row)
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	return rows, nil
-}
-
-// policyRandom is a deterministic Random for the compile-only path: the
-// planner consumes jitter lazily at plan time, never during compilation.
-type policyRandom struct{}
-
-func (policyRandom) Float64() float64 { return 0.5 }
-
-// controlCall performs one control round trip: read the token, connect the
-// Unix socket, send the verb, decode the reply. Errors never include the token.
 func controlCall(cfg *config.Config, verb string, out any) error {
 	socket := rotate.ControlSocketPath(cfg.DataDir)
 	tokenPath := rotate.ControlTokenPath(cfg.DataDir)

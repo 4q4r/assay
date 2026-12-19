@@ -44,10 +44,10 @@ func rotateShortDir(t *testing.T) string {
 
 // rotateWriteConfig writes the minimal config with an explicit data_dir and
 // returns its path; rotate control paths default under the data dir.
-func rotateWriteConfig(t *testing.T, dir, extra string) string {
+func rotateWriteConfig(t *testing.T, dir, _ string) string {
 	t.Helper()
 	cfgPath := filepath.Join(dir, "config.toml")
-	body := fmt.Sprintf("data_dir = %q\n%s", dir, extra)
+	body := fmt.Sprintf("data_dir = %q\n", dir)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o600))
 	return cfgPath
 }
@@ -145,36 +145,13 @@ func runRotate(t *testing.T, cfgPath string, args ...string) (string, error) {
 	return buf.String(), err
 }
 
-// rotateStatusReply is the fake live status object: the documented snake_case
-// shape with one binding and a non-zero request counter.
+// rotateStatusReply is the fake live status object for T4a status-only control.
 func rotateStatusReply() string {
-	return `{"readiness":"ready",` +
-		`"listener":{"enabled":true,"address":"127.0.0.1:8080"},` +
-		`"pool":{"available":2,"in_use":1,"cooling":0,"removed":0},` +
-		`"sessions":{"active":1,"opaque":0},` +
-		`"slots":[{"index":0,"tag":"de-01","key":"de-01|vless|a.example.com:443"}],` +
-		`"rotation_epoch":4,"gates":[],"next_return":null,` +
-		`"policies":["cool30"],"counters":{"requests":3}}`
+	return `{"readiness":"ready","listener":"127.0.0.1:8080","started_at":"2026-01-02T03:04:05Z",` +
+		`"slots":[{"index":0,"tag":"de-01","country":"DE","city":"Berlin","pinned":true,"hits":3,"failures":1,"repins":1,"last_failure":"2026-01-02T03:04:05Z"}],` +
+		`"counters":{"hits":3,"retries":1,"hits_failed":0,"pins_applied":1,"pin_failures":0,"pool_empty":0,"udp_associations":0}}`
 }
 
-// TestRotateNowCommand pins `rotate now`: one control round trip, the printed
-// accounting, and the rotate verb the daemon receives.
-func TestRotateNowCommand(t *testing.T) {
-	dir := rotateShortDir(t)
-	cfgPath := rotateWriteConfig(t, dir, "")
-	fake := newRotateFakeControl(t, dir, map[string]string{
-		"rotate": `{"marked":2,"skipped":1,"epoch":7}`,
-	})
-
-	out, err := runRotate(t, cfgPath, "now")
-	require.NoError(t, err)
-	assert.Contains(t, out, "marked 2, skipped 1")
-	assert.Contains(t, out, "epoch 7")
-	assert.Equal(t, []string{"rotate"}, fake.seen())
-}
-
-// TestStatusLiveCommand pins `status --live`: the human render of the fake
-// socket object and the byte-identical machine form under --json.
 func TestStatusLiveCommand(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
@@ -183,76 +160,55 @@ func TestStatusLiveCommand(t *testing.T) {
 	out, err := runRotate(t, cfgPath, "status", "--live")
 	require.NoError(t, err)
 	assert.Contains(t, out, "readiness: ready")
-	assert.Contains(t, out, "enabled=true address=127.0.0.1:8080")
-	assert.Contains(t, out, "active=1 opaque=0")
-	assert.Contains(t, out, "epoch: 4")
+	assert.Contains(t, out, "listener: 127.0.0.1:8080")
+	assert.Contains(t, out, "hits: 3")
 	assert.Contains(t, out, "slot 0 -> de-01")
 
 	jsonOut, err := runRotate(t, cfgPath, "status", "--live", "--json")
 	require.NoError(t, err)
 	var decoded struct {
-		Readiness     string `json:"readiness"`
-		RotationEpoch uint64 `json:"rotation_epoch"`
+		Readiness string `json:"readiness"`
+		Counters  struct {
+			Hits uint64 `json:"hits"`
+		} `json:"counters"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(jsonOut)), &decoded))
 	assert.Equal(t, "ready", decoded.Readiness)
-	assert.Equal(t, uint64(4), decoded.RotationEpoch)
+	assert.Equal(t, uint64(3), decoded.Counters.Hits)
 }
 
-// TestStatusOfflineCommand pins the daemon-free path: config plus the
-// persisted return-state.json, never the control socket.
 func TestStatusOfflineCommand(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
-	statePath := filepath.Join(dir, "rotate", "return-state.json")
-	require.NoError(t, os.MkdirAll(filepath.Dir(statePath), 0o700))
-	require.NoError(t, os.WriteFile(statePath, []byte(
-		`{"version":1,"saved_at":"2026-12-12T00:00:00Z",`+
-			`"nodes":[{"key":"pool-de-01","due_at":"2026-12-12T01:00:00Z","policy":"fixed"}],`+
-			`"gates":[{"scope":"pool","gate":"chatgpt","due_at":"2026-12-12T02:00:00Z"}]}`,
-	), 0o600))
 
 	out, err := runRotate(t, cfgPath, "status")
 	require.NoError(t, err, "offline status must work with no daemon")
 	assert.Contains(t, out, "offline")
-	assert.Contains(t, out, "pool-de-01 cooling until 2026-12-12T01:00:00Z (fixed)")
-	assert.Contains(t, out, "pool/chatgpt gate until 2026-12-12T02:00:00Z")
+	assert.Contains(t, out, "socket:")
 
 	jsonOut, err := runRotate(t, cfgPath, "status", "--json")
 	require.NoError(t, err)
 	var decoded struct {
 		Mode   string `json:"mode"`
 		Daemon bool   `json:"daemon"`
-		State  struct {
-			Nodes []struct {
-				Key string `json:"key"`
-			} `json:"nodes"`
-		} `json:"state"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(jsonOut)), &decoded))
 	assert.Equal(t, "offline", decoded.Mode)
 	assert.False(t, decoded.Daemon)
-	require.Len(t, decoded.State.Nodes, 1)
-	assert.Equal(t, "pool-de-01", decoded.State.Nodes[0].Key)
 }
 
-// TestRotateCmdNoSecrets pins the hard negative: no rotate command, live or
-// offline, prints the control token or any key material.
 func TestRotateCmdNoSecrets(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
 	fake := newRotateFakeControl(t, dir, map[string]string{
-		"rotate": `{"marked":1,"skipped":0,"epoch":2}`,
 		"status": rotateStatusReply(),
 	})
 
 	outputs := map[string]string{}
 	for name, args := range map[string][]string{
-		"now":       {"now"},
 		"live":      {"status", "--live"},
 		"live-json": {"status", "--live", "--json"},
 		"offline":   {"status"},
-		"policies":  {"policies"},
 	} {
 		out, err := runRotate(t, cfgPath, args...)
 		require.NoError(t, err, "%s: %s", name, out)
@@ -266,30 +222,7 @@ func TestRotateCmdNoSecrets(t *testing.T) {
 	}
 }
 
-// TestRotatePoliciesCommand pins the offline compiler listing: name, kind and
-// the pool reference, with no listener started.
-func TestRotatePoliciesCommand(t *testing.T) {
-	dir := rotateShortDir(t)
-	cfgPath := rotateWriteConfig(t, dir, `
-[[rotate.return_policy]]
-name = "cool30"
-kind = "fixed"
-cooldown = "30m"
-
-[rotate.pool]
-return = "cool30"
-`)
-
-	out, err := runRotate(t, cfgPath, "policies")
-	require.NoError(t, err)
-	assert.Contains(t, out, "cool30")
-	assert.Contains(t, out, "fixed")
-	assert.Contains(t, out, "pool")
-}
-
-// TestRotateCACommandRemoved pins the removal of the `rotate ca` subtree:
-// `assay rotate ca path` is a usage error that names the unknown command, it
-// prints no certificate path, and it creates no CA under the data directory.
+// TestRotateCACommandRemoved pins the removal of the `rotate ca` subtree.
 func TestRotateCACommandRemoved(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
@@ -309,32 +242,18 @@ func TestRotateExitCodes(t *testing.T) {
 
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
-	out, err := runRotate(t, cfgPath, "now")
-	require.Error(t, err, "no daemon means a runtime failure")
-	assert.Equal(t, 1, cli.RotateExitCode(err))
-	assert.Contains(t, err.Error(), "daemon not running", "output: %s", out)
-
-	out, err = runRotate(t, cfgPath, "status", "--live")
+	out, err := runRotate(t, cfgPath, "status", "--live")
 	require.Error(t, err)
 	assert.Equal(t, 1, cli.RotateExitCode(err))
 	assert.Contains(t, err.Error(), "daemon not running", "output: %s", out)
 
 	missing := filepath.Join(dir, "absent.toml")
-	out, err = runRotate(t, missing, "now")
+	out, err = runRotate(t, missing, "status", "--live")
 	require.Error(t, err)
 	assert.Equal(t, 2, cli.RotateExitCode(err), "output: %s", out)
-
-	newRotateFakeControl(t, dir, map[string]string{
-		"rotate": `{"marked":0,"skipped":0,"epoch":1}`,
-	})
-	_, err = runRotate(t, cfgPath, "now")
-	require.NoError(t, err)
-	assert.Zero(t, cli.RotateExitCode(err))
 }
 
-// TestRotateUsageFailuresExitTwo pins the cobra-level usage failures: an
-// unknown flag or an unexpected positional argument anywhere in the rotate
-// subtree is a usage error (2), never a runtime one (1).
+// TestRotateUsageFailuresExitTwo pins the cobra-level usage failures.
 func TestRotateUsageFailuresExitTwo(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
@@ -342,12 +261,8 @@ func TestRotateUsageFailuresExitTwo(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "unknown flag on now", args: []string{"now", "--bogus"}},
 		{name: "unknown flag on status", args: []string{"status", "--bogus"}},
-		{name: "unknown flag on policies", args: []string{"policies", "--bogus"}},
-		{name: "unexpected arg on now", args: []string{"now", "extra"}},
 		{name: "unexpected arg on status", args: []string{"status", "extra"}},
-		{name: "unexpected arg on policies", args: []string{"policies", "extra"}},
 		{name: "unknown rotate subcommand", args: []string{"bogus"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
