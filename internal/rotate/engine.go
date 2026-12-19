@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,7 +172,7 @@ func validateEngineConfig(cfg *EngineConfig) error {
 	if cfg.SecretFile == "" {
 		return errors.New("rotate: EngineConfig.SecretFile is required")
 	}
-	if !strings.HasPrefix(cfg.SecretFile, "/") {
+	if !filepath.IsAbs(cfg.SecretFile) {
 		return fmt.Errorf("rotate: EngineConfig.SecretFile %q must be an absolute path", cfg.SecretFile)
 	}
 	if cfg.BalancerPrefix == "" {
@@ -559,9 +560,25 @@ func (h *Hit) NextSlot() (*Slot, error) {
 		pos = e.cursor % len(pinned)
 		e.cursor = (e.cursor + 1) % len(pinned)
 	}
-	slotIndex := pinned[pos%len(pinned)]
+	slotIndex := -1
+	selectedPos := pos
+	for offset := range pinned {
+		candidatePos := (pos + offset) % len(pinned)
+		candidate := pinned[candidatePos]
+		if hitUsesSlot(h.slots, candidate) {
+			continue
+		}
+		slotIndex = candidate
+		selectedPos = candidatePos
+		break
+	}
+	if slotIndex < 0 {
+		e.mu.Unlock()
+		e.counters.PoolEmpty.Add(1)
+		return nil, ErrPoolEmpty
+	}
 	_, seen := e.cursorByK[h.key]
-	e.cursorByK[h.key] = (pos + 1) % len(pinned)
+	e.cursorByK[h.key] = (selectedPos + 1) % len(pinned)
 	if !seen {
 		e.cursorOrder = append(e.cursorOrder, h.key)
 	}
@@ -580,6 +597,15 @@ func (h *Hit) NextSlot() (*Slot, error) {
 		e.counters.Hits.Add(1)
 	}
 	return slot, nil
+}
+
+func hitUsesSlot(slots []*Slot, index int) bool {
+	for _, slot := range slots {
+		if slot != nil && slot.Index == index {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) pinnedSlotIndexesLocked() []int {

@@ -2,7 +2,9 @@ package rotate
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -246,4 +248,98 @@ func TestRotationKeyNormalization(t *testing.T) {
 	assert.Equal(t, RotationKey("example.com", "443"), RotationKey("EXAMPLE.COM.", "443"))
 	h := (&Hit{key: normalizeRotationKey("Example.COM.:443")})
 	assert.Equal(t, "example.com:443", h.key)
+}
+
+func TestValidateEngineConfigAcceptsAbsoluteSecretPath(t *testing.T) {
+	abs := t.TempDir() + "/slot-secret"
+	cfg := EngineConfig{Slots: 1, SecretFile: abs}
+	err := validateEngineConfig(&cfg)
+	require.NoError(t, err)
+}
+
+func TestValidateEngineConfigRejectsRelativeSecretPath(t *testing.T) {
+	cfg := EngineConfig{Slots: 1, SecretFile: "relative/slot-secret"}
+	err := validateEngineConfig(&cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be an absolute path")
+}
+
+func TestValidateEngineConfigAcceptsWindowsAbsoluteSecretPath(t *testing.T) {
+	cfg := EngineConfig{Slots: 1, SecretFile: `C:\Users\runneradmin\.assay\slot-secret`}
+	err := validateEngineConfig(&cfg)
+	if filepath.IsAbs(cfg.SecretFile) {
+		require.NoError(t, err)
+		return
+	}
+	// On platforms where this form is not absolute, require the existing rejection.
+	require.Error(t, err)
+}
+
+func TestNextSlotDoesNotReuseSlotWithinHit(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 3)
+	e.Update(sel("n1", "n2", "n3"), nil, live("n1", "n2", "n3"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	h := e.StartHit("example.com:443")
+	seen := map[int]bool{}
+	for range 3 {
+		s, err := h.NextSlot()
+		require.NoError(t, err)
+		assert.False(t, seen[s.Index], "slot %d reused within one hit", s.Index)
+		seen[s.Index] = true
+		h.Report(s, AttemptZeroByte)
+	}
+	_, err := h.NextSlot()
+	assert.ErrorIs(t, err, ErrPoolEmpty)
+}
+
+func TestNextSlotDistinctWithinHitSmallPools(t *testing.T) {
+	for _, slots := range []int{1, 2} {
+		t.Run(fmt.Sprintf("slots=%d", slots), func(t *testing.T) {
+			core := &fakeCore{}
+			e := testEngine(t, core, slots)
+			nodes := make([]string, 0, slots)
+			for i := range slots {
+				nodes = append(nodes, fmt.Sprintf("n%d", i+1))
+			}
+			e.Update(sel(nodes...), nil, live(nodes...))
+			require.NoError(t, e.ReapplyPins(context.Background()))
+
+			h := e.StartHit("small.example:443")
+			seen := map[int]bool{}
+			for range slots {
+				s, err := h.NextSlot()
+				require.NoError(t, err)
+				assert.False(t, seen[s.Index])
+				seen[s.Index] = true
+				h.Report(s, AttemptZeroByte)
+			}
+			_, err := h.NextSlot()
+			assert.ErrorIs(t, err, ErrPoolEmpty)
+		})
+	}
+}
+
+func TestNextSlotPoolExhaustionKeepsCursorForNextHit(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	h1 := e.StartHit("same.example:443")
+	s1, err := h1.NextSlot()
+	require.NoError(t, err)
+	h1.Report(s1, AttemptZeroByte)
+	s2, err := h1.NextSlot()
+	require.NoError(t, err)
+	h1.Report(s2, AttemptZeroByte)
+	_, err = h1.NextSlot()
+	require.ErrorIs(t, err, ErrPoolEmpty)
+
+	h2 := e.StartHit("same.example:443")
+	next, err := h2.NextSlot()
+	require.NoError(t, err)
+	h2.Report(next, AttemptDelivered)
+	assert.Equal(t, s1.Index, next.Index, "next hit should continue per-key cursor, not reset after pool exhaustion")
 }

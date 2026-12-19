@@ -69,6 +69,7 @@ type fakeUpstream struct {
 	attempts int
 	script   func(attempt int, head *Head, body []byte) fakeReply
 	tunnel   func(attempt int, conn net.Conn, br *bufio.Reader, target string)
+	dialFn   func(attempt int, network, address string) (net.Conn, error)
 	dialErr  func(attempt int) error
 	// tcp gives every Dial a buffered loopback socket instead of an unbuffered
 	// net.Pipe. The steady-session tests need it: crypto/tls's closeNotify
@@ -84,9 +85,13 @@ func (f *fakeUpstream) dial(ctx context.Context, network, address string) (net.C
 	attempt := f.attempts
 	f.attempts++
 	f.dials = append(f.dials, network+"|"+address)
+	dialFn := f.dialFn
 	dialErr := f.dialErr
 	tcp := f.tcp
 	f.mu.Unlock()
+	if dialFn != nil {
+		return dialFn(attempt, network, address)
+	}
 	if dialErr != nil {
 		if err := dialErr(attempt); err != nil {
 			return nil, err
@@ -1632,6 +1637,134 @@ func TestConnectTunnelIdleClientNoBytesNoRetry(t *testing.T) {
 	_, connects, _ := up.counters()
 	assert.Equal(t, 1, connects, "must not retry when client sent no bytes")
 	assert.Equal(t, uint64(0), harness.engine.Counters().Retries)
+}
+
+type blockWriteConn struct {
+	net.Conn     //nolint:embeddedstructfieldcheck // minimal test wrapper
+	mu           sync.Mutex
+	writes       int
+	blockOn      int
+	writeStarted chan struct{}
+	unblock      chan struct{}
+	once         sync.Once
+	errOnUnblock error
+}
+
+func (c *blockWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	n := c.writes
+	c.mu.Unlock()
+	if n == c.blockOn {
+		c.once.Do(func() { close(c.writeStarted) })
+		<-c.unblock
+		if c.errOnUnblock != nil {
+			return 0, c.errOnUnblock
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func TestConnectTunnelIdleThenFirstClientBytesRetriesAfterInFlightWrite(t *testing.T) {
+	// M1 regression: client is idle at first upstream close, then sends first
+	// bytes. The in-flight write to the detached/closed old upstream must not
+	// terminate the client pump and lose the retry window.
+	firstWriteStarted := make(chan struct{})
+	unblockFirstWrite := make(chan struct{})
+	secondGotBody := make(chan []byte, 1)
+	var mu sync.Mutex
+	connects := 0
+
+	harness := newProxyHarness(t, 2, nil, &fakeUpstream{}, ServerOptions{Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+		mu.Lock()
+		attempt := connects
+		connects++
+		mu.Unlock()
+
+		proxySide, upstreamSide := net.Pipe()
+		switch attempt {
+		case 0:
+			wrapped := &blockWriteConn{
+				Conn:         proxySide,
+				blockOn:      2, // 1 = CONNECT handshake, 2 = first tunneled client payload
+				writeStarted: firstWriteStarted,
+				unblock:      unblockFirstWrite,
+				errOnUnblock: net.ErrClosed,
+			}
+			go func() {
+				br := bufio.NewReader(upstreamSide)
+				// Consume CONNECT handshake so openTunnel can complete.
+				_, _, _ = readRawHead(br)
+				_, _ = io.WriteString(upstreamSide, "HTTP/1.1 200 Connection established\r\n\r\n")
+				// Close before any upstream byte so the server enters the idle-wait path.
+				_ = upstreamSide.Close()
+			}()
+			return wrapped, nil
+		case 1:
+			go func() {
+				defer func() { _ = upstreamSide.Close() }()
+				br := bufio.NewReader(upstreamSide)
+				_, _, _ = readRawHead(br)
+				_, _ = io.WriteString(upstreamSide, "HTTP/1.1 200 Connection established\r\n\r\n")
+				body := make([]byte, 5)
+				if _, err := io.ReadFull(br, body); err != nil {
+					return
+				}
+				secondGotBody <- append([]byte(nil), body...)
+				_, _ = upstreamSide.Write([]byte("ok"))
+			}()
+			return proxySide, nil
+		default:
+			_ = proxySide.Close()
+			_ = upstreamSide.Close()
+			return nil, fmt.Errorf("unexpected attempt %d", attempt)
+		}
+	}})
+
+	harness.send(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	_, status := readResponseHeadOnly(t, harness.clientBR)
+	require.Equal(t, http.StatusOK, status)
+
+	// Trigger first-flight bytes while the old upstream write can block.
+	writeDone := make(chan struct{})
+	go func() {
+		_, _ = harness.client.Write([]byte("hello"))
+		close(writeDone)
+	}()
+
+	select {
+	case <-firstWriteStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first upstream write did not start")
+	}
+
+	// Let the blocked old-upstream write observe closure after detach.
+	time.Sleep(50 * time.Millisecond)
+	close(unblockFirstWrite)
+
+	select {
+	case body := <-secondGotBody:
+		assert.Equal(t, []byte("hello"), body)
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry upstream did not receive replayed client bytes")
+	}
+
+	buf := make([]byte, 2)
+	_, err := io.ReadFull(harness.clientBR, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ok", string(buf))
+
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client write did not complete")
+	}
+
+	mu.Lock()
+	gotConnects := connects
+	mu.Unlock()
+	assert.Equal(t, 2, gotConnects)
+	assert.Equal(t, uint64(1), harness.engine.Counters().Retries)
 }
 
 func TestEvictionOnlyWithinOneHit(t *testing.T) {

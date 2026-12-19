@@ -1511,16 +1511,39 @@ func newTunnelRelay(upstream net.Conn, state *tunnelState, firstByteTimeout time
 // A write caught by a tunnel rewrite is reported as success: reattach replays
 // the retained chunk on the fresh tunnel.
 //
-//nolint:cyclop,gocognit // bounded tunnel write/retry coordination
+//nolint:cyclop,gocognit,gocyclo // bounded tunnel write/retry coordination
 func (r *tunnelRelay) write(p []byte) error {
+	retained := false
 	for {
 		r.mu.Lock()
+		retainedDuringDetachWait := false
 		for r.upstream == nil && !r.closed {
+			if !retained {
+				// Retain before waiting so idle-then-first-client-bytes can wake the
+				// retry waiter even while the old upstream is detached.
+				r.mu.Unlock()
+				r.state.retain(p)
+				retained = true
+				r.mu.Lock()
+				retainedDuringDetachWait = true
+				if !r.state.canRetry() {
+					// Retain overflow/commit means this chunk cannot be replayed safely.
+					r.mu.Unlock()
+					return errTunnelClosed
+				}
+				continue
+			}
 			r.cond.Wait()
 		}
 		dst := r.upstream
 		closed := r.closed
 		generation := r.generation
+		if retainedDuringDetachWait && !closed && dst != nil && !r.state.isCommitted() && r.state.canRetry() {
+			// reattach() holds r.mu across replay and only leaves dst installed on
+			// successful replay. The retained prefix (including p) was already sent.
+			r.mu.Unlock()
+			return nil
+		}
 		arm := !r.firstByteArmed && r.firstByteTimeout > 0 && len(p) > 0 && dst != nil
 		if arm {
 			r.firstByteArmed = true
@@ -1532,7 +1555,10 @@ func (r *tunnelRelay) write(p []byte) error {
 		r.writesInFlight++
 		r.mu.Unlock()
 
-		r.state.retain(p)
+		if !retained {
+			r.state.retain(p)
+			retained = true
+		}
 		_, err := dst.Write(p)
 		if arm {
 			armHeadRead(dst, r.firstByteTimeout)
@@ -1545,6 +1571,7 @@ func (r *tunnelRelay) write(p []byte) error {
 		}
 		superseded := generation != r.generation
 		retryable := !r.closed && r.state.canRetry()
+		committed := r.state.isCommitted()
 		if err != nil && !superseded && retryable {
 			if r.upstream == dst {
 				r.upstream = nil
@@ -1557,7 +1584,15 @@ func (r *tunnelRelay) write(p []byte) error {
 			return nil
 		}
 		if superseded {
-			continue
+			// The tunnel was replaced while this write was in flight. The bytes are
+			// already retained and reattach() replays the retained prefix. Do not
+			// surface this detached-upstream write error to the client pump: doing so
+			// can win the idle-wait race and drop the first-client-bytes retry window.
+			// The next write will wait for reattach/close as needed.
+			if committed || !retryable {
+				return err
+			}
+			return nil
 		}
 		if !retryable {
 			return err
@@ -1569,14 +1604,12 @@ func (r *tunnelRelay) write(p []byte) error {
 		closed = r.closed
 		hasUpstream := r.upstream != nil
 		canRetryNow := r.state.canRetry()
-		committed := r.state.isCommitted()
+		committed = r.state.isCommitted()
 		r.mu.Unlock()
 		if committed || closed || !canRetryNow || !hasUpstream {
-			return nil
+			return err
 		}
-		if len(r.state.retainedBytes()) > 0 {
-			return nil
-		}
+		// loop retries the retained chunk on the fresh upstream
 	}
 }
 
