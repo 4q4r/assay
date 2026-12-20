@@ -281,6 +281,7 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 		if idx := candidateIndex(candidates, slot.node.key); idx >= 0 {
 			slot.node = candidateNode(candidates[idx])
 			slot.pinned = true
+			slot.pendingRepin = false
 			kept[i] = slot
 			used[slot.node.key] = struct{}{}
 			continue
@@ -359,6 +360,7 @@ func (e *Engine) applyPins(ctx context.Context) {
 		} else {
 			e.slots[p.index].pinned = true
 			e.slots[p.index].needsRepin = false
+			e.slots[p.index].pendingRepin = false
 			e.counters.PinsApplied.Add(1)
 		}
 		e.mu.Unlock()
@@ -411,6 +413,7 @@ func (e *Engine) ReapplyPins(ctx context.Context) error {
 		} else {
 			e.slots[p.index].pinned = true
 			e.slots[p.index].needsRepin = false
+			e.slots[p.index].pendingRepin = false
 			e.counters.PinsApplied.Add(1)
 		}
 		e.mu.Unlock()
@@ -447,6 +450,7 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
+//nolint:cyclop // linear eviction reassignment branch
 func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	e.mu.Lock()
 	if req.index < 0 || req.index >= len(e.slots) {
@@ -465,6 +469,36 @@ func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	balancer := e.defs[req.index].balancer
 	tag := slot.node.tag
 	key := slot.node.key
+	if slot.pendingRepin {
+		// Eviction (design §4.4): re-pin to a node no slot uses yet. The
+		// slot's own old node counts as used, so this path never re-applies
+		// the dead tag.
+		used := make(map[string]struct{}, len(e.slots))
+		for _, other := range e.slots {
+			if other.node.key != "" {
+				used[other.node.key] = struct{}{}
+			}
+		}
+		var candidates []pool.Candidate
+		if snapshot := e.snapshot.Load(); snapshot != nil {
+			candidates = snapshot.Candidates
+		}
+		candidate, ok := nextUnusedCandidate(candidates, used)
+		if !ok {
+			// No unused node exists: leave the slot unpinned and skipped by
+			// rotation until a later Update/Reconcile brings one. The
+			// eviction marker stays so a retry reassigns again instead of
+			// re-applying the dead tag.
+			slot.lastRepin = e.clock.Now()
+			e.slots[req.index] = slot
+			e.mu.Unlock()
+			return
+		}
+		slot.node = candidateNode(candidate)
+		tag = slot.node.tag
+		key = slot.node.key
+		e.slots[req.index] = slot
+	}
 	e.mu.Unlock()
 
 	err := e.core.OverrideBalancerTarget(ctx, balancer, tag)

@@ -243,6 +243,150 @@ func TestRepinRateLimited(t *testing.T) {
 	_ = clock
 }
 
+// TestEvictionRepinsToUnusedNode pins design §4.4's node-death rule: a slot
+// evicted within one hit is re-pinned to the lowest-RTT candidate no slot uses
+// (here the third candidate n3), never to its own dead tag, and hits land on
+// the new node afterwards.
+func TestEvictionRepinsToUnusedNode(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2", "n3"), nil, live("n1", "n2", "n3"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	hook := make(chan int, 4)
+	e.SetSlotRepinnedHook(func(index int) { hook <- index })
+
+	// One hit: slot 0 closes with zero bytes, slot 1 delivers a byte, so slot
+	// 0 is evicted for re-pin.
+	h := e.StartHit("x.example:443")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	h.Report(s0, AttemptZeroByte)
+	h.Report(s1, AttemptDelivered)
+
+	e.mu.Lock()
+	pending := e.slots[0].pendingRepin
+	queued := len(e.repinCh)
+	e.mu.Unlock()
+	require.True(t, pending, "the eviction must set the pendingRepin marker")
+	require.Equal(t, 1, queued, "the eviction must enqueue exactly one re-pin request")
+
+	// The re-pin worker runs the eviction branch: reassign to the unused
+	// candidate and override the balancer to the NEW tag.
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+
+	calls := core.Calls()
+	require.NotEmpty(t, calls)
+	assert.Contains(t, calls, "rot_0->n3", "the re-pin must execute the override for the unused node")
+	assert.Equal(t, "rot_0->n3", calls[len(calls)-1], "the eviction re-pin must target the unused node, not the dead tag")
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 2)
+	byIndex := map[int]LiveSlot{}
+	for _, s := range slots {
+		byIndex[s.Index] = s
+	}
+	assert.Equal(t, "n3", byIndex[0].Tag)
+	assert.True(t, byIndex[0].Pinned, "the re-pinned slot returns to rotation")
+
+	// The same destination's next hit lands on the re-pinned slot, i.e. on
+	// the new node.
+	h2 := e.StartHit("x.example:443")
+	s, err := h2.NextSlot()
+	require.NoError(t, err)
+	assert.Equal(t, 0, s.Index)
+	assert.Equal(t, "n3", s.Tag)
+
+	select {
+	case got := <-hook:
+		assert.Equal(t, 0, got)
+	default:
+		t.Fatal("the eviction re-pin must fire SetSlotRepinnedHook")
+	}
+}
+
+// TestEvictionWithoutUnusedNodeLeavesSlotUnpinned pins the other half of
+// design §4.4: when every candidate is already used by a slot, the evicted
+// slot stays unpinned, is skipped by rotation, and no override is executed
+// for it until a later Update/Reconcile brings a node.
+func TestEvictionWithoutUnusedNodeLeavesSlotUnpinned(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	h := e.StartHit("x.example:443")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s0, AttemptZeroByte)
+	h.Report(s1, AttemptDelivered)
+
+	before := len(core.Calls())
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+	assert.Len(t, core.Calls(), before, "no unused node exists: no override may be executed")
+
+	e.mu.Lock()
+	pinned := e.slots[0].pinned
+	needsRepin := e.slots[0].needsRepin
+	pending := e.slots[0].pendingRepin
+	e.mu.Unlock()
+	assert.False(t, pinned, "the slot stays unpinned")
+	assert.True(t, needsRepin, "the slot keeps its re-pin need")
+	assert.True(t, pending, "the eviction marker stays so a retry reassigns instead of re-applying the dead tag")
+
+	// The unpinned slot is skipped by rotation: every hit lands on slot 1.
+	for range 3 {
+		hh := e.StartHit("y.example:443")
+		s, err := hh.NextSlot()
+		require.NoError(t, err)
+		assert.Equal(t, 1, s.Index)
+		assert.Equal(t, "n2", s.Tag)
+		hh.Report(s, AttemptDelivered)
+	}
+}
+
+// TestUpdateRepinsEvictedSlotWhenNewNodeAppears pins the recovery path: a
+// slot left unpinned by the no-unused-candidate rule is pinned to the node a
+// later Update brings and returns to rotation.
+func TestUpdateRepinsEvictedSlotWhenNewNodeAppears(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	h := e.StartHit("x.example:443")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s0, AttemptZeroByte)
+	h.Report(s1, AttemptDelivered)
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+
+	// The dead nodes leave the selection; a new node arrives. The next
+	// Update pins the evicted slot to it and returns it to rotation.
+	e.Update(sel("n9"), nil, live("n9"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 1)
+	assert.Equal(t, 0, slots[0].Index)
+	assert.Equal(t, "n9", slots[0].Tag)
+	assert.True(t, slots[0].Pinned)
+
+	h2 := e.StartHit("x.example:443")
+	s, err := h2.NextSlot()
+	require.NoError(t, err)
+	assert.Equal(t, 0, s.Index)
+	assert.Equal(t, "n9", s.Tag)
+}
+
 func TestRotationKeyNormalization(t *testing.T) {
 	assert.Equal(t, "example.com:443", RotationKey("Example.COM.", "443"))
 	assert.Equal(t, RotationKey("example.com", "443"), RotationKey("EXAMPLE.COM.", "443"))
