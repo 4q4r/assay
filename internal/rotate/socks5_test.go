@@ -111,8 +111,10 @@ func socksConnectRequest(domain string, port int) []byte {
 }
 
 // TestMixedPortSniff pins protocol detection on the mixed listener: the first
-// bytes route to SOCKS5 or HTTP, and anything that is neither SOCKS5 nor an
-// HTTP proxy request closes with nothing written (design §4.1).
+// bytes route to SOCKS5 or HTTP; a first byte that is neither SOCKS5 nor an
+// HTTP request start, and an HTTP request line without a usable Host, close
+// with nothing written (design §4.1); a request line with a malformed Host
+// authority is answered with 400 (round 3).
 func TestMixedPortSniff(t *testing.T) {
 	up := &fakeUpstream{tcp: true, script: func(int, *Head, []byte) fakeReply {
 		return fakeReply{status: 200, body: "ok"}
@@ -175,9 +177,10 @@ func TestMixedPortSniff(t *testing.T) {
 
 	t.Run("bare request without host closes with nothing written", func(t *testing.T) {
 		conn, _ := dialSOCKS(t, f)
-		// The request line parses, but an origin-form request without a
-		// usable Host is not a routable proxy request (design §4.1: anything
-		// else is closed).
+		// The request line parses, but this origin-form request carries no
+		// Host header: without a usable Host it is not a routable proxy
+		// request and closes silently (design §4.1). A request line with a
+		// malformed Host authority is answered with 400 instead (round 3).
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n\r\n")
 		require.NoError(t, err)
 		readClosedWithNothingWritten(t, conn)
