@@ -2,17 +2,18 @@ package cli
 
 import (
 	"bufio"
-	"net"
-	"time"
-	"assay/internal/rotate"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"assay/internal/rotate"
 
 	"assay/internal/config"
 	"assay/internal/hotapply"
@@ -308,7 +309,8 @@ func TestManualApplyReappliesPinsFromDaemonStatus(t *testing.T) {
 		token := "tok"
 		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlTokenPath(dir)), 0o700))
 		require.NoError(t, os.WriteFile(rotate.ControlTokenPath(dir), []byte(token), 0o600))
-		ln, err := net.Listen("unix", socket)
+		listenCfg := &net.ListenConfig{}
+		ln, err := listenCfg.Listen(context.Background(), "unix", socket)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = ln.Close() })
 
@@ -319,7 +321,7 @@ func TestManualApplyReappliesPinsFromDaemonStatus(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			_, _ = bufio.NewReader(conn).ReadBytes('\n')
 			resp := `{"slots":[{"index":0,"tag":"pool-de-01","pinned":true},{"index":1,"tag":"pool-de-02","pinned":true}]}` + "\n"

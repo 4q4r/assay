@@ -6,9 +6,9 @@ package stream
 // read of its own. A nil hook is inert.
 
 import (
-	"os"
 	"context"
 	"maps"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -56,12 +56,11 @@ func TestStreamingAfterCoreApplyRunsEvenWhenPersistFails(t *testing.T) {
 
 	var called int
 	f.writeFiles(t)
-	// Make live.json persist fail after a successful core apply: the rendered dir
-	// must remain readable for Open(), but not writable for atomic replace.
-	renderedDir := filepath.Dir(f.livePath)
-	require.NoError(t, os.Chmod(renderedDir, 0o550))
-	t.Cleanup(func() { _ = os.Chmod(renderedDir, 0o750) })
-
+	// The selection persist gets its own directory, so only that write can be
+	// made to fail while the marker, live.json and the hotapply payloads (all
+	// under the writable fixture root) keep succeeding.
+	selDir := filepath.Join(f.dir, "sel")
+	f.selectionPath = filepath.Join(selDir, "selection.json")
 	cfg := f.config(client)
 	cfg.AfterCoreApply = func(context.Context) error {
 		called++
@@ -71,9 +70,21 @@ func TestStreamingAfterCoreApplyRunsEvenWhenPersistFails(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sess.Close)
 
+	// First cycle applies and persists cleanly.
 	settleAlive(t, sess, node, 100)
-	assert.Equal(t, 1, called, "AfterCoreApply must run after successful apply even when persist fails")
-	assert.True(t, client.hasTag("pool-us-01"), "core apply must still succeed")
+	assert.True(t, client.hasTag("pool-us-01"), "the first cycle must apply cleanly")
+
+	// Second cycle: the hijack veto dirties the session, so the cycle writes
+	// the core-unpersisted marker, removes the outbound and runs the hook
+	// BEFORE the failing selection write. The selection directory is made
+	// unwritable, so the failure lands exactly at the persist.
+	require.NoError(t, os.Chmod(selDir, 0o550))
+	t.Cleanup(func() { _ = os.Chmod(selDir, 0o750) })
+	sess.OnReport(node, hijackReport(node))
+	sess.barrier()
+
+	assert.Equal(t, 2, called, "AfterCoreApply must run after a successful core apply even when the persist fails")
+	assert.False(t, client.hasTag("pool-us-01"), "the removal core apply must have succeeded")
 }
 
 func TestStreamingReapplyAfterOutboundRemoval(t *testing.T) {

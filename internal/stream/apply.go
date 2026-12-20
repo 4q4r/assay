@@ -109,11 +109,7 @@ func (s *Session) applyCycle() error {
 	if err := s.applyCore(ctx, rendered, plan, routingChanged); err != nil {
 		return err
 	}
-	if s.cfg.AfterCoreApply != nil {
-		if err := s.cfg.AfterCoreApply(ctx); err != nil {
-			s.printf("WARNING: streaming: post-apply rotation reapply failed: %v — streaming disabled for the rest of this wave; the wave tail keeps ownership", err)
-		}
-	}
+	s.runAfterCoreApply(ctx)
 	if err := s.writeTransaction(live, rendered, sel); err != nil {
 		return err
 	}
@@ -129,6 +125,19 @@ func (s *Session) applyCycle() error {
 	s.removed += len(plan.remove)
 	s.cycles++
 	return nil
+}
+
+// runAfterCoreApply invokes the optional post-apply rotation hook. Errors are
+// logged and do not fail the cycle: the readiness gate keeps refusing and
+// retrying the re-apply until the pins are back (design §4.4).
+func (s *Session) runAfterCoreApply(ctx context.Context) {
+	if s.cfg.AfterCoreApply == nil {
+		return
+	}
+	if err := s.cfg.AfterCoreApply(ctx); err != nil {
+		s.printf("WARNING: streaming: post-apply rotation reapply failed: %v"+
+			" — the cycle continues; the readiness gate retries the re-apply", err)
+	}
 }
 
 // notifyApply is the optional successful-apply hook (design §13.3/§18.5): it

@@ -316,6 +316,58 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 	return nil
 }
 
+// rotationReapplyState is the readiness poller's re-apply bookkeeping: the
+// last core generation whose pins were re-applied, and whether the unknown
+// generation (0) already had its one re-apply.
+type rotationReapplyState struct {
+	lastGen        uint64
+	unknownGenDone bool
+}
+
+// generationPending reports whether gen has not had its re-apply yet.
+func generationPending(gen uint64, st *rotationReapplyState) bool {
+	if gen == 0 {
+		return !st.unknownGenDone
+	}
+	return gen != st.lastGen
+}
+
+// reapplyPinsBounded re-applies the sink's pins under the poll timeout.
+func (s *rotationSupervisor) reapplyPinsBounded() error {
+	reapplyCtx, reapplyCancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
+	defer reapplyCancel()
+	return reapplyRotationPins(reapplyCtx)
+}
+
+// applyReadiness folds one poll round into the readiness snapshot: the core
+// must be healthy AND its current generation fully pinned. A needed re-apply
+// runs inside the round; readiness stays false while pins are still missing.
+func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rotationReapplyState) bool {
+	if healthErr != nil {
+		return false
+	}
+	pinsApplied, ok := rotationPinsApplied()
+	if !ok || (pinsApplied && !generationPending(gen, st)) {
+		return true
+	}
+	// A core restart drops the in-core balancer overrides while the engine
+	// still reports them applied, so a generation change alone forces the
+	// re-apply (design §4.4); the engine's own flag covers selection changes
+	// the engine has not pinned yet.
+	switch err := s.reapplyPinsBounded(); {
+	case err != nil:
+		outf(s.logWriter(), "rotation: pin reapply failed for core generation %d: %v\n", gen, err)
+	case gen == 0:
+		st.unknownGenDone = true
+	default:
+		st.lastGen = gen
+	}
+	if applied, still := rotationPinsApplied(); !still || !applied {
+		return false
+	}
+	return true
+}
+
 // startReadinessPoll launches the single health poller behind the cached
 // readiness snapshot (design §12.1 step 2). Accept never calls the gate
 // directly: a slow health round trip can only delay the snapshot, never a
@@ -327,41 +379,16 @@ func (s *rotationSupervisor) startReadinessPoll() {
 		defer close(done)
 		interval := time.NewTicker(readinessPollInterval)
 		defer interval.Stop()
-		var lastReappliedGen uint64
-		var reappliedUnknownGen bool
+		// The seed pins the pool for whatever core generation already runs, so
+		// the poller starts with that generation recorded as re-applied.
+		reapply := &rotationReapplyState{lastGen: s.gate.Generation()}
 		genCh := s.gate.GenerationChanges()
 		for {
 			pollCtx, cancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
 			healthErr := s.gate.Healthy(pollCtx)
 			cancel()
 			gen := s.gate.Generation()
-			ready := healthErr == nil
-			if ready {
-				if pinsApplied, ok := rotationPinsApplied(); ok {
-					if !pinsApplied {
-						shouldReapply := false
-						if gen == 0 {
-							shouldReapply = !reappliedUnknownGen
-						} else {
-							shouldReapply = gen != lastReappliedGen
-						}
-						if shouldReapply {
-							reapplyCtx, reapplyCancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
-							err := reapplyRotationPins(reapplyCtx)
-							reapplyCancel()
-							if err != nil {
-								outf(s.logWriter(), "rotation: pin reapply failed for core generation %d: %v\n", gen, err)
-							} else if gen == 0 {
-								reappliedUnknownGen = true
-							} else {
-								lastReappliedGen = gen
-							}
-						}
-						ready = false
-					}
-				}
-			}
-			s.listener.SetReady(ready)
+			s.listener.SetReady(s.applyReadiness(healthErr, gen, reapply))
 			select {
 			case <-s.rootCtx.Done():
 				return

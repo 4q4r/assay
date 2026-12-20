@@ -12,6 +12,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"assay/internal/config"
@@ -130,14 +131,14 @@ func rotationPinsApplied() (bool, bool) {
 	return state.engine.PinsApplied(), true
 }
 
-// rotationLiveTags returns the running core outbound tags through the
-// installed sink. It is used by manual apply when no sink engine is present.
-func rotationLiveTags(ctx context.Context) ([]string, error) {
-	state := currentRotationState()
-	if state == nil || state.live == nil {
-		return nil, nil
+// warnRotationReapply re-applies slot pins after a routing replace and logs a
+// WARNING when the re-apply fails. The apply itself stays successful: the
+// readiness gate keeps refusing until the re-apply succeeds.
+func warnRotationReapply(ctx context.Context, cfg *config.Config, out io.Writer, what string) {
+	if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
+		outf(out, "WARNING: apply: %s but rotation pin reapply failed: %v"+
+			" (rotation may refuse until reapply succeeds)\n", what, err)
 	}
-	return state.live(ctx)
 }
 
 // reapplyRotationAfterReplace re-applies slot pins after a routing replace or a
@@ -160,9 +161,15 @@ func reapplyRotationAfterReplace(ctx context.Context, cfg *config.Config) error 
 			Pinned bool   `json:"pinned"`
 		} `json:"slots"`
 	}
+	//nolint:contextcheck // controlCall is the status-only control socket client; it owns its own dial timeout
 	if err := controlCall(cfg, "status", &st); err != nil {
-		// No daemon/control socket: nothing to reapply.
-		return nil
+		if strings.HasPrefix(err.Error(), "daemon not running:") {
+			// No daemon/control socket: nothing to reapply.
+			return nil
+		}
+		// A live daemon answered with a protocol failure: surface it so the
+		// caller logs the WARNING instead of silently skipping the re-apply.
+		return err
 	}
 	if len(st.Slots) == 0 {
 		return nil

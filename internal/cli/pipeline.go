@@ -3090,7 +3090,8 @@ func runWaveHotApply(
 		healed, herr := healPreviousRouting(ctx, client, liveDoc)
 		if healed {
 			if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
-				outf(out, "WARNING: hot-apply healed previous routing but rotation pin reapply failed: %v (rotation may refuse until reapply succeeds)\n", err)
+				outf(out, "WARNING: hot-apply healed previous routing but rotation pin reapply failed: %v"+
+					" (rotation may refuse until reapply succeeds)\n", err)
 			}
 			outf(out, "activate: hot-apply FAILED (%v) — previous routing restored (last-good); "+
 				"falling back to the full activate path\n", aerr)
@@ -3101,7 +3102,8 @@ func runWaveHotApply(
 		return false, nil
 	}
 	if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
-		outf(out, "WARNING: hot-apply routing replaced but rotation pin reapply failed: %v (rotation may refuse until reapply succeeds)\n", err)
+		outf(out, "WARNING: hot-apply routing replaced but rotation pin reapply failed: %v"+
+			" (rotation may refuse until reapply succeeds)\n", err)
 	}
 
 	// Disk truth converges: the applied render persists through the same

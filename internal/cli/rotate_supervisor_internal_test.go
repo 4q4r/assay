@@ -156,19 +156,42 @@ func TestReapplyAfterGenerationChange(t *testing.T) {
 	gate.healthy.Store(true)
 	gate.emitGeneration(1)
 	require.Eventually(t, func() bool {
-		engine.mu.Lock(); defer engine.mu.Unlock(); return engine.reapplyCalls >= 1
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		return engine.reapplyCalls >= 1
 	}, 5*time.Second, 10*time.Millisecond)
 	assert.False(t, sup.listener.ready.Load(), "must not become ready before pins are applied")
 
-	engine.mu.Lock(); engine.pinsApplied = true; engine.mu.Unlock()
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
 	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
 
 	// New generation requires another reapply.
-	engine.mu.Lock(); engine.pinsApplied = false; engine.mu.Unlock()
+	engine.mu.Lock()
+	engine.pinsApplied = false
+	engine.mu.Unlock()
 	gate.emitGeneration(2)
 	require.Eventually(t, func() bool {
-		engine.mu.Lock(); defer engine.mu.Unlock(); return engine.reapplyCalls >= 2
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		return engine.reapplyCalls >= 2
 	}, 5*time.Second, 10*time.Millisecond)
+
+	// A stale pins-applied report must not hide a generation change: the core
+	// restart drops the in-core overrides without touching engine state, so
+	// the poller has to re-apply from the generation signal alone. The old
+	// behaviour (re-apply only when the engine reports pins missing) never
+	// fires here, so the growth below is the fix's discriminator.
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+	calls := func() int { engine.mu.Lock(); defer engine.mu.Unlock(); return engine.reapplyCalls }
+	stableCalls := calls()
+	gate.emitGeneration(3)
+	require.Eventually(t, func() bool { return calls() > stableCalls }, 5*time.Second, 10*time.Millisecond)
+	assert.True(t, sup.listener.ready.Load(), "the re-apply for the new generation restores readiness")
 }
 
 func TestReadinessRefusesUntilPinsApplied(t *testing.T) {
@@ -220,7 +243,9 @@ func TestReadinessRefusesUntilPinsApplied(t *testing.T) {
 	require.NoError(t, err)
 	_ = conn2.Close()
 
-	engine.mu.Lock(); engine.pinsApplied = true; engine.mu.Unlock()
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
 	gate.emitGeneration(1)
 	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
 }
