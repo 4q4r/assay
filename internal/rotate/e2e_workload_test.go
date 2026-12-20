@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,48 +77,59 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 		}
 	})
 
+	// The hit phases run once by default. workloadRounds is the profiling
+	// repetition knob: setting ASSAY_ROTATE_WORKLOAD_ROUNDS=N (an integer in
+	// 1..100) repeats the plain-HTTP and CONNECT phases N times so a profiling
+	// run collects seconds-scale CPU and heap samples. The default e2e run —
+	// and CI, which never passes -tags e2e — never sets it.
+	rounds := workloadRounds(t)
+
 	// Phase 1: plain-HTTP hits through the mixed listener. Every fresh
 	// connection is one hit, and consecutive hits must walk the pinned exit
 	// set in rotation order.
 	const httpHits = 200
+	// Phase 2: CONNECT hits tunnel through the same pinned exits. The tunnel
+	// payload is a plain GET the fixture exit's upstream answers, so the
+	// response's X-Exit names the slot's exit.
+	const connectHits = 200
 	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
 		Timeout:   10 * time.Second,
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	httpExits := make([]string, 0, httpHits)
-	for i := range httpHits {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.test/exit", nil)
-		require.NoError(t, err)
-		resp, err := client.Do(req)
-		if err != nil {
-			// The core log is a 64 KiB copy; format it only on the failure path.
-			require.NoErrorf(t, err, "plain hit %d failed; core log:\n%s", i, fixture.stderr.tail())
+	totalHits := 0
+	for round := range rounds {
+		httpExits := make([]string, 0, httpHits)
+		for i := range httpHits {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.test/exit", nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			if err != nil {
+				// The core log is a 64 KiB copy; format it only on the failure path.
+				require.NoErrorf(t, err, "plain hit %d (round %d) failed; core log:\n%s", i, round, fixture.stderr.tail())
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			require.NoError(t, readErr)
+			if resp.StatusCode != http.StatusOK {
+				require.Failf(t, "unexpected status", "plain hit %d (round %d): status %d body %q; core log:\n%s",
+					i, round, resp.StatusCode, body, fixture.stderr.tail())
+			}
+			httpExits = append(httpExits, resp.Header.Get("X-Exit"))
 		}
-		body, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		require.NoError(t, readErr)
-		if resp.StatusCode != http.StatusOK {
-			require.Failf(t, "unexpected status", "plain hit %d: status %d body %q; core log:\n%s",
-				i, resp.StatusCode, body, fixture.stderr.tail())
-		}
-		httpExits = append(httpExits, resp.Header.Get("X-Exit"))
-	}
-	assertRotationOrder(t, httpExits, "plain_http", fixture.stderr.tail())
+		assertRotationOrder(t, httpExits, "plain_http", fixture.stderr.tail())
 
-	// Phase 2: CONNECT hits tunnel through the same pinned exits. The tunnel
-	// payload is a plain GET the fixture exit's upstream answers, so the
-	// response's X-Exit names the slot's exit.
-	const connectHits = 200
-	connectExits := make([]string, 0, connectHits)
-	for i := range connectHits {
-		connectExits = append(connectExits, connectWorkloadHit(ctx, t, ln.Addr().String(), i, fixture))
+		connectExits := make([]string, 0, connectHits)
+		for i := range connectHits {
+			connectExits = append(connectExits, connectWorkloadHit(ctx, t, ln.Addr().String(), i, fixture))
+		}
+		assertRotationOrder(t, connectExits, "connect", fixture.stderr.tail())
+		totalHits += httpHits + connectHits
 	}
-	assertRotationOrder(t, connectExits, "connect", fixture.stderr.tail())
 
 	// Phase 3: one SOCKS5 UDP ASSOCIATE round trip. The slot balancers are
-	// re-pointed at the fixture's SOCKS UDP exits (the HTTP phases are
+	// re-pointed at the fixture's SOCKS UDP exits (the hit phases are
 	// complete, so the overrides are free to move).
 	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_0", "pool-udp-01"), "core log:\n%s", fixture.stderr.tail())
 	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_1", "pool-udp-02"), "core log:\n%s", fixture.stderr.tail())
@@ -133,11 +145,26 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 		"the datagram must leave through one of the pinned UDP exits; payload %q", exitPayload)
 
 	counters := engine.Counters()
-	assert.GreaterOrEqual(t, counters.Hits, uint64(httpHits+connectHits),
+	assert.GreaterOrEqual(t, counters.Hits, uint64(totalHits),
 		"every hit must be counted")
 	assert.EqualValues(t, 0, counters.Retries, "a healthy workload must not retry")
 	assert.EqualValues(t, 0, counters.HitsFailed, "a healthy workload must not fail hits")
 	assert.EqualValues(t, 1, counters.UDPAssociations, "exactly one association")
+}
+
+// workloadRounds reads the profiling repetition knob documented at the call
+// site: one round unless ASSAY_ROTATE_WORKLOAD_ROUNDS says otherwise.
+func workloadRounds(t *testing.T) int {
+	t.Helper()
+	raw := os.Getenv("ASSAY_ROTATE_WORKLOAD_ROUNDS")
+	if raw == "" {
+		return 1
+	}
+	rounds, err := strconv.Atoi(raw)
+	if err != nil || rounds < 1 || rounds > 100 {
+		t.Fatalf("ASSAY_ROTATE_WORKLOAD_ROUNDS must be an integer in 1..100, got %q", raw)
+	}
+	return rounds
 }
 
 // assertRotationOrder checks that every hit landed on the pinned exit set and
