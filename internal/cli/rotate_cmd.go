@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,25 +28,19 @@ const (
 	rotateControlStatus = "status"
 )
 
-// newRotateCommand is the §12.2 control surface: `now` and live `status`
-// speak to the daemon over the loopback Unix socket; `status` without --live
-// and `policies` work offline from config alone.
+// newRotateCommand is the rotation control surface: `status` works offline from
+// config alone and can read the live daemon state over the loopback Unix socket.
 func newRotateCommand(cfgPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rotate",
-		Short: "Rotation control surface: rotate now, live status, compiled policies",
+		Short: "Rotation control surface: live and offline status",
 		Args:  rotateNoArgs,
-		// Runnable parent: Cobra only validates Args on a runnable command,
-		// so this RunE is what turns an unknown subcommand into a usage
-		// error; a bare `rotate` still prints help and succeeds.
-		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	// Cobra resolves FlagErrorFunc up the parent chain: a flag parse error
 	// anywhere in the rotate subtree is a usage failure (exit 2).
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageWrap(err) })
-	cmd.AddCommand(
-		newRotateStatusCommand(cfgPath),
-	)
+	cmd.AddCommand(newRotateStatusCommand(cfgPath))
 	return cmd
 }
 
@@ -87,8 +80,6 @@ func rotateNoArgs(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// newRotateNowCommand asks the daemon to bump the rotation epoch and prints
-// the immediate accounting. It never waits for a session to move.
 func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	var (
 		live    bool
@@ -108,7 +99,7 @@ func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 				if colorErr != nil {
 					return usageWrap(colorErr)
 				}
-				return runRotateStatusOffline(cmd.OutOrStdout(), res, jsonOut, color)
+				return runRotateStatusOffline(cmd.OutOrStdout(), res.Config, jsonOut, color)
 			}
 			raw := json.RawMessage{}
 			if err := controlCall(res.Config, rotateControlStatus, &raw); err != nil {
@@ -133,13 +124,22 @@ func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	return cmd
 }
 
-// runRotateStatusOffline reads config + return-state.json. It never opens the
-// control socket: the command works with the daemon down.
-func runRotateStatusOffline(w io.Writer, res *config.Resolved, jsonOut, color bool) error {
-	socket := rotate.ControlSocketPath(res.Config.DataDir)
-	token := rotate.ControlTokenPath(res.Config.DataDir)
+// runRotateStatusOffline reads config only. It never opens the control socket:
+// the command works with the daemon down.
+func runRotateStatusOffline(w io.Writer, cfg *config.Config, jsonOut, color bool) error {
 	if jsonOut {
-		payload := map[string]any{"mode": "offline", "daemon": false, "socket": socket, "token": token}
+		countries := cfg.Rotate.Pool.Countries
+		if countries == nil {
+			countries = []string{}
+		}
+		payload := map[string]any{
+			"mode":      "offline",
+			"enabled":   cfg.RotateEnabled(),
+			"listen":    cfg.RotateListenAddress(),
+			"slots":     cfg.Rotate.Slots,
+			"service":   cfg.Rotate.Pool.Service,
+			"countries": countries,
+		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return err
@@ -147,9 +147,17 @@ func runRotateStatusOffline(w io.Writer, res *config.Resolved, jsonOut, color bo
 		_, _ = fmt.Fprintln(w, string(raw))
 		return nil
 	}
-	outln(w, ui.Header("🔄 rotation status (offline — daemon not running)", color))
-	_, _ = fmt.Fprintln(w, ui.Chip("socket:", socket, color))
-	_, _ = fmt.Fprintln(w, ui.Chip("token:", token, color))
+	outln(w, ui.Header("🔄 rotation status (offline)", color))
+	if !cfg.RotateEnabled() {
+		_, _ = fmt.Fprintln(w, "rotation: disabled (no [rotate].listen)")
+		return nil
+	}
+	countries := "any"
+	if len(cfg.Rotate.Pool.Countries) > 0 {
+		countries = strings.Join(cfg.Rotate.Pool.Countries, ",")
+	}
+	_, _ = fmt.Fprintf(w, "rotation: listen %s, slots %d, pool service=%s countries=%s\n",
+		cfg.RotateListenAddress(), cfg.Rotate.Slots, cfg.Rotate.Pool.Service, countries)
 	return nil
 }
 
@@ -190,17 +198,29 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
 	_, _ = fmt.Fprintln(w, ui.Chip("listener:", status.Listener, color))
-	_, _ = fmt.Fprintln(w, ui.Chip("hits:", strconv.FormatUint(status.Counters.Hits, 10), color))
 	for _, slot := range status.Slots {
-		_, _ = fmt.Fprintf(w, "slot %d -> %s pinned=%t hits=%d failures=%d repins=%d\n",
-			slot.Index, slot.Tag, slot.Pinned, slot.Hits, slot.Failures, slot.Repins)
+		lastFailure := slot.LastFailure
+		if lastFailure == "" {
+			lastFailure = "-"
+		}
+		_, _ = fmt.Fprintf(w,
+			"slot %d  node=%s  country=%s  city=%s  pinned=%t  hits=%d  failures=%d  repins=%d  last_failure=%s\n",
+			slot.Index, slot.Tag, slot.Country, slot.City,
+			slot.Pinned, slot.Hits, slot.Failures, slot.Repins, lastFailure)
 	}
+	_, _ = fmt.Fprintf(w,
+		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d udp_associations=%d\n",
+		status.Counters.Hits,
+		status.Counters.Retries,
+		status.Counters.HitsFailed,
+		status.Counters.PinsApplied,
+		status.Counters.PinFailures,
+		status.Counters.PoolEmpty,
+		status.Counters.UDPAssociations,
+	)
 	return nil
 }
 
-// newRotatePoliciesCommand lists the compiled return policies and their
-// references from the same config/compiler path the daemon uses, without
-// starting a listener.
 func controlCall(cfg *config.Config, verb string, out any) error {
 	socket := rotate.ControlSocketPath(cfg.DataDir)
 	tokenPath := rotate.ControlTokenPath(cfg.DataDir)

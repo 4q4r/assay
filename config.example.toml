@@ -445,32 +445,14 @@ enabled = true
 #    that runs INSIDE `assay watch`. Disabled is the shipped default: an empty
 #    listen address means no listener, no control socket, no engine — every
 #    other stage stays byte-identical to a build without rotation.
-#    With listen set, the daemon starts the supervisor after the core's
-#    bootstrap phase and stops it before the core. A client connection arriving
-#    before the core health check passes is refused in the client's own
-#    protocol (HTTP 503 + Retry-After: 1 for HTTP, SOCKS5 failure for SOCKS5).
 #    The same listener sniffs SOCKS5 (0x05) and HTTP/CONNECT; SOCKS5 supports
 #    CONNECT and UDP ASSOCIATE (one upstream UDP ASSOCIATE per association,
 #    datagrams > 8192 bytes or fragmented datagrams dropped). The control
 #    socket and bearer token are fixed under <data_dir>/rotate/.
 [rotate]
-listen = ""                 # mixed SOCKS5 + HTTP proxy, loopback host:port (e.g. 127.0.0.1:18080); "" = off
-slots = 8                   # 1..64 rotation slots
+listen = "127.0.0.1:18080"   # mixed SOCKS5 + HTTP proxy; omit = off
+slots = 8                    # 1..64 exits kept pinned
 
 [rotate.pool]
-# The selector is the same predicate set the render uses.
-service = "all"             # all | clean | chatgpt | netflix | youtube
-services = []               # combinations; ANDed unless service_mode = "any"
-service_mode = "all"        # all | any
-return = "cycle"            # named [[rotate.return_policy]], or the built-in "cycle"
-countries = []              # ISO-3166 alpha-2 (or "unknown"); [] = any
-exclude_countries = []
-cities = []                 # [] = any
-exclude_cities = []
-order = "rtt"               # rtt | speed | stable
-limit = 0                   # 0 = no cap
-min_speed_bps = 0           # 0 = unset
-max_rtt_ms = 0              # 0 = unset
-
-# Note: [[rotate.return_policy]] and [[rotate.trigger]] are intentionally omitted from this
-# Task 3 listen/slots/pool example; see rotation design/spec for the full rework.
+service = "all"              # all | clean | chatgpt | netflix | youtube
+countries = []               # ISO 3166-1 alpha-2 or "unknown"; [] = any

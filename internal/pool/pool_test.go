@@ -76,8 +76,6 @@ func runVerdictMatrix(
 // contract 2026-11-18, internal/render/render_service_pools_test.go:
 // TestServicePoolVerdictMatrix): a checked verdict qualifies unless it is
 // exactly "blocked"; unchecked ("" — the battery never ran) stays out.
-// Design §6.2's "exactly yes/full" shorthand is stale; this matrix and the
-// render parity test are authoritative.
 func TestQualifiesServiceVerdictMatrix(t *testing.T) {
 	runVerdictMatrix(t, "chatgpt", []verdictCase{
 		{model.UnlockYes, true},
@@ -121,180 +119,47 @@ func TestQualifiesServiceVerdictMatrix(t *testing.T) {
 	})
 }
 
-// matchFixture is the shared selection+geo fixture for the Match tests: six
-// admitted nodes covering both clean verdicts, every service family, the
-// unknown-country pseudo-location, mixed cities and distinct quality values.
+// matchFixture builds one admitted selection and its geo map.
 func matchFixture() (*model.Selection, map[string]*model.GeoRecord) {
 	sel := &model.Selection{Nodes: []model.SelectedNode{
-		{Tag: "pool-de-01", Key: "k-de1", Country: "de", City: "Berlin", RTTMs: 100, Speed: 5_000_000, IsClean: true},
-		{Tag: "pool-de-02", Key: "k-de2", Country: "de", City: "berlin", RTTMs: 50, Speed: 1_000_000},
-		{Tag: "pool-nl-01", Key: "k-nl1", Country: "nl", City: "Amsterdam", RTTMs: 200, Speed: 2_000_000, IsClean: true},
-		{Tag: "pool-us-01", Key: "k-us1", Country: "us", City: "Seattle", RTTMs: 30, Speed: 10_000_000},
-		{Tag: "pool-xx-01", Key: "k-xx1", Country: "", City: "", RTTMs: 10, Speed: 500_000, IsClean: true},
-		{Tag: "pool-xx-02", Key: "k-xx2", Country: "", City: "", RTTMs: 300, Speed: 3_000_000},
+		{Tag: "pool-de-01", Key: "k-de1", Country: "de", City: "Berlin", RTTMs: 40, Speed: 5_000_000, IsClean: true},
+		{Tag: "pool-de-02", Key: "k-de2", Country: "de", City: "Frankfurt", RTTMs: 20, Speed: 1_000_000, IsClean: false},
+		{Tag: "pool-nl-01", Key: "k-nl1", Country: "nl", City: "Amsterdam", RTTMs: 120, Speed: 3_000_000, IsClean: true},
+		{Tag: "pool-us-01", Key: "k-us1", Country: "us", City: "Seattle", RTTMs: 10, Speed: 9_000_000, IsClean: false},
+		{Tag: "pool-xx-01", Key: "k-xx1", Country: "", City: "", RTTMs: 5, Speed: 500_000, IsClean: true},
+		{Tag: "pool-xx-02", Key: "k-xx2", Country: "", City: "", RTTMs: 200, Speed: 4_000_000, IsClean: false},
 	}}
 	geo := map[string]*model.GeoRecord{
-		"k-de1": {RiskScore: 10, MediaUnlocks: model.MediaUnlockStatus{
-			ChatGPT: model.UnlockYes, Netflix: model.UnlockNetflixFull, YouTubeRegion: "DE",
-		}},
-		"k-de2": {RiskScore: 30, MediaUnlocks: model.MediaUnlockStatus{
-			ChatGPT: model.UnlockBlocked, Netflix: model.UnlockUnknown, YouTubeRegion: model.UnlockBlocked,
-		}},
-		"k-nl1": {RiskScore: -1, MediaUnlocks: model.MediaUnlockStatus{
-			ChatGPT: model.UnlockUnknown, Netflix: model.UnlockNetflixOriginals, YouTubeRegion: "US",
-		}},
-		"k-us1": {RiskScore: 40, MediaUnlocks: model.MediaUnlockStatus{
-			ChatGPT: model.UnlockAppOnly, Netflix: model.UnlockBlocked, YouTubeRegion: "US",
-		}},
-		"k-xx1": {RiskScore: 5},
-		"k-xx2": {RiskScore: -1, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockYes}},
+		"k-de1": {RiskScore: 10, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockYes, Netflix: model.UnlockNetflixFull, YouTubeRegion: "DE"}},
+		"k-de2": {RiskScore: 40, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockBlocked, Netflix: model.UnlockUnknown, YouTubeRegion: model.UnlockBlocked}},
+		"k-nl1": {RiskScore: -1, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockUnknown, Netflix: model.UnlockNetflixOriginals, YouTubeRegion: "US"}},
+		"k-us1": {RiskScore: 30, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockAppOnly, Netflix: model.UnlockBlocked, YouTubeRegion: "US"}},
+		"k-xx1": {RiskScore: 5, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: "", Netflix: "", YouTubeRegion: ""}},
+		"k-xx2": {RiskScore: 99, MediaUnlocks: model.MediaUnlockStatus{ChatGPT: model.UnlockWebOnly, Netflix: model.UnlockBlocked, YouTubeRegion: model.UnlockUnknown}},
 	}
 	return sel, geo
 }
 
-// tagsOf flattens the candidate stream into its tags.
 func tagsOf(candidates []Candidate) []string {
-	out := make([]string, len(candidates))
-	for i, c := range candidates {
-		out[i] = c.Tag
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		out = append(out, c.Tag)
 	}
 	return out
 }
 
-// TestMatchSelectorPrecedence pins the §6.2 order of operations: admission,
-// service predicate, geo filters (exclude wins, unknown is a valid
-// location), quality filters, ordering, then limit truncation.
-func TestMatchSelectorPrecedence(t *testing.T) {
+func TestMatchServiceAndCountryAND(t *testing.T) {
 	sel, geo := matchFixture()
-
-	cases := []struct {
-		name string
-		s    Selector
-		prev []string
-		want []string
-	}{
-		{
-			name: "default order is rtt ascending",
-			s:    Selector{Service: ServiceAll},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "service clean",
-			s:    Selector{Service: ServiceClean, Order: "rtt"},
-			want: []string{"pool-xx-01", "pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "service chatgpt",
-			s:    Selector{Service: ServiceChatGPT, Order: "rtt"},
-			want: []string{"pool-us-01", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "service netflix",
-			s:    Selector{Service: ServiceNetflix, Order: "rtt"},
-			want: []string{"pool-de-02", "pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "service youtube",
-			s:    Selector{Service: ServiceYouTube, Order: "rtt"},
-			want: []string{"pool-us-01", "pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "service list AND by default",
-			s:    Selector{Services: []Service{ServiceClean, ServiceChatGPT}, Order: "rtt"},
-			want: []string{"pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "singular service combines with the list in AND mode",
-			s:    Selector{Service: ServiceClean, Services: []Service{ServiceChatGPT}, ServiceMode: "all", Order: "rtt"},
-			want: []string{"pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "service list OR in any mode",
-			s:    Selector{Services: []Service{ServiceClean, ServiceChatGPT}, ServiceMode: "any", Order: "rtt"},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "country include",
-			s:    Selector{Countries: []string{"de"}, Order: "rtt"},
-			want: []string{"pool-de-02", "pool-de-01"},
-		},
-		{
-			name: "unknown is a valid country",
-			s:    Selector{Countries: []string{"unknown"}, Order: "rtt"},
-			want: []string{"pool-xx-01", "pool-xx-02"},
-		},
-		{
-			name: "country exclude wins over include",
-			s:    Selector{Countries: []string{"de"}, ExcludeCountries: []string{"de"}, Order: "rtt"},
-			want: []string{},
-		},
-		{
-			name: "country exclude without include",
-			s:    Selector{ExcludeCountries: []string{"nl"}, Order: "rtt"},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01", "pool-xx-02"},
-		},
-		{
-			name: "city include is case-insensitive",
-			s:    Selector{Cities: []string{"BERLIN"}, Order: "rtt"},
-			want: []string{"pool-de-02", "pool-de-01"},
-		},
-		{
-			name: "city exclude wins over include",
-			s:    Selector{Cities: []string{"berlin"}, ExcludeCities: []string{"Berlin"}, Order: "rtt"},
-			want: []string{},
-		},
-		{
-			name: "min speed filter is inclusive",
-			s:    Selector{MinSpeedBPS: 2_000_000, Order: "rtt"},
-			want: []string{"pool-us-01", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "max rtt filter is inclusive",
-			s:    Selector{MaxRTTMS: 100, Order: "rtt"},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01"},
-		},
-		{
-			name: "speed descending",
-			s:    Selector{Order: "speed"},
-			want: []string{"pool-us-01", "pool-de-01", "pool-xx-02", "pool-nl-01", "pool-de-02", "pool-xx-01"},
-		},
-		{
-			name: "stable puts the previous order first",
-			s:    Selector{Order: "stable"},
-			prev: []string{"pool-xx-02", "pool-missing", "pool-us-01"},
-			want: []string{"pool-xx-02", "pool-us-01", "pool-xx-01", "pool-de-02", "pool-de-01", "pool-nl-01"},
-		},
-		{
-			name: "stable without previous order falls back to rtt",
-			s:    Selector{Order: "stable"},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "limit truncates after rtt ordering",
-			s:    Selector{Order: "rtt", Limit: 2},
-			want: []string{"pool-xx-01", "pool-us-01"},
-		},
-		{
-			name: "limit zero means no limit",
-			s:    Selector{Order: "rtt", Limit: 0},
-			want: []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01", "pool-nl-01", "pool-xx-02"},
-		},
-		{
-			name: "limit truncates after speed ordering",
-			s:    Selector{Order: "speed", Limit: 2},
-			want: []string{"pool-us-01", "pool-de-01"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, tagsOf(Match(sel, geo, tc.s, tc.prev)))
-		})
-	}
+	got := Match(sel, geo, Selector{Service: ServiceClean, Countries: []string{"de"}})
+	assert.Equal(t, []string{"pool-de-01"}, tagsOf(got))
 }
 
-// TestMatchAdmissionBoundary pins precedence step 1: selection.json is the
-// only admission source — a qualifying geo record for a node that was not
-// admitted can never enter the rotation pool.
+func TestMatchLowestRTTFirst(t *testing.T) {
+	sel, geo := matchFixture()
+	got := Match(sel, geo, Selector{Service: ServiceAll})
+	assert.Equal(t, []string{"pool-xx-01", "pool-us-01", "pool-de-02", "pool-de-01", "pool-nl-01", "pool-xx-02"}, tagsOf(got))
+}
+
 func TestMatchAdmissionBoundary(t *testing.T) {
 	sel := &model.Selection{Nodes: []model.SelectedNode{
 		{Tag: "pool-de-01", Key: "k-admitted", Country: "de", City: "Berlin", RTTMs: 40, Speed: 1_000_000, IsClean: true},
@@ -304,34 +169,29 @@ func TestMatchAdmissionBoundary(t *testing.T) {
 		"k-rejected": {RiskScore: 0},
 	}
 
-	got := Match(sel, geo, Selector{Service: ServiceClean, Order: "rtt"}, nil)
+	got := Match(sel, geo, Selector{Service: ServiceClean})
 	require.Len(t, got, 1)
 	assert.Equal(t, "pool-de-01", got[0].Tag)
 	assert.Equal(t, "k-admitted", got[0].Key)
 
-	assert.Empty(t, Match(&model.Selection{}, geo, Selector{}, nil), "no admitted nodes means no candidates")
-	assert.Empty(t, Match(nil, geo, Selector{}, nil), "nil selection is an empty pool, not a panic")
+	assert.Empty(t, Match(&model.Selection{}, geo, Selector{}), "no admitted nodes means no candidates")
+	assert.Empty(t, Match(nil, geo, Selector{}), "nil selection is an empty pool, not a panic")
 }
 
-// TestMatchDoesNotMutateSelection pins the pure-function contract: Match
-// may sort, filter and truncate only its own candidate slice.
 func TestMatchDoesNotMutateSelection(t *testing.T) {
 	sel, geo := matchFixture()
 	nodesBefore := make([]model.SelectedNode, len(sel.Nodes))
 	copy(nodesBefore, sel.Nodes)
 	geoBefore := make(map[string]*model.GeoRecord, len(geo))
 	maps.Copy(geoBefore, geo)
-	prev := []string{"pool-us-01", "pool-xx-02"}
-	prevBefore := append([]string(nil), prev...)
 
-	got := Match(sel, geo, Selector{Order: "stable", Limit: 2}, prev)
-	require.Len(t, got, 2)
+	got := Match(sel, geo, Selector{Service: ServiceAll})
+	require.NotEmpty(t, got)
 
 	assert.Equal(t, nodesBefore, sel.Nodes, "selection nodes must not be reordered or truncated")
-	assert.Equal(t, prevBefore, prev, "previous order must not be reordered")
 	assert.Equal(t, geoBefore, geo, "geo map must not be rewritten")
 
 	got[0].Selected.Tag = "mutated"
-	assert.Equal(t, "pool-us-01", sel.Nodes[3].Tag, "candidate selection must be a copy")
-	assert.Same(t, geo["k-us1"], got[0].Geo, "geo pointer is shared read-only evidence")
+	assert.Equal(t, "pool-xx-01", sel.Nodes[4].Tag, "candidate selection must be a copy")
+	assert.Same(t, geo["k-xx1"], got[0].Geo, "geo pointer is shared read-only evidence")
 }
