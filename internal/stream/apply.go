@@ -129,7 +129,9 @@ func (s *Session) applyCycle() error {
 
 // runAfterCoreApply invokes the optional post-apply rotation hook. Errors are
 // logged and do not fail the cycle: the readiness gate keeps refusing and
-// retrying the re-apply until the pins are back (design §4.4).
+// retrying the re-apply until the pins are back (design §4.4). The wave tail
+// and the daemon's readiness state own recovery — this hook never disables
+// streaming and never hands ownership anywhere.
 func (s *Session) runAfterCoreApply(ctx context.Context) {
 	if s.cfg.AfterCoreApply == nil {
 		return
