@@ -9,10 +9,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sort"
 	"strconv"
-	"strings"
 	"sync/atomic"
 
 	"assay/internal/config"
@@ -163,7 +163,7 @@ func reapplyRotationAfterReplace(ctx context.Context, cfg *config.Config) error 
 	}
 	//nolint:contextcheck // controlCall is the status-only control socket client; it owns its own dial timeout
 	if err := controlCall(cfg, "status", &st); err != nil {
-		if strings.HasPrefix(err.Error(), "daemon not running:") {
+		if errors.Is(err, errControlDaemonAbsent) {
 			// No daemon/control socket: nothing to reapply.
 			return nil
 		}

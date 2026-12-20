@@ -221,17 +221,24 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	return nil
 }
 
+// errControlDaemonAbsent reports that no daemon/control endpoint is
+// reachable: the control-token file is unreadable or the control socket
+// cannot be dialed. Callers that treat a missing daemon as a legitimate
+// no-op match it with errors.Is; every other control failure is a protocol
+// failure against a live daemon and must surface.
+var errControlDaemonAbsent = errors.New("daemon not running")
+
 func controlCall(cfg *config.Config, verb string, out any) error {
 	socket := rotate.ControlSocketPath(cfg.DataDir)
 	tokenPath := rotate.ControlTokenPath(cfg.DataDir)
 	rawToken, err := os.ReadFile(tokenPath)
 	if err != nil {
-		return fmt.Errorf("daemon not running: control token %s is unavailable: %w", tokenPath, err)
+		return fmt.Errorf("%w: control token %s is unavailable: %w", errControlDaemonAbsent, tokenPath, err)
 	}
 	dialer := &net.Dialer{Timeout: rotateDialTimeout}
 	conn, err := dialer.DialContext(context.Background(), "unix", socket)
 	if err != nil {
-		return fmt.Errorf("daemon not running: %w", err)
+		return fmt.Errorf("%w: %w", errControlDaemonAbsent, err)
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(rotateCallTimeout))
