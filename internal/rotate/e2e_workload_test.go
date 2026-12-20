@@ -1,0 +1,221 @@
+//go:build e2e
+
+package rotate
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"assay/internal/model"
+	"assay/internal/pool"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMixedListenerWorkloadE2E closes the two end-to-end cases the
+// verification contract lost with an earlier task's deleted file (ledger
+// R48): hits cycled across the pinned slots through the mixed listener, and
+// UDP passed through a SOCKS5 UDP ASSOCIATE whose reply carries the origin's
+// address. It boots the reduced configuration on the pinned core exactly like
+// the other fixture tests, keeps every hop on loopback, and doubles as the
+// pprof workload for the Task 7 profiling pass.
+func TestMixedListenerWorkloadE2E(t *testing.T) {
+	fixture := e2eNewFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	defer cancel()
+
+	var logs safeLog
+	engine, err := New(EngineConfig{
+		Slots:            2,
+		BalancerPrefix:   "rot_",
+		Selector:         pool.Selector{Service: pool.ServiceAll},
+		SecretFile:       fixture.secretPath,
+		FirstByteTimeout: 2 * time.Second,
+		RepinInterval:    10 * time.Second,
+	}, EngineDeps{Core: HotapplyCore{Client: fixture.client}, Clock: realClock{}, LogOut: &logs})
+	require.NoError(t, err)
+	engine.Update(&model.Selection{Nodes: []model.SelectedNode{
+		{Tag: "pool-test-01", Key: "workload-a", RTTMs: 10},
+		{Tag: "pool-test-02", Key: "workload-b", RTTMs: 20},
+	}}, nil, []string{"pool-test-01", "pool-test-02"})
+	require.NoErrorf(t, engine.ReapplyPins(ctx), "core log:\n%s", fixture.stderr.tail())
+
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
+	}})
+	// The association relay must reach the core's in-rot-udp SOCKS inbound on
+	// the fixture's reserved port, not the compiled-in default.
+	srv.internalUDPPort = fixture.udpPort
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srvDone := make(chan error, 1)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	go func() { srvDone <- srv.Serve(serveCtx, serveCtx, ln) }()
+	t.Cleanup(func() {
+		serveCancel()
+		_ = ln.Close()
+		if err := <-srvDone; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+
+	// Phase 1: plain-HTTP hits through the mixed listener. Every fresh
+	// connection is one hit, and consecutive hits must walk the pinned exit
+	// set in rotation order.
+	const httpHits = 200
+	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
+		Timeout:   10 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	httpExits := make([]string, 0, httpHits)
+	for i := range httpHits {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.test/exit", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoErrorf(t, err, "plain hit %d failed; core log:\n%s", i, fixture.stderr.tail())
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoErrorf(t, readErr, "plain hit %d body read failed", i)
+		require.Equalf(t, http.StatusOK, resp.StatusCode,
+			"plain hit %d: body %q; core log:\n%s", i, body, fixture.stderr.tail())
+		httpExits = append(httpExits, resp.Header.Get("X-Exit"))
+	}
+	assertRotationOrder(t, httpExits, "plain_http", fixture.stderr.tail())
+
+	// Phase 2: CONNECT hits tunnel through the same pinned exits. The tunnel
+	// payload is a plain GET the fixture exit's upstream answers, so the
+	// response's X-Exit names the slot's exit.
+	const connectHits = 200
+	connectExits := make([]string, 0, connectHits)
+	for i := range connectHits {
+		connectExits = append(connectExits, connectWorkloadHit(ctx, t, ln.Addr().String(), i, fixture))
+	}
+	assertRotationOrder(t, connectExits, "connect", fixture.stderr.tail())
+
+	// Phase 3: one SOCKS5 UDP ASSOCIATE round trip. The slot balancers are
+	// re-pointed at the fixture's SOCKS UDP exits (the HTTP phases are
+	// complete, so the overrides are free to move).
+	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_0", "pool-udp-01"), "core log:\n%s", fixture.stderr.tail())
+	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_1", "pool-udp-02"), "core log:\n%s", fixture.stderr.tail())
+
+	payload, source := udpAssociateWorkloadRoundTrip(ctx, t, ln.Addr().String(), fixture)
+	assert.Equal(t, fixture.echoAddr.String(), source.String(),
+		"the reply must carry the origin's (echo's) address")
+	assert.Contains(t, string(payload), "echo=ping-workload",
+		"the echo must return the original payload")
+	exitPayload := string(payload)
+	assert.True(t,
+		strings.Contains(exitPayload, "exit=127.0.0.2") || strings.Contains(exitPayload, "exit=127.0.0.3"),
+		"the datagram must leave through one of the pinned UDP exits; payload %q", exitPayload)
+
+	counters := engine.Counters()
+	assert.GreaterOrEqual(t, counters.Hits, uint64(httpHits+connectHits),
+		"every hit must be counted")
+	assert.EqualValues(t, 0, counters.Retries, "a healthy workload must not retry")
+	assert.EqualValues(t, 0, counters.HitsFailed, "a healthy workload must not fail hits")
+	assert.EqualValues(t, 1, counters.UDPAssociations, "exactly one association")
+}
+
+// assertRotationOrder checks that every hit landed on the pinned exit set and
+// that consecutive hits alternated between the two exits in rotation order
+// (slot 0 first: the ring starts at the first pinned slot).
+func assertRotationOrder(t *testing.T, exits []string, phase, coreLog string) {
+	t.Helper()
+	for i, exit := range exits {
+		want := "exit-01"
+		if i%2 == 1 {
+			want = "exit-02"
+		}
+		require.Equalf(t, want, exit, "%s hit %d landed on %q, rotation order violated; core log:\n%s", phase, i, exit, coreLog)
+	}
+}
+
+// connectWorkloadHit drives one client CONNECT through the mixed listener and
+// returns the X-Exit the tunneled response carries.
+func connectWorkloadHit(ctx context.Context, t *testing.T, addr string, index int, fixture *e2eFixture) string {
+	t.Helper()
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	require.NoErrorf(t, err, "connect hit %d dial failed; core log:\n%s", index, fixture.stderr.tail())
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	_, err = io.WriteString(conn, "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n")
+	require.NoErrorf(t, err, "connect hit %d write failed", index)
+	br := bufio.NewReader(conn)
+	tunnelResp, err := http.ReadResponse(br, nil)
+	require.NoErrorf(t, err, "connect hit %d reply read failed; core log:\n%s", index, fixture.stderr.tail())
+	_ = tunnelResp.Body.Close()
+	require.Equalf(t, http.StatusOK, tunnelResp.StatusCode,
+		"connect hit %d tunnel refused: %d; core log:\n%s", index, tunnelResp.StatusCode, fixture.stderr.tail())
+
+	_, err = io.WriteString(conn, "GET /exit HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+	require.NoErrorf(t, err, "connect hit %d tunnel write failed", index)
+	innerResp, err := http.ReadResponse(br, nil)
+	require.NoErrorf(t, err, "connect hit %d response read failed; core log:\n%s", index, fixture.stderr.tail())
+	body, readErr := io.ReadAll(innerResp.Body)
+	_ = innerResp.Body.Close()
+	require.NoErrorf(t, readErr, "connect hit %d body read failed", index)
+	require.Equalf(t, http.StatusOK, innerResp.StatusCode,
+		"connect hit %d: body %q; core log:\n%s", index, body, fixture.stderr.tail())
+	return innerResp.Header.Get("X-Exit")
+}
+
+// udpAssociateWorkloadRoundTrip opens one SOCKS5 UDP ASSOCIATE through the
+// mixed listener, sends one datagram to the shared echo and returns the reply
+// payload with its source address.
+func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr string, fixture *e2eFixture) ([]byte, *net.UDPAddr) {
+	t.Helper()
+	var d net.Dialer
+	control, err := d.DialContext(ctx, "tcp", addr)
+	require.NoErrorf(t, err, "associate dial failed; core log:\n%s", fixture.stderr.tail())
+	defer func() { _ = control.Close() }()
+	_ = control.SetDeadline(time.Now().Add(10 * time.Second))
+
+	_, err = control.Write([]byte{0x05, 0x01, 0x00})
+	require.NoError(t, err)
+	method := make([]byte, 2)
+	_, err = io.ReadFull(control, method)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x05, 0x00}, method, "the listener must accept no-auth")
+
+	_, err = control.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	require.NoError(t, err)
+	reply := make([]byte, 4)
+	_, err = io.ReadFull(control, reply)
+	require.NoErrorf(t, err, "associate reply read failed; core log:\n%s", fixture.stderr.tail())
+	require.Equal(t, byte(0x05), reply[0])
+	require.Equal(t, byte(0x00), reply[1], "associate reply code")
+	require.Equal(t, byte(0x01), reply[3], "the bind address must be IPv4")
+	portBuf := make([]byte, 2)
+	_, err = io.ReadFull(control, portBuf)
+	require.NoError(t, err)
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(portBuf))}
+
+	clientUDP := mustUDPListener(t)
+	frame := encodeSOCKS5UDPDatagram(fixture.echoAddr, []byte("ping-workload"))
+	_, err = clientUDP.WriteToUDP(frame, relayAddr)
+	require.NoError(t, err)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := clientUDP.ReadFromUDP(buf)
+	require.NoErrorf(t, err, "no UDP reply; core log:\n%s", fixture.stderr.tail())
+	payload, source, frag, ok := decodeSOCKS5UDPDatagram(ctx, buf[:n])
+	require.True(t, ok, "reply datagram not decodable")
+	require.EqualValues(t, 0, frag, "reply must not be fragmented")
+	require.NotNil(t, source)
+	return payload, source
+}
