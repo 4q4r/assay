@@ -172,12 +172,16 @@ func reportBenchOverrides(b *testing.B, core *fakeCore, before int) {
 }
 
 // benchProxy boots the real Server over a pinned engine with the in-process
-// fakeUpstream as the Dial seam, listening on an ephemeral loopback port. It
-// is the client-facing half of the relay benchmarks.
-func benchProxy(b *testing.B, up *fakeUpstream, slots int) net.Addr {
+// benchUpstream behind the Dial seam, listening on an ephemeral loopback
+// port. It is the client-facing half of the relay benchmarks.
+func benchProxy(b *testing.B, up *benchUpstream, slots int) net.Addr {
 	b.Helper()
 	engine, _ := benchEngine(b, slots)
-	server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
+	dial := func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(dialCtx, "tcp", up.addr())
+	}
+	server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: dial})
 	var lc net.ListenConfig
 	listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -197,47 +201,105 @@ func benchProxy(b *testing.B, up *fakeUpstream, slots int) net.Addr {
 	return listener.Addr()
 }
 
-// benchRoundTrip writes one request, reads one response body and closes.
-func benchRoundTrip(b *testing.B, addr net.Addr, raw string) {
+// benchUpstream is the in-process upstream for the relay benchmarks: one
+// persistent loopback listener; every accepted connection serves one CONNECT
+// handshake, one forwarded request and closes — the exact shape fakeUpstream
+// serves the proxy in the unit tests. A persistent listener (instead of the
+// per-dial tcpConnPair) keeps the benchmark's ephemeral-port churn at one
+// dial per request: short-lived listeners plus per-iteration client dials
+// exhaust the local port range mid-benchmark and the numbers become a kernel
+// port-scan measurement.
+type benchUpstream struct {
+	listener net.Listener
+}
+
+func newBenchUpstream(b *testing.B) *benchUpstream {
 	b.Helper()
-	var d net.Dialer
-	d.Timeout = 5 * time.Second
-	conn, err := d.DialContext(context.Background(), "tcp", addr.String())
+	var lc net.ListenConfig
+	listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatalf("dial: %v", err)
+		b.Fatalf("upstream listen: %v", err)
 	}
+	up := &benchUpstream{listener: listener}
+	go up.serve()
+	b.Cleanup(func() { _ = listener.Close() })
+	return up
+}
+
+func (u *benchUpstream) addr() string { return u.listener.Addr().String() }
+
+func (u *benchUpstream) serve() {
+	for {
+		conn, err := u.listener.Accept()
+		if err != nil {
+			return
+		}
+		go u.handle(conn)
+	}
+}
+
+// handle answers one CONNECT handshake, consumes one forwarded request and
+// writes one scripted response.
+func (u *benchUpstream) handle(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	br := bufio.NewReader(conn)
-	if _, err := conn.Write([]byte(raw)); err != nil {
-		b.Fatalf("write: %v", err)
+	if _, _, err := readRawHead(br); err != nil {
+		return
 	}
-	resp, err := http.ReadResponse(br, nil)
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+		return
+	}
+	_, head, err := readRawHead(br)
 	if err != nil {
-		b.Fatalf("read response: %v", err)
+		return
 	}
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		b.Fatalf("read body: %v", err)
+	framing, err := requestFraming(head)
+	if err != nil {
+		return
 	}
-	_ = resp.Body.Close()
+	if _, err := readRawBody(br, framing); err != nil {
+		return
+	}
+	_, _ = conn.Write((fakeReply{status: http.StatusOK, body: "ok"}).raw())
 }
 
 // BenchmarkFirstFlightRelay measures the CONNECT tunnel and the plain-HTTP
-// relay with first-flight retention against the in-process upstream: one full
-// proxy round trip per iteration over real loopback sockets.
+// relay with first-flight retention against the in-process upstream. The
+// plain-HTTP sub-benchmark drives keep-alive requests over one client
+// connection (one fresh tunnel per hit is the proxy's own design and is
+// included); CONNECT needs a fresh connection per hit by protocol shape.
 func BenchmarkFirstFlightRelay(b *testing.B) {
-	up := &fakeUpstream{tcp: true}
+	up := newBenchUpstream(b)
 	addr := benchProxy(b, up, 8)
 
 	b.Run("plain_http", func(b *testing.B) {
-		request := "GET http://example.test/bench HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+		var d net.Dialer
+		d.Timeout = 5 * time.Second
+		conn, err := d.DialContext(context.Background(), "tcp", addr.String())
+		if err != nil {
+			b.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		br := bufio.NewReader(conn)
+		request := "GET http://example.test/bench HTTP/1.1\r\nHost: example.test\r\n\r\n"
 		for b.Loop() {
-			benchRoundTrip(b, addr, request)
+			if _, err := conn.Write([]byte(request)); err != nil {
+				b.Fatalf("write: %v", err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				b.Fatalf("read response: %v", err)
+			}
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				b.Fatalf("read body: %v", err)
+			}
+			_ = resp.Body.Close()
 		}
 	})
 
 	b.Run("connect", func(b *testing.B) {
 		connect := "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
-		inner := "GET /bench HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+		inner := "GET /bench HTTP/1.1\r\nHost: example.test\r\n\r\n"
 		for b.Loop() {
 			var d net.Dialer
 			d.Timeout = 5 * time.Second
