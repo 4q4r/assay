@@ -405,6 +405,103 @@ func TestNextSlotExhaustionDoesNotCountPoolEmpty(t *testing.T) {
 	assert.EqualValues(t, 0, e.Counters().PoolEmpty, "an exhausted pinned set is not a pool-empty event")
 }
 
+// TestReapplyPinsKeepsEvictedSlotWaiting pins the review's P1 path: after an
+// eviction with no unused node, a generation-change ReapplyPins must not
+// re-apply the dead tag nor hand the slot back to rotation — a slot waiting
+// for a node no slot uses holds no pin to re-apply (design §4.4).
+func TestReapplyPinsKeepsEvictedSlotWaiting(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	// Evict slot 0; with no unused candidate it waits unpinned.
+	h := e.StartHit("x.example:443")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s0, AttemptZeroByte)
+	h.Report(s1, AttemptDelivered)
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+	e.mu.Lock()
+	require.False(t, e.slots[0].pinned)
+	require.True(t, e.slots[0].pendingRepin)
+	e.mu.Unlock()
+
+	// A routing replace re-applies only slots that hold a pin.
+	before := len(core.Calls())
+	require.NoError(t, e.ReapplyPins(context.Background()))
+	calls := core.Calls()[before:]
+	assert.NotContains(t, calls, "rot_0->n1", "no override may target the dead tag of a waiting slot")
+	assert.Contains(t, calls, "rot_1->n2", "the pinned slot is still re-applied")
+
+	e.mu.Lock()
+	pinned := e.slots[0].pinned
+	pending := e.slots[0].pendingRepin
+	e.mu.Unlock()
+	assert.False(t, pinned, "the waiting slot stays unpinned across ReapplyPins")
+	assert.True(t, pending, "the slot keeps waiting for a node no slot uses")
+
+	// Rotation never hands the waiting slot out.
+	for range 3 {
+		hh := e.StartHit("y.example:443")
+		s, err := hh.NextSlot()
+		require.NoError(t, err)
+		assert.Equal(t, 1, s.Index)
+		assert.Equal(t, "n2", s.Tag)
+		hh.Report(s, AttemptDelivered)
+	}
+}
+
+// TestUpdateSameSetKeepsEvictedSlotWaiting pins the review's P2 path: an
+// Update whose candidate set still contains the dead node must not re-mark
+// the waiting slot pinned on it — the slot stays unpinned and skipped by
+// rotation until a node no slot uses appears (design §4.4).
+func TestUpdateSameSetKeepsEvictedSlotWaiting(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 2)
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	// Evict slot 0; with no unused candidate it waits unpinned.
+	h := e.StartHit("x.example:443")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s0, AttemptZeroByte)
+	h.Report(s1, AttemptDelivered)
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+	e.mu.Lock()
+	require.False(t, e.slots[0].pinned)
+	require.True(t, e.slots[0].pendingRepin)
+	e.mu.Unlock()
+
+	// The same candidate set arrives again: the dead node must not return.
+	before := len(core.Calls())
+	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
+	delta := core.Calls()[before:]
+	assert.NotContains(t, delta, "rot_0->n1", "no override may target the dead tag during publish")
+
+	e.mu.Lock()
+	pinned := e.slots[0].pinned
+	pending := e.slots[0].pendingRepin
+	e.mu.Unlock()
+	assert.False(t, pinned, "the same-candidate publish must not re-pin the waiting slot")
+	assert.True(t, pending, "the slot keeps waiting for a node no slot uses")
+
+	// Rotation never hands the waiting slot out.
+	for range 3 {
+		hh := e.StartHit("z.example:443")
+		s, err := hh.NextSlot()
+		require.NoError(t, err)
+		assert.Equal(t, 1, s.Index)
+		assert.Equal(t, "n2", s.Tag)
+		hh.Report(s, AttemptDelivered)
+	}
+}
+
 func TestRotationKeyNormalization(t *testing.T) {
 	assert.Equal(t, "example.com:443", RotationKey("Example.COM.", "443"))
 	assert.Equal(t, RotationKey("example.com", "443"), RotationKey("EXAMPLE.COM.", "443"))

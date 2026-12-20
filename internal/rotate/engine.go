@@ -279,8 +279,16 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 		}
 		if idx := candidateIndex(candidates, slot.node.key); idx >= 0 {
 			slot.node = candidateNode(candidates[idx])
-			slot.pinned = true
-			slot.pendingRepin = false
+			// Evicted and still waiting for a node no slot uses (design
+			// §4.4): a candidate set that adds no node is no cure. The slot
+			// stays unpinned on its old binding and is skipped by rotation;
+			// the re-pin worker moves it to an unused node when one appears.
+			// The old node stays in the used set, so no other slot picks it
+			// up either.
+			if !slot.pendingRepin {
+				slot.pinned = true
+				slot.pendingRepin = false
+			}
 			kept[i] = slot
 			used[slot.node.key] = struct{}{}
 			continue
@@ -339,7 +347,9 @@ func (e *Engine) applyPins(ctx context.Context) {
 	}
 	var pins []pin
 	for i, slot := range e.slots {
-		if slot.node.key == "" || slot.pinned {
+		// A slot evicted and waiting for a node no slot uses holds no pin:
+		// re-applying it would resurrect the dead tag (design §4.4).
+		if slot.node.key == "" || slot.pinned || slot.pendingRepin {
 			continue
 		}
 		pins = append(pins, pin{index: i, balancer: e.defs[i].balancer, tag: slot.node.tag})
@@ -372,7 +382,13 @@ func (e *Engine) applyPins(ctx context.Context) {
 
 func (e *Engine) pinsAllAppliedLocked() bool {
 	for _, slot := range e.slots {
-		if slot.node.key != "" && !slot.pinned {
+		if slot.node.key == "" || slot.pendingRepin {
+			// No pin to hold: the slot is unassigned, or evicted and
+			// waiting for a node no slot uses (design §4.4). It must not
+			// block readiness — rotation keeps serving on the other slots.
+			continue
+		}
+		if !slot.pinned {
 			return false
 		}
 	}
@@ -389,7 +405,10 @@ func (e *Engine) ReapplyPins(ctx context.Context) error {
 	}
 	var pins []pin
 	for i, slot := range e.slots {
-		if slot.node.key == "" {
+		// Re-apply only slots that hold a pin. A slot evicted and waiting
+		// for a node no slot uses is unpinned on purpose: re-applying its
+		// dead tag would hand it back to rotation (design §4.4).
+		if slot.node.key == "" || slot.pendingRepin {
 			continue
 		}
 		pins = append(pins, pin{index: i, balancer: e.defs[i].balancer, tag: slot.node.tag})
