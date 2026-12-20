@@ -340,6 +340,55 @@ func TestManualApplyReappliesPinsFromDaemonStatus(t *testing.T) {
 		assert.Contains(t, s, "api bo --server 127.0.0.1:10085 -b rot_0 pool-de-01")
 		assert.Contains(t, s, "api bo --server 127.0.0.1:10085 -b rot_1 pool-de-02")
 	})
+
+	t.Run("live daemon protocol failure surfaces, no override executed", func(t *testing.T) {
+		dir := rotationTestDir(t)
+		cfg := &config.Config{DataDir: dir}
+		cfg.Core.APIPort = 10085
+		uninstallRotationState()
+
+		// The fake core is THIS test binary re-executed in argv_log helper
+		// mode; the log staying absent after the call proves no override was
+		// executed against the core.
+		bin, err := os.Executable()
+		require.NoError(t, err)
+		logPath := filepath.Join(dir, "api.log")
+		t.Setenv(cliFakeModeEnv, cliFakeModeArgvLog)
+		t.Setenv(cliArgvLogPathEnv, logPath)
+		cfg.Core.XrayBin = bin
+
+		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlSocketPath(dir)), 0o700))
+		socket := rotate.ControlSocketPath(dir)
+		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlTokenPath(dir)), 0o700))
+		require.NoError(t, os.WriteFile(rotate.ControlTokenPath(dir), []byte("tok"), 0o600))
+		listenCfg := &net.ListenConfig{}
+		ln, err := listenCfg.Listen(context.Background(), "unix", socket)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = bufio.NewReader(conn).ReadBytes('\n')
+			// A reachable daemon answering garbage is a protocol failure:
+			// not a valid status reply, not an error object — it must never
+			// be mistaken for the absent-daemon no-op.
+			_, _ = conn.Write([]byte("garbage\n"))
+		}()
+
+		err = reapplyRotationAfterReplace(context.Background(), cfg)
+		<-done
+		require.Error(t, err, "a live daemon's protocol failure must surface to the caller")
+		require.NotErrorIs(t, err, errControlDaemonAbsent,
+			"a protocol failure must not be classified as the absent-daemon no-op")
+		require.NoFileExists(t, logPath, "no override may be executed after the control failure")
+	})
 }
 
 func TestApplyNotHotCapableFailsLoudNamingSections(t *testing.T) {

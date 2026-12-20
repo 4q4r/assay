@@ -193,19 +193,22 @@ func TestReapplyAfterGenerationChange(t *testing.T) {
 	require.Eventually(t, func() bool { return calls() > stableCalls }, 5*time.Second, 10*time.Millisecond)
 	assert.True(t, sup.listener.ready.Load(), "the re-apply for the new generation restores readiness")
 
-	// A generation completing while the re-apply is in flight must cost one
-	// more round before readiness returns: the hook bumps the generation
-	// during every re-apply, so the round that handled generation 4 hands
-	// generation 5 to the next round instead of publishing readiness.
+	// Convergence check of the poller under a generation change that
+	// completes during the re-apply: the hook bumps the generation during
+	// every re-apply, so handling generation 4 hands generation 5 to a
+	// second round before readiness converges again. This scenario alone
+	// does NOT discriminate the generation re-read (it converges with the
+	// re-read removed, review fix1 N1); the deterministic discriminator is
+	// TestReadinessReapplyRaceWithNewGeneration below.
 	engine.mu.Lock()
 	engine.onReapply = func() { gate.emitGeneration(5) }
 	engine.mu.Unlock()
 	stableCalls = calls()
 	gate.emitGeneration(4)
 	require.Eventually(t, func() bool { return calls() >= stableCalls+2 }, 5*time.Second, 10*time.Millisecond,
-		"the in-flight generation change must force a second re-apply round")
+		"the in-flight generation change must converge through a second re-apply round")
 	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond,
-		"readiness returns only after the newer generation has been re-applied")
+		"readiness converges after the newer generation has been re-applied")
 }
 
 // TestReadinessReapplyRaceWithNewGeneration pins the Minor-1 tightening
