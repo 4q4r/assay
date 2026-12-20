@@ -161,7 +161,7 @@ type Config struct {
 	// BalancerTolerance is the leastLoad tolerance on country AND city pool
 	// balancers (default 0.2). Deliberately unbounded (owner ruling).
 	BalancerTolerance float64
-	// Rotation carries the rotation-surface inputs (design §5.2–§5.4, §18.3):
+	// Rotation carries the rotation-surface inputs (design §4.3):
 	// when non-nil and Enabled, RenderOwnConfig emits the loopback in-rot HTTP
 	// inbound with one account per slot, one leastLoad balancer per slot whose
 	// selector matches no outbound and whose fallback is block (a balancer
@@ -187,7 +187,7 @@ type RotationRender struct {
 }
 
 // enabled reports whether the rotation surface renders: nil is the disabled
-// posture — the byte-identical baseline of §11.3.
+// posture — the byte-identical baseline of design §4.1.
 func (r *RotationRender) enabled() bool { return r != nil && r.Enabled }
 
 // validate enforces the enabled-rotation preconditions (review I1). The pinned
@@ -221,7 +221,7 @@ func (r *RotationRender) validate() error {
 	return nil
 }
 
-// Rotation render tag grammar (design §18.3): the loopback slot inbound, the
+// Rotation render tag grammar (design §4.3): the loopback slot inbound, the
 // per-slot balancer namespace and the per-slot ruleTag namespace.
 const (
 	RotateInboundTag     = "in-rot"
@@ -2203,7 +2203,7 @@ func addPerCountryInbounds(
 }
 
 // addRotateInbound appends the loopback HTTP inbound of the rotation surface
-// (design §5.2: Xray's HTTP inbound sets the rule-matching user email from
+// (design §4.3: Xray's HTTP inbound sets the rule-matching user email from
 // Basic auth). accounts is a JSON ARRAY of {user, pass} objects — the
 // v26.11.9 HTTPServerConfig.Accounts type is []*HTTPAccount and an object
 // there fails decoding; the caller supplies the derived passwords verbatim.
@@ -2240,7 +2240,7 @@ func addRotateInbound(m map[string]any, rotation *RotationRender) {
 	m["inbounds"] = inbounds
 }
 
-// addRotateBalancers appends one balancer per slot (design §5.2): leastLoad
+// addRotateBalancers appends one balancer per slot (design §4.3): leastLoad
 // with a selector matching no rendered outbound and fallbackTag block. The
 // proxy applies the override, which PickOutbound reads before the strategy;
 // an unset override must therefore fail closed instead of leaking to a
@@ -2264,7 +2264,7 @@ func addRotateBalancers(m map[string]any, rotation *RotationRender, tolerance fl
 }
 
 // addRotateRules inserts one user-scoped rule per slot directly after the api
-// rule and therefore before the pool routes (design §18.3): the request's
+// rule and therefore before the pool routes (design §4.3): the request's
 // Basic-auth user selects its slot balancer, and the slot balancer's override
 // selects the exit. ruleTag is the stable per-slot identity, mirroring the
 // pool-route ruleTag contract.
@@ -2313,10 +2313,10 @@ func rotateUser(i int) string { return "rot-" + strconv.Itoa(i) }
 func rotateBalancerTag(i int) string { return RotateBalancerPrefix + strconv.Itoa(i) }
 
 // applyRotation renders the whole rotation surface when enabled: the slot
-// inbound, the slot balancers and the slot user rules (design §5.2–§5.4,
-// §18.3). Called after the pool routes so the slot rules anchor directly
+// inbound, the slot balancers and the slot user rules (design §4.3).
+// Called after the pool routes so the slot rules anchor directly
 // below the api rule and outrank them. A nil or disabled Rotation renders
-// nothing and keeps the config byte-identical to the baseline (§11.3).
+// nothing and keeps the config byte-identical to the baseline (design §4.1).
 func applyRotation(m map[string]any, rotation *RotationRender, tolerance float64) {
 	if !rotation.enabled() {
 		return
@@ -2329,7 +2329,7 @@ func applyRotation(m map[string]any, rotation *RotationRender, tolerance float64
 // emitObservatory renders the Plan A observatory block when the pool has live
 // nodes OR rotation is enabled. The rotation case is load-bearing: every slot
 // balancer uses leastLoad, whose strategy requires the observatory feature at
-// core build (design §18.3; the block fallback itself does not), so an
+// core build; the block fallback itself does not), so an
 // enabled rotation emits the block even when the selection is empty — a
 // normal post-wave state, not a boot-only edge. Without either it stays
 // absent (the 26.3.27 empty-coverage busy-loop landmine, L1).
@@ -2510,7 +2510,7 @@ func RenderOwnConfig(
 	if err != nil {
 		return nil, nil, err
 	}
-	// The rotation surface is additive (design §5.2–§5.4): the slot inbound,
+	// The rotation surface is additive (design §4.3): the slot inbound,
 	// balancers and user rules render only when enabled, and the slot rules
 	// are inserted after the api rule — above the pool routes added above.
 	applyRotation(m, cfg.Rotation, cfg.BalancerTolerance)

@@ -797,7 +797,7 @@ func (r *wireRecorder) written() string {
 
 // TestConnectHeadOnWireMatchesSlotBytes pins that the tunnel writes the slot's
 // precomputed head verbatim: the bytes on the wire equal the legacy
-// per-request fmt.Sprintf head for the same slot (§7.3). The engine's secret is
+// per-request fmt.Sprintf head for the same slot. The engine's secret is
 // chosen by the test, so the expected credentials are derived independently of
 // the code under test.
 func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
@@ -1549,8 +1549,8 @@ func TestRelayUpgradeDeadlines(t *testing.T) {
 	require.Error(t, err, "a stalled upgraded tunnel is closed at idle")
 }
 
-// TestProxyCountersRequestsTriggersRetriesSkipped pins R39: the §16.2 proxy
-// counters increment at the request, trigger, retry and committed-skip sites.
+// TestHTTPForwardPerRequestRotation pins the proxy counters: hits increment at
+// the request site and retries at the first-flight retry site.
 
 func TestHTTPForwardPerRequestRotation(t *testing.T) {
 	up := &fakeUpstream{script: func(attempt int, _ *Head, _ []byte) fakeReply {

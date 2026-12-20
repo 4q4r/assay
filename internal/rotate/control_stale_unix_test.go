@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestIsStaleSocketError pins the unix unlink classification (§12.2): only a
+// TestIsStaleSocketError pins the unix unlink classification: only a
 // refused connect or a vanished path marks the socket stale; a timeout or a
 // permission failure may belong to a live owner and must never unlink.
 func TestIsStaleSocketError(t *testing.T) {

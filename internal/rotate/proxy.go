@@ -133,7 +133,7 @@ func (s *Server) upstreamAddr() string {
 // acceptCtx ends the accept loop (the listener is normally closed first);
 // sessionCtx is the lifetime every spawned session observes and must stay alive
 // until Drain returns — closing the listener never aborts the sessions it
-// already accepted (design §12.1 step 3). Each session is registered BEFORE its
+// already accepted; the drain joins them at stop). Each session is registered BEFORE its
 // goroutine starts, so a Drain that begins after this loop returns cannot miss
 // a just-accepted connection.
 func (s *Server) Serve(acceptCtx, sessionCtx context.Context, listener net.Listener) error {
@@ -171,12 +171,12 @@ func (s *Server) Serve(acceptCtx, sessionCtx context.Context, listener net.Liste
 // Drain waits until every session the accept loop registered has finished. The
 // caller closes the listener and awaits Serve first, so no new registration can
 // race the wait. When ctx expires the connections still registered are closed
-// and ctx.Err() is returned (design §12.1 step 3: a wedged session is aborted at
+// and ctx.Err() is returned (a wedged session is aborted at
 // the stop bound, never waited on forever).
 func (s *Server) Drain(ctx context.Context) error { return s.sessions.drain(ctx) }
 
 // safeServe confines a handler panic to its connection: the stack is logged and
-// the daemon keeps serving (§12.3). The caller's deferred conn.Close still runs
+// the daemon keeps serving. The caller's deferred conn.Close still runs
 // during the unwind.
 func (s *Server) safeServe(serve func()) {
 	defer func() {
@@ -234,7 +234,11 @@ func (s *Server) serveSession(
 		return
 	}
 	if !looksLikeHTTPRequestStart(firstByte[0]) {
+		// Neither SOCKS5 nor an HTTP method byte: close without writing
+		// anything (design §4.1). An HTTP status line would be noise to a
+		// TLS or binary client.
 		s.logf("event=rotation_non_http_probe first_byte=0x%02x", firstByte[0])
+		return
 	}
 
 	first := true
@@ -339,6 +343,10 @@ func (s *Server) readRequestLine(conn net.Conn, head *Head) (string, string, str
 	return method, target, version, true
 }
 
+// looksLikeHTTPRequestStart reports whether a first byte can begin an HTTP/1.x
+// proxy request method. It is the ONE start-byte predicate for the mixed
+// listener: serveSession's sniff and the readiness refusal's SniffProtocol
+// classify with the same set.
 func looksLikeHTTPRequestStart(b byte) bool {
 	switch b {
 	case 'A', 'B', 'C', 'D', 'G', 'H', 'L', 'M', 'N', 'O', 'P', 'R', 'S', 'T', 'U':
@@ -348,16 +356,16 @@ func looksLikeHTTPRequestStart(b byte) bool {
 	}
 }
 
-func requestDestinationTarget(target string, isConnect bool) (string, string, error) {
+// requestHostPort resolves the destination for one client request target from
+// the REAL request head: the Host header carries the origin-form destination
+// (design §4.1 origin-form forwarding), the absolute-form and CONNECT targets
+// carry their own host:port.
+func requestHostPort(head *Head, target string, isConnect bool) (string, string, string, error) {
 	method := "GET"
 	if isConnect {
 		method = "CONNECT"
 	}
-	return requestDestination(&Head{Line: method + " " + target + " HTTP/1.1", Fields: nil}, method, target)
-}
-
-func requestHostPort(target string, isConnect bool) (string, string, string, error) {
-	originTarget, hostport, err := requestDestinationTarget(target, isConnect)
+	originTarget, hostport, err := requestDestination(head, method, target)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -443,9 +451,18 @@ func (s *Server) handleRequest(
 	head *Head,
 	method, target, version string,
 ) (bool, bool, error) {
-	originTarget, key, hostport, err := requestHostPort(target, false)
+	originTarget, key, hostport, err := requestHostPort(head, target, false)
 	if err != nil {
-		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request target\n")
+		if errors.Is(err, errInvalidHostAuthority) {
+			// RFC 9112 §3.2: an invalid Host field value is answered by the
+			// proxy itself with 400; no upstream tunnel is opened for it.
+			s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request target\n")
+			return false, false, err
+		}
+		// The request line parses, but the target is not a routable proxy
+		// request (e.g. origin-form without a Host header): the line never
+		// parsed as an HTTP/1.x proxy request, so the connection is closed
+		// without a response (design §4.1).
 		return false, false, err
 	}
 	hit := s.engine.StartHit(key)
@@ -457,9 +474,6 @@ func (s *Server) handleRequest(
 	forwarded := forwardedFields(head.Fields)
 	expectContinue := framing.mode != framingNone && headHasToken(head.Fields, "Expect", "100-continue")
 	bodyCapture := newBoundedCapture(io.Discard, firstFlightBytes)
-	if framing.mode != framingNone {
-		bodyCapture = newBoundedCapture(io.Discard, firstFlightBytes)
-	}
 	var sentBody []byte
 	sentBodyKnown := false
 
@@ -734,7 +748,7 @@ type plainAttempt struct {
 }
 
 // readFinalResponse reads and relays interim 1xx answers until the final one
-// (§15.4). Interim answers are not a commit point.
+// of the response. Interim answers are not a commit point.
 func (s *Server) readFinalResponse(
 	client net.Conn,
 	upstreamBR *bufio.Reader,
@@ -817,7 +831,7 @@ func (s *Server) relayEarlyResponse(
 	}
 }
 
-// bodyPrefix is the bounded body inspection window (§9.2): raw bytes still to
+// bodyPrefix is the bounded body relay window: raw bytes still to
 // be forwarded, the payload bytes facts see, whether the body ended there, and
 // for a chunk larger than the inspection budget the number of raw bytes (data
 // remainder plus the trailing CRLF) that must be relayed verbatim before the
@@ -1030,7 +1044,7 @@ func (s *Server) deliverResponse(
 }
 
 // relayPendingChunk streams the unread remainder of an oversized chunk and
-// still validates its terminator: chunk data must end in CRLF (§15.5). The
+// still validates its terminator: chunk data must end in CRLF. The
 // data itself is never buffered or inspected.
 func relayPendingChunk(dst io.Writer, src *bufio.Reader, pending int64) error {
 	if pending > 2 {
@@ -1055,7 +1069,7 @@ func requireChunkCRLFTo(dst io.Writer, src *bufio.Reader) error {
 }
 
 // relayUpgrade forwards a 101 response and then relays both directions raw.
-// The upgraded connection is an opaque tunnel under idle deadlines (§7.1, §12.3).
+// The upgraded connection is an opaque tunnel under idle deadlines.
 
 // relayUpgrade relays a 101 Switching Protocols response in both directions.
 // It takes ownership of both buffered readers from the caller: when both
@@ -1373,7 +1387,7 @@ func rearmIdleErr(conn net.Conn) {
 	rearmIdle(conn)
 }
 
-// handleConnect is the opaque CONNECT path (§4.2, §9.5): honest upstream 200,
+// handleConnect is the opaque CONNECT path (§4.2, §4.5): honest upstream 200,
 // then the bidirectional relay with the pre-first-server-byte retry window.
 func (s *Server) handleConnect(
 	ctx context.Context,
@@ -1382,7 +1396,7 @@ func (s *Server) handleConnect(
 	head *Head,
 	target string,
 ) {
-	_, key, hostport, err := requestHostPort(target, true)
+	_, key, hostport, err := requestHostPort(head, target, true)
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed CONNECT target\n")
 		return
@@ -1525,7 +1539,7 @@ type tunnelResult struct {
 
 // tunnelRelay owns the current upstream connection. Client bytes are retained
 // and forwarded under one lock, so a replay on a fresh tunnel can never
-// interleave with a concurrent forward (§9.5).
+// interleave with a concurrent forward (§4.5).
 type tunnelRelay struct {
 	mu               sync.Mutex
 	cond             *sync.Cond
@@ -1546,7 +1560,7 @@ func newTunnelRelay(upstream net.Conn, state *tunnelState, firstByteTimeout time
 
 // write forwards one client chunk and records it for a possible replay. The
 // retain happens before the forward: a chunk that never reaches the origin is
-// replayed, at worst once more than the origin saw (§9.5 allows the duplicate).
+// replayed, at worst once more than the origin saw (§4.5 allows the duplicate).
 // A write caught by a tunnel rewrite is reported as success: reattach replays
 // the retained chunk on the fresh tunnel.
 //

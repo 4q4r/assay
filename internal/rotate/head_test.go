@@ -48,7 +48,7 @@ func hasHeadField(fields []HeaderField, name string) bool {
 }
 
 // TestHeadOrderAndCasingRoundTrip pins that the parser and serializer preserve
-// arrival order and the client's own casing byte for byte (§15.4).
+// arrival order and the client's own casing byte for byte.
 func TestHeadOrderAndCasingRoundTrip(t *testing.T) {
 	head := mustReadHead(t, testHeadRaw)
 
@@ -63,7 +63,7 @@ func TestHeadOrderAndCasingRoundTrip(t *testing.T) {
 }
 
 // TestHeadNoInjectedFields pins that forwarding never synthesizes Via,
-// Forwarded, X-Forwarded-* or a Host the client did not send (§15.4).
+// Forwarded, X-Forwarded-* or a Host the client did not send.
 func TestHeadNoInjectedFields(t *testing.T) {
 	head := mustReadHead(t, testHeadRaw)
 	forwarded := stripHopByHop(head.Fields)
@@ -113,7 +113,7 @@ func TestHeadFramingPreserved(t *testing.T) {
 
 // TestReadRawHeadExactBytes pins that the response path receives the origin's
 // head byte for byte, including the origin's casing, duplicate fields, empty
-// values and the final CRLF (§4.2).
+// values and the final CRLF.
 func TestReadRawHeadExactBytes(t *testing.T) {
 	const raw = "HTTP/1.1 200 OK\r\n" +
 		"x-LoWeR: v\r\n" +
@@ -516,7 +516,7 @@ func TestHeadFieldCountBoundary(t *testing.T) {
 	require.Len(t, parsed.Fields, headMaxFields)
 }
 
-// TestHeadStrictRejects is the strict-parser table (§15.4): obs-fold, NUL,
+// TestHeadStrictRejects is the strict-parser table: obs-fold, NUL,
 // Content-Length with Transfer-Encoding, an oversized field line, more than
 // 128 fields, and CONNECT without host:port.
 func TestHeadStrictRejects(t *testing.T) {
@@ -590,7 +590,7 @@ func TestHeadStrictRejects(t *testing.T) {
 }
 
 // TestHeadConnectionNamedStripped pins that every field named by Connection is
-// stripped along with the fixed hop-by-hop set, and nothing else is (§15.4).
+// stripped along with the fixed hop-by-hop set, and nothing else is.
 func TestHeadConnectionNamedStripped(t *testing.T) {
 	head := mustReadHead(t, "GET / HTTP/1.1\r\n"+
 		"Host: example.com\r\n"+

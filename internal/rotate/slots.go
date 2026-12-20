@@ -13,7 +13,7 @@ import (
 	"strconv"
 )
 
-// Slot credential contract (design §5.4): the passwords are derived, never
+// Slot credential contract (design §4.9): the passwords are derived, never
 // stored per slot, so the rendered config and the proxy's memory agree across
 // daemon restarts and one-shot renders.
 const (

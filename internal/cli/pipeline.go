@@ -1327,7 +1327,7 @@ func runSelect(cmd *cobra.Command, cfg *config.Config, r *waveRecordCache) error
 	}
 	// The rotation engine's pool follows the same authority: this tail is the
 	// final rank of the wave, so the ring is rebuilt from it (the streaming
-	// coordinator's per-apply Reconcile is the mid-wave truth, design §18.5).
+	// coordinator's per-apply Reconcile is the mid-wave truth, design §4.3).
 	updateRotationAfterSelection(sel, nodes, geoRecs)
 	// Display label: unknown-geo nodes carry a raw empty country — shown as
 	// the pool_unknown pseudo-location they render under (W16).

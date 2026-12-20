@@ -258,19 +258,10 @@ func SniffProtocol(conn net.Conn, deadline time.Time) (ProtocolKind, []byte, err
 	switch {
 	case one[0] == socks5Version:
 		return ProtocolSOCKS5, one[:], nil
-	case isHTTPRequestStartByte(one[0]):
+	case looksLikeHTTPRequestStart(one[0]):
 		return ProtocolHTTP, one[:], nil
 	default:
 		return ProtocolUnknown, one[:], nil
-	}
-}
-
-func isHTTPRequestStartByte(first byte) bool {
-	switch first {
-	case 'A', 'C', 'D', 'G', 'H', 'L', 'M', 'O', 'P', 'R', 'S', 'T', 'U':
-		return true
-	default:
-		return false
 	}
 }
 

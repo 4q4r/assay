@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestIsStaleSocketError pins the Windows unlink classification (§12.2). A real
+// TestIsStaleSocketError pins the Windows unlink classification. A real
 // AF_UNIX refused connect surfaces WSAECONNREFUSED (10061), not the invented
 // syscall.ECONNREFUSED pseudo-errno, so the literal must be classified stale;
 // timeouts and permission failures may belong to a live owner and must not be.

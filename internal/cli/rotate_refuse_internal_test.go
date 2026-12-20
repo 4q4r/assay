@@ -1,6 +1,6 @@
 package cli
 
-// Readiness-refusal close semantics (design §12.1 step 2): a refusal writes the
+// Readiness-refusal close semantics: a refusal writes the
 // fixed 503 and then must consume the request the client already sent BEFORE it
 // closes. Closing a socket that still holds unread inbound bytes is an ABORTIVE
 // close: Windows answers with RST and throws the peer's receive buffer away, so
@@ -78,8 +78,7 @@ func TestReadinessRefusalDrainsTheRequest(t *testing.T) {
 
 // TestReadinessRefusalAnswersBeforeDraining pins the order: the 503 is written
 // before the drain, so even a client that has not sent a single byte is answered
-// immediately instead of waiting out the drain budget (design §12.1 step 2,
-// "fail loud, no hang").
+// immediately instead of waiting out the drain budget ("fail loud, no hang").
 func TestReadinessRefusalAnswersBeforeDraining(t *testing.T) {
 	listener := newReadinessListener(nil, rotate.NewServer(nil, rotate.ServerOptions{}), func(string, ...any) {})
 	server, client := net.Pipe()

@@ -1,6 +1,6 @@
 package render_test
 
-// Rotation render pins (design §5.2–§5.4, §11.3, §18.3): the disabled render
+// Rotation render pins (design §4.1, §4.3): the disabled render
 // is byte-identical to the baseline, and the enabled render adds exactly the
 // slot surface — the loopback in-rot HTTP inbound with an ARRAY of slot
 // accounts (v26.11.9 HTTPServerConfig.Accounts is []*HTTPAccount), one
@@ -107,7 +107,7 @@ func rotateBalancerObject(t *testing.T, m map[string]any, i int) map[string]any 
 	return nil
 }
 
-// TestRenderRotateDisabledByteIdentical pins design §11.3: with rotation
+// TestRenderRotateDisabledByteIdentical pins design §4.1: with rotation
 // disabled the rendered live.json is byte-identical to a config that never
 // had the field (both nil and Enabled:false), and no rotation artifact leaks.
 func TestRenderRotateDisabledByteIdentical(t *testing.T) {
@@ -250,7 +250,7 @@ func TestRenderRotateStructure(t *testing.T) {
 	}
 }
 
-// TestRenderEnabledEmptyPoolKeepsObservatory pins design §18.3: an enabled
+// TestRenderEnabledEmptyPoolKeepsObservatory pins the observatory invariant: an enabled
 // rotation with an empty selection still emits the observatory block — the
 // slot balancers' leastLoad strategy requires the observatory feature at core
 // build, and an empty pool is a normal post-wave state.
@@ -318,7 +318,7 @@ func TestRenderRotateSharedBalancersUnchanged(t *testing.T) {
 
 // TestRenderRotateAccountsArrayShape pins the v26.11.9 config shape: the
 // accounts field decodes as an ARRAY of {user, pass}; an object there fails
-// (design §18.3 — HTTPServerConfig.Accounts is []*HTTPAccount).
+// (design §4.3 — HTTPServerConfig.Accounts is []*HTTPAccount).
 func TestRenderRotateAccountsArrayShape(t *testing.T) {
 	nodes, sel := twoCountrySelection(t)
 	m := rotateRender(t, nodes, sel, rotateEnabledInput(), nil)

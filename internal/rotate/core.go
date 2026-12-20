@@ -7,7 +7,7 @@ import (
 	"assay/internal/hotapply"
 )
 
-// CoreAPI is the engine's view of the running core (design §18.4). It is
+// CoreAPI is the engine's view of the running core (design §4.4). It is
 // defined by the consumer: tests supply fakes, internal/cli supplies the
 // production adapter.
 type CoreAPI interface {
