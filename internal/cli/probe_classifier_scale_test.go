@@ -93,12 +93,13 @@ func (r *scaleRelay) Close() error {
 		_ = c.Close()
 	}
 	// Wait OUTSIDE the mutex: serve takes r.mu right after a successful
-	// Accept, so holding it across wg.Wait could deadlock Close against the
-	// accept loop's append — serve would never reach its deferred wg.Done
-	// and Close would never return (observed as a package timeout under
-	// parallel load). A connection accepted just before ln.Close lands is
-	// appended after this snapshot; its handler retires it when the test's
-	// client side goes away.
+	// Accept (to append the conn), and handle takes it for the routes
+	// lookup — holding r.mu across wg.Wait could deadlock Close against
+	// either taker: serve would never reach its deferred wg.Done and Close
+	// would never return (observed as a package timeout under parallel
+	// load). A connection accepted just before ln.Close lands is appended
+	// after this snapshot; its handler retires it when the test's client
+	// side goes away.
 	r.wg.Wait()
 	return err
 }
@@ -232,10 +233,10 @@ func scaleUpstream(t *testing.T, slowDelay time.Duration, active *atomic.Int64, 
 			active.Add(1)
 			defer active.Add(-1)
 		}
+		// The 204/connecttest shapes exist for the battery's alive channels
+		// on the fast upstream (doneStamp nil there); the slow upstream's
+		// probes always hit the root path below, so no stamp is taken here.
 		if strings.Contains(req.URL.Path, "generate_204") || strings.Contains(req.URL.Path, "connecttest") {
-			if doneStamp != nil {
-				doneStamp.Store(time.Now().UnixNano())
-			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -374,13 +375,22 @@ type scaleWaveTimings struct {
 	total          time.Duration // complete wave wall time (batches overlap)
 	// phaseOverlap proves the cross-batch shape by construction: the
 	// 500-node sibling's FIRST classifier call happened while the
-	// 1000-node batch still had unprobed nodes (see
+	// 1000-node batch still had hundreds of unprobed nodes (< 500; see
 	// bigBatchDoneAtSiblingStart).
 	phaseOverlap bool
 	// bigBatchDoneAtSiblingStart snapshots the 1000-node batch's classified
 	// count at the sibling's first classifier call; -1 when the wave had no
 	// sibling classify (single-batch or hook-less wave).
 	bigBatchDoneAtSiblingStart int64
+	// bigBatchClassifiedFinal/siblingClassifiedFinal are the batches' final
+	// classified counters after the wave (0 when the wave ran without the
+	// hook — the counters never advance then). With every fixture node
+	// alive, the hook advances a counter exactly once per finished node, so
+	// the hook wave must end at 1000 and 500: that is the checked
+	// precondition that makes the overlap snapshot's "< 500" mean "still
+	// probing" — a dead node would under-count and could fake the overlap.
+	bigBatchClassifiedFinal int64
+	siblingClassifiedFinal  int64
 	// requestOverlap: at least one classifier entry observed a probe HTTP
 	// request in flight (activeProbes > 0).
 	requestOverlap bool
@@ -461,7 +471,9 @@ func runScaleWave(
 				// deterministic by server-side arithmetic: the sibling's
 				// first node needs 2 attempts × 60 ms of upstream sleep,
 				// while the big batch needs 125 such rounds through its
-				// 8 workers, so the snapshot cannot approach 1000.
+				// 8 workers — a worker cannot finish a SECOND node within
+				// the first's ~130ms (that takes ≥240ms), so the snapshot
+				// stays in the single digits, hundreds below the 500 bound.
 				siblingClassifySeen = true
 				for _, big := range instances {
 					if len(big.addrs) == 1000 {
@@ -491,10 +503,25 @@ func runScaleWave(
 		timings.classification = timings.total - batteryStart.Sub(start)
 	}
 	timings.bigBatchDoneAtSiblingStart = bigBatchDoneAtSiblingStart
-	timings.phaseOverlap = hook && bigBatchDoneAtSiblingStart >= 0 && bigBatchDoneAtSiblingStart < 1000
+	// The bound is < 500, matching the doc comment's "hundreds of unprobed
+	// nodes": at the sibling's first classifier call (~130ms) the big
+	// batch's 8 workers cannot have finished more than ONE node each
+	// (a second needs 4×60ms = 240ms of upstream sleep), so the true
+	// snapshot is 0-8. Passing the bound would need ≥ 501 completions
+	// (≈ 8 workers × 63 rounds ≈ 7.5s of wall probing) before the
+	// sibling's first ~130ms node — a ~60× work-ratio inversion, i.e. the
+	// sibling tolerates ≈ 7.4s of pure scheduling starvation and the
+	// assertion still holds.
+	timings.phaseOverlap = hook && bigBatchDoneAtSiblingStart >= 0 && bigBatchDoneAtSiblingStart < 500
 	sizes := make([]int, 0, len(instances))
 	for _, inst := range instances {
 		sizes = append(sizes, len(inst.addrs))
+		switch len(inst.addrs) {
+		case 1000:
+			timings.bigBatchClassifiedFinal = inst.classified.Load()
+		case 500:
+			timings.siblingClassifiedFinal = inst.classified.Load()
+		}
 	}
 	expectedSizes := []int{1000}
 	if len(nodes) == 1500 {
@@ -604,8 +631,18 @@ func TestClassifierScaleParityCrossBatchOverlap(t *testing.T) {
 	// bound while the battery's own request work is excluded from it.
 	assert.Less(t, hookTiming.probe, 3*plainTiming.probe,
 		"probe phase must stay bounded — with hook %s vs probe-only %s", hookTiming.probe, plainTiming.probe)
+	// The overlap proof's precondition, checked not just documented: with
+	// every node alive the hook advances each batch's counter exactly once
+	// per finished node, so the hook wave must end with both counters full.
+	// Under this invariant the snapshot below means "still probing", not an
+	// under-count of dead nodes.
+	require.Equal(t, int64(1000), hookTiming.bigBatchClassifiedFinal,
+		"the 1000-node batch's classified counter must reach 1000 — the overlap snapshot is meaningful only under this all-alive precondition")
+	require.Equal(t, int64(500), hookTiming.siblingClassifiedFinal,
+		"the 500-node sibling's classified counter must reach 500 — the overlap snapshot is meaningful only under this all-alive precondition")
+	t.Logf("big batch at sibling's first classify: %d/1000 nodes done", hookTiming.bigBatchDoneAtSiblingStart)
 	// By construction: at the sibling's FIRST classifier call the big batch
-	// still had unprobed nodes (its classified counter was below 1000).
+	// still had hundreds of unprobed nodes (its classified counter was below 500).
 	assert.True(t, hookTiming.phaseOverlap,
 		"the 500-node sibling must enter classification while the 1000-node batch still probes through the same relay (big batch at sibling's first classify: %d/1000 nodes done)",
 		hookTiming.bigBatchDoneAtSiblingStart)
