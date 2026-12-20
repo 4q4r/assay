@@ -183,6 +183,10 @@ type Manager struct {
 	// stderrTail forwards child stdio into log (S7) and keeps a bounded
 	// tail for boot-death diagnostics.
 	stderrTail *tailWriter
+
+	// genChanges carries successful spawn generations (buffered, coalescing).
+	// Senders must never block and must not do work while holding m.mu.
+	genChanges chan uint64
 }
 
 // NewManager takes the singleton flock for dataDir (S3) and returns the
@@ -293,6 +297,7 @@ func newManager(cfg config.CoreConfig, dataDir string, log io.Writer, containmen
 		healthURL:   defaultHealthURL,
 		stderrTail:  newTailWriter(log, childTailMax),
 		containment: containment,
+		genChanges:  make(chan uint64, 1),
 	}
 	// The health-state mirror: the D8 STREAK lives in the process that
 	// counts it (S3 — the lock guarantees no other manager is counting), so
@@ -536,6 +541,42 @@ func (m *Manager) Alive() bool {
 	return pid > 0 && PIDAlive(pid)
 }
 
+// Generation reports the latest spawned core generation (0 before first spawn).
+func (m *Manager) Generation() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.generation <= 0 {
+		return 0
+	}
+	return uint64(m.generation)
+}
+
+// GenerationChanges reports successful core spawns. The channel is buffered and
+// coalescing: at most one pending generation is kept. Callers must not send to it.
+func (m *Manager) GenerationChanges() <-chan uint64 {
+	return m.genChanges
+}
+
+func (m *Manager) signalGeneration(gen int) {
+	if gen <= 0 || m.genChanges == nil {
+		return
+	}
+	g := uint64(gen)
+	select {
+	case m.genChanges <- g:
+		return
+	default:
+	}
+	select {
+	case <-m.genChanges:
+	default:
+	}
+	select {
+	case m.genChanges <- g:
+	default:
+	}
+}
+
 // Release drops the singleton flock WITHOUT stopping any core — the one-shot
 // wave's teardown (fix I-1). A child the wave spawned or adopted keeps
 // running (A2: a wave never orphans a live core; the pidfile is left for the
@@ -632,6 +673,7 @@ func (m *Manager) spawnLocked(ctx context.Context) error {
 	m.waitErr = nil
 	m.waitOnce = sync.Once{}
 	m.generation++
+	gen := m.generation
 	m.spawnedAt = time.Now()
 	m.deliberateStop = false
 	_ = m.waitDone() // start the reaper now; Stop and readiness share its signal
@@ -678,6 +720,7 @@ func (m *Manager) spawnLocked(ctx context.Context) error {
 	}
 	_, _ = fmt.Fprintf(m.log, "core: spawned pid %d (%s run -c %s)\n",
 		cmd.Process.Pid, m.bin, m.livePath)
+	m.signalGeneration(gen)
 	return nil
 }
 

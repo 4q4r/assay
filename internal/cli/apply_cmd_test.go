@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"bufio"
+	"net"
+	"time"
+	"assay/internal/rotate"
 	"context"
 	"encoding/json"
 	"errors"
@@ -274,6 +278,63 @@ func TestApplyDryRunPrintsClassificationAndStops(t *testing.T) {
 	assert.Contains(t, f.out.String(), "routing", "the changed surface is named")
 	assert.False(t, rec.hasAPIcalls(), "dry-run makes NO API call")
 	assert.Equal(t, liveBefore, f.liveBytes(t), "dry-run never mutates the live config")
+}
+
+func TestManualApplyReappliesPinsFromDaemonStatus(t *testing.T) {
+	t.Run("no daemon is no-op", func(t *testing.T) {
+		cfg := &config.Config{DataDir: t.TempDir()}
+		cfg.Core.APIPort = 1
+		uninstallRotationState()
+		require.NoError(t, reapplyRotationAfterReplace(context.Background(), cfg))
+	})
+
+	t.Run("reads daemon status and re-execs overrides", func(t *testing.T) {
+		dir := rotationTestDir(t)
+		cfg := &config.Config{DataDir: dir}
+		cfg.Core.APIPort = 10085
+		uninstallRotationState()
+
+		// Fake core binary records overridebalancer args.
+		logPath := filepath.Join(dir, "api.log")
+		bin := filepath.Join(dir, "fake-xray")
+		script := "#!/bin/sh\n" +
+			"echo \"$@\" >> " + logPath + "\n" +
+			"exit 0\n"
+		require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+		cfg.Core.XrayBin = bin
+
+		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlSocketPath(dir)), 0o700))
+		socket := rotate.ControlSocketPath(dir)
+		token := "tok"
+		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlTokenPath(dir)), 0o700))
+		require.NoError(t, os.WriteFile(rotate.ControlTokenPath(dir), []byte(token), 0o600))
+		ln, err := net.Listen("unix", socket)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = bufio.NewReader(conn).ReadBytes('\n')
+			resp := `{"slots":[{"index":0,"tag":"pool-de-01","pinned":true},{"index":1,"tag":"pool-de-02","pinned":true}]}` + "\n"
+			_, _ = conn.Write([]byte(resp))
+		}()
+
+		require.NoError(t, reapplyRotationAfterReplace(context.Background(), cfg))
+		<-done
+
+		data, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		s := string(data)
+		assert.Contains(t, s, "api bo --server 127.0.0.1:10085 -b rot_0 pool-de-01")
+		assert.Contains(t, s, "api bo --server 127.0.0.1:10085 -b rot_1 pool-de-02")
+	})
 }
 
 func TestApplyNotHotCapableFailsLoudNamingSections(t *testing.T) {

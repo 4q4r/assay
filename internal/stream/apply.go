@@ -109,6 +109,11 @@ func (s *Session) applyCycle() error {
 	if err := s.applyCore(ctx, rendered, plan, routingChanged); err != nil {
 		return err
 	}
+	if s.cfg.AfterCoreApply != nil {
+		if err := s.cfg.AfterCoreApply(ctx); err != nil {
+			s.printf("WARNING: streaming: post-apply rotation reapply failed: %v — streaming disabled for the rest of this wave; the wave tail keeps ownership", err)
+		}
+	}
 	if err := s.writeTransaction(live, rendered, sel); err != nil {
 		return err
 	}

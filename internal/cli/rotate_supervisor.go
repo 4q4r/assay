@@ -76,6 +76,8 @@ const (
 // daemon's *core.Manager satisfies it directly.
 type rotationCoreGate interface {
 	Healthy(ctx context.Context) error
+	Generation() uint64
+	GenerationChanges() <-chan uint64
 }
 
 // rotationHandle is the daemon's handle over a live supervisor.
@@ -325,14 +327,46 @@ func (s *rotationSupervisor) startReadinessPoll() {
 		defer close(done)
 		interval := time.NewTicker(readinessPollInterval)
 		defer interval.Stop()
+		var lastReappliedGen uint64
+		var reappliedUnknownGen bool
+		genCh := s.gate.GenerationChanges()
 		for {
 			pollCtx, cancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
 			healthErr := s.gate.Healthy(pollCtx)
 			cancel()
-			s.listener.SetReady(healthErr == nil)
+			gen := s.gate.Generation()
+			ready := healthErr == nil
+			if ready {
+				if pinsApplied, ok := rotationPinsApplied(); ok {
+					if !pinsApplied {
+						shouldReapply := false
+						if gen == 0 {
+							shouldReapply = !reappliedUnknownGen
+						} else {
+							shouldReapply = gen != lastReappliedGen
+						}
+						if shouldReapply {
+							reapplyCtx, reapplyCancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
+							err := reapplyRotationPins(reapplyCtx)
+							reapplyCancel()
+							if err != nil {
+								outf(s.logWriter(), "rotation: pin reapply failed for core generation %d: %v\n", gen, err)
+							} else if gen == 0 {
+								reappliedUnknownGen = true
+							} else {
+								lastReappliedGen = gen
+							}
+						}
+						ready = false
+					}
+				}
+			}
+			s.listener.SetReady(ready)
 			select {
 			case <-s.rootCtx.Done():
 				return
+			case <-genCh:
+				// Re-evaluate readiness immediately on a new core generation.
 			case <-interval.C:
 			}
 		}
@@ -492,21 +526,18 @@ func (l *readinessListener) refuse(conn net.Conn) {
 	if err != nil {
 		// No bytes arrived (silent probe) or sniff failed: preserve the
 		// historical HTTP 503 refusal for unknown/idle clients.
-		_ = conn.SetWriteDeadline(deadline)
-		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
-			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-		drainRefusedConn(conn, deadline)
-		return
+		kind = rotate.ProtocolHTTP
+	}
+	srv := l.server
+	if srv == nil {
+		srv = rotate.NewServer(nil, rotate.ServerOptions{})
 	}
 	switch kind {
 	case rotate.ProtocolSOCKS5:
-		if l.server != nil {
-			l.server.RefuseSOCKS5(conn, rest, deadline)
-		}
+		srv.RefuseSOCKS5(conn, rest, deadline)
+		return
 	case rotate.ProtocolHTTP, rotate.ProtocolUnknown:
-		_ = conn.SetWriteDeadline(deadline)
-		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
-			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		srv.RefuseHTTP(conn, deadline)
 		drainRefusedConn(conn, deadline)
 	default:
 		// Future protocol kinds: close silently rather than guessing.

@@ -36,6 +36,11 @@ type fakeRotationEngine struct {
 	onUpdate   func()
 	updates    []rotationUpdate
 	reconciles [][]string
+
+	reapplyCalls int
+	reapplyErr   error
+	pinsApplied  bool
+	pinsSet      bool
 }
 
 func (f *fakeRotationEngine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, live []string) {
@@ -51,6 +56,22 @@ func (f *fakeRotationEngine) Reconcile(liveTags []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reconciles = append(f.reconciles, append([]string(nil), liveTags...))
+}
+
+func (f *fakeRotationEngine) ReapplyPins(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reapplyCalls++
+	return f.reapplyErr
+}
+
+func (f *fakeRotationEngine) PinsApplied() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.pinsSet {
+		return true
+	}
+	return f.pinsApplied
 }
 
 func (f *fakeRotationEngine) recorded() ([]rotationUpdate, [][]string) {

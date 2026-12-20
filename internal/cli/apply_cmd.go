@@ -227,6 +227,9 @@ func runApply(cmd *cobra.Command, cfg *config.Config, dryRun bool) error {
 	added, removed := ruleTagDelta(pair.live, pair.cand)
 	applyErr := applyRouting(ctx, client, pair.cand, candTags, candCount)
 	if applyErr == nil {
+		if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
+			outf(out, "WARNING: apply: routing replaced but rotation pin reapply failed: %v (rotation may refuse until reapply succeeds)\n", err)
+		}
 		persistAppliedRender(cmd, cfg, p, out, added, removed)
 		return nil
 	}
@@ -234,6 +237,9 @@ func runApply(cmd *cobra.Command, cfg *config.Config, dryRun bool) error {
 	// Step 8a: the healing reload — the PREVIOUS live routing (last-good).
 	healed, healErr := healPreviousRouting(ctx, client, pair.live)
 	if healed {
+		if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
+			outf(out, "WARNING: apply: healed previous routing but rotation pin reapply failed: %v (rotation may refuse until reapply succeeds)\n", err)
+		}
 		return fmt.Errorf("apply: hot-apply FAILED, previous routing restored (no restart needed): %w", applyErr)
 	}
 
