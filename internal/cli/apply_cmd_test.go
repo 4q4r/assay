@@ -295,13 +295,16 @@ func TestManualApplyReappliesPinsFromDaemonStatus(t *testing.T) {
 		cfg.Core.APIPort = 10085
 		uninstallRotationState()
 
-		// Fake core binary records overridebalancer args.
+		// The fake core is THIS test binary re-executed in argv_log helper
+		// mode (TestMain): a POSIX shell script is not executable on
+		// Windows, and this mechanism covers every OS. The hotapply client
+		// inherits the process environment (minus proxy variables), so the
+		// t.Setenv values reach the child.
+		bin, err := os.Executable()
+		require.NoError(t, err)
 		logPath := filepath.Join(dir, "api.log")
-		bin := filepath.Join(dir, "fake-xray")
-		script := "#!/bin/sh\n" +
-			"echo \"$@\" >> " + logPath + "\n" +
-			"exit 0\n"
-		require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+		t.Setenv(cliFakeModeEnv, cliFakeModeArgvLog)
+		t.Setenv(cliArgvLogPathEnv, logPath)
 		cfg.Core.XrayBin = bin
 
 		require.NoError(t, os.MkdirAll(filepath.Dir(rotate.ControlSocketPath(dir)), 0o700))
