@@ -489,6 +489,102 @@ func TestConnectTunnel(t *testing.T) {
 	assert.True(t, strings.HasPrefix(string(decoded), "rot-0:"), "slot user is the inbound account")
 }
 
+// TestTunnelReadersReturnToFreeList pins the pooling ownership contract: a
+// tunnel's upstream reader, the session's client reader and both pump
+// buffers come back to the process-wide free lists exactly once, so the next
+// tunnel recycles them instead of allocating fresh ones. The proof is
+// sentinel identity: the lists are seeded with distinct objects, and if (and
+// only if) every borrow was satisfied by a return, the run recycles the
+// sentinels back out. A returned reader is never touched by its previous
+// owner again: upstreamReader's Reset drops anything a previous session left
+// buffered, and the -race runs over the tunnel and first-flight tests are the
+// dynamic half of the guarantee.
+func TestTunnelReadersReturnToFreeList(t *testing.T) {
+	// Drain the process-wide lists so the assertions only see this test's
+	// objects, never leftovers from earlier tests.
+	for {
+		select {
+		case <-proxyUpstreamReaders:
+			continue
+		default:
+		}
+		break
+	}
+	for {
+		select {
+		case <-proxyRelayBuffers:
+			continue
+		default:
+		}
+		break
+	}
+	// Sentinel readers start with a nil underlying reader: every borrow is
+	// followed by Reset onto a live connection before any read.
+	sentinelReaderA := bufio.NewReaderSize(nil, proxyReadBuffer)
+	sentinelReaderB := bufio.NewReaderSize(nil, proxyReadBuffer)
+	sentinelBufferA := make([]byte, 32<<10)
+	sentinelBufferB := make([]byte, 32<<10)
+	proxyUpstreamReaders <- sentinelReaderA
+	proxyUpstreamReaders <- sentinelReaderB
+	proxyRelayBuffers <- sentinelBufferA
+	proxyRelayBuffers <- sentinelBufferB
+
+	const tunnels = 8
+	for range tunnels {
+		up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+			_, _ = io.Copy(conn, br)
+		}}
+		engine := testEngine(t, &fakeCore{}, 2)
+		engine.Update(&model.Selection{Nodes: testNodes(2)}, nil, live("pool-test-01", "pool-test-02"))
+		require.NoError(t, engine.ReapplyPins(context.Background()))
+		server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
+		serverConn, clientConn := net.Pipe()
+		done := startProxyHandler(server, serverConn)
+		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+		clientBR := bufio.NewReader(clientConn)
+
+		_, err := io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		require.NoError(t, err)
+		_, status := readResponseHeadOnly(t, clientBR)
+		require.Equal(t, http.StatusOK, status)
+		_, err = io.WriteString(clientConn, "ping")
+		require.NoError(t, err)
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(clientBR, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(echo))
+
+		// End the tunnel from the client side. The pumps drain, relayTunnel
+		// joins them and returns the upstream reader, and the session's
+		// deferred release returns the client reader — all before the handler
+		// signals done.
+		_ = clientConn.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the session handler did not return after the client closed")
+		}
+	}
+
+	// The final tunnel returned the objects it borrowed; with steady-state
+	// recycling the lists settle at exactly the seeded sentinels.
+	require.Eventually(t, func() bool {
+		return len(proxyUpstreamReaders) == 2 && len(proxyRelayBuffers) == 2
+	}, 2*time.Second, 10*time.Millisecond,
+		"the free lists must settle at the seeded sentinels; readers=%d buffers=%d",
+		len(proxyUpstreamReaders), len(proxyRelayBuffers))
+
+	returnedReaders := map[*bufio.Reader]bool{<-proxyUpstreamReaders: true, <-proxyUpstreamReaders: true}
+	require.True(t, returnedReaders[sentinelReaderA] && returnedReaders[sentinelReaderB],
+		"the recycled readers must be the seeded sentinels: every borrow was satisfied by a return, never by a fresh allocation")
+	returnedBuffers := map[*byte]bool{&sentinelBufferA[0]: true, &sentinelBufferB[0]: true}
+	for range 2 {
+		buffer := <-proxyRelayBuffers
+		require.True(t, returnedBuffers[&buffer[0]],
+			"the recycled buffers must be the seeded sentinels")
+	}
+}
+
 // TestHTTPSConnectIsOpaqueTunnel pins the interception removal: a CONNECT to
 // port 443 is an opaque tunnel. Client bytes reach the upstream and upstream
 // bytes reach the client byte for byte, no interception event is logged, and
