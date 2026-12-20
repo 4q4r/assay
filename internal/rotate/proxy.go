@@ -253,6 +253,10 @@ func (s *Server) serveSession(
 			return
 		}
 		keepAlive, readerOwned, err := s.handleRequest(ctx, conn, clientBR, head, method, target, version)
+		// Invariant: readerOwned is only ever returned together with
+		// keepAlive == false — reader ownership transfers exactly when the
+		// session is over (both HTTP-upgrade paths end it). Pinned by
+		// TestUpgradeOwnershipImpliesSessionEnd.
 		if readerOwned {
 			// relayUpgrade took the reader: it releases (or deliberately
 			// drops) it itself; nil here disarms the deferred release.

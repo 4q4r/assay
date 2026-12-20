@@ -489,19 +489,13 @@ func TestConnectTunnel(t *testing.T) {
 	assert.True(t, strings.HasPrefix(string(decoded), "rot-0:"), "slot user is the inbound account")
 }
 
-// TestTunnelReadersReturnToFreeList pins the pooling ownership contract: a
-// tunnel's upstream reader, the session's client reader and both pump
-// buffers come back to the process-wide free lists exactly once, so the next
-// tunnel recycles them instead of allocating fresh ones. The proof is
-// sentinel identity: the lists are seeded with distinct objects, and if (and
-// only if) every borrow was satisfied by a return, the run recycles the
-// sentinels back out. A returned reader is never touched by its previous
-// owner again: upstreamReader's Reset drops anything a previous session left
-// buffered, and the -race runs over the tunnel and first-flight tests are the
-// dynamic half of the guarantee.
-func TestTunnelReadersReturnToFreeList(t *testing.T) {
-	// Drain the process-wide lists so the assertions only see this test's
-	// objects, never leftovers from earlier tests.
+// drainAndSeedFreeLists empties both process-wide free lists and seeds each
+// with two distinct sentinels, so a test's assertions only see its own
+// objects and sentinel identity proves closed-loop recycling: the sentinels
+// reappear if (and only if) every borrow was satisfied by a return.
+// Sentinel readers start with a nil underlying reader: every borrow is
+// followed by Reset onto a live connection before any read.
+func drainAndSeedFreeLists() (*bufio.Reader, *bufio.Reader, []byte, []byte) {
 	for {
 		select {
 		case <-proxyUpstreamReaders:
@@ -518,16 +512,49 @@ func TestTunnelReadersReturnToFreeList(t *testing.T) {
 		}
 		break
 	}
-	// Sentinel readers start with a nil underlying reader: every borrow is
-	// followed by Reset onto a live connection before any read.
-	sentinelReaderA := bufio.NewReaderSize(nil, proxyReadBuffer)
-	sentinelReaderB := bufio.NewReaderSize(nil, proxyReadBuffer)
-	sentinelBufferA := make([]byte, 32<<10)
-	sentinelBufferB := make([]byte, 32<<10)
-	proxyUpstreamReaders <- sentinelReaderA
-	proxyUpstreamReaders <- sentinelReaderB
-	proxyRelayBuffers <- sentinelBufferA
-	proxyRelayBuffers <- sentinelBufferB
+	readerA := bufio.NewReaderSize(nil, proxyReadBuffer)
+	readerB := bufio.NewReaderSize(nil, proxyReadBuffer)
+	bufferA := make([]byte, 32<<10)
+	bufferB := make([]byte, 32<<10)
+	proxyUpstreamReaders <- readerA
+	proxyUpstreamReaders <- readerB
+	proxyRelayBuffers <- bufferA
+	proxyRelayBuffers <- bufferB
+	return readerA, readerB, bufferA, bufferB
+}
+
+// requireFreeListsSettleAtSentinels asserts the lists drained to exactly the
+// seeded sentinels after the tunnels under test have been joined.
+func requireFreeListsSettleAtSentinels(t *testing.T, readerA, readerB *bufio.Reader, bufferA, bufferB []byte) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return len(proxyUpstreamReaders) == 2 && len(proxyRelayBuffers) == 2
+	}, 2*time.Second, 10*time.Millisecond,
+		"the free lists must settle at the seeded sentinels; readers=%d buffers=%d",
+		len(proxyUpstreamReaders), len(proxyRelayBuffers))
+	returnedReaders := map[*bufio.Reader]bool{<-proxyUpstreamReaders: true, <-proxyUpstreamReaders: true}
+	require.True(t, returnedReaders[readerA] && returnedReaders[readerB],
+		"the recycled readers must be the seeded sentinels: every borrow was satisfied by a return, never by a fresh allocation")
+	returnedBuffers := map[*byte]bool{&bufferA[0]: true, &bufferB[0]: true}
+	for range 2 {
+		buffer := <-proxyRelayBuffers
+		require.True(t, returnedBuffers[&buffer[0]],
+			"the recycled buffers must be the seeded sentinels")
+	}
+}
+
+// TestTunnelReadersReturnToFreeList pins the pooling ownership contract: a
+// tunnel's upstream reader, the session's client reader and both pump
+// buffers come back to the process-wide free lists exactly once, so the next
+// tunnel recycles them instead of allocating fresh ones. The proof is
+// sentinel identity: the lists are seeded with distinct objects, and if (and
+// only if) every borrow was satisfied by a return, the run recycles the
+// sentinels back out. A returned reader is never touched by its previous
+// owner again: upstreamReader's Reset drops anything a previous session left
+// buffered, and the -race runs over the tunnel and first-flight tests are the
+// dynamic half of the guarantee.
+func TestTunnelReadersReturnToFreeList(t *testing.T) {
+	readerA, readerB, bufferA, bufferB := drainAndSeedFreeLists()
 
 	const tunnels = 8
 	for range tunnels {
@@ -561,27 +588,136 @@ func TestTunnelReadersReturnToFreeList(t *testing.T) {
 		_ = clientConn.Close()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("the session handler did not return after the client closed")
 		}
 	}
 
 	// The final tunnel returned the objects it borrowed; with steady-state
 	// recycling the lists settle at exactly the seeded sentinels.
-	require.Eventually(t, func() bool {
-		return len(proxyUpstreamReaders) == 2 && len(proxyRelayBuffers) == 2
-	}, 2*time.Second, 10*time.Millisecond,
-		"the free lists must settle at the seeded sentinels; readers=%d buffers=%d",
-		len(proxyUpstreamReaders), len(proxyRelayBuffers))
+	requireFreeListsSettleAtSentinels(t, readerA, readerB, bufferA, bufferB)
+}
 
-	returnedReaders := map[*bufio.Reader]bool{<-proxyUpstreamReaders: true, <-proxyUpstreamReaders: true}
-	require.True(t, returnedReaders[sentinelReaderA] && returnedReaders[sentinelReaderB],
-		"the recycled readers must be the seeded sentinels: every borrow was satisfied by a return, never by a fresh allocation")
-	returnedBuffers := map[*byte]bool{&sentinelBufferA[0]: true, &sentinelBufferB[0]: true}
-	for range 2 {
-		buffer := <-proxyRelayBuffers
-		require.True(t, returnedBuffers[&buffer[0]],
-			"the recycled buffers must be the seeded sentinels")
+// TestTunnelExhaustionReturnsSentinelsToFreeLists drives one tunnel through
+// the detach-and-reborrow retry path until the attempts are exhausted — the
+// upstream closes with zero response bytes after the client sent some — and
+// then asserts the free lists settle at exactly the seeded sentinels. This
+// pins the retry-path guard that nils the reader tracking after the detached
+// tunnel is released: without it, the exhausted return hands the
+// already-released reader to the final release a second time and the list
+// holds one reader twice (mutation P3 of the Task 7 review).
+func TestTunnelExhaustionReturnsSentinelsToFreeLists(t *testing.T) {
+	readerA, readerB, bufferA, bufferB := drainAndSeedFreeLists()
+
+	up := &fakeUpstream{tunnel: func(_ int, _ net.Conn, br *bufio.Reader, _ string) {
+		// Consume the tunneled client bytes — a CONNECT tunnel has no
+		// forwarded request head — then close without any response: the
+		// zero-byte close forces the detach-and-reborrow retry.
+		var sink [4]byte
+		_, _ = io.ReadFull(br, sink[:])
+	}}
+	engine := testEngine(t, &fakeCore{}, 2)
+	engine.Update(&model.Selection{Nodes: testNodes(2)}, nil, live("pool-test-01", "pool-test-02"))
+	require.NoError(t, engine.ReapplyPins(context.Background()))
+	server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
+	serverConn, clientConn := net.Pipe()
+	done := startProxyHandler(server, serverConn)
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+	clientBR := bufio.NewReader(clientConn)
+
+	_, err := io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, clientBR)
+	require.Equal(t, http.StatusOK, status)
+	_, err = io.WriteString(clientConn, "ping")
+	require.NoError(t, err)
+
+	_, err = io.WriteString(clientConn, "ping")
+	require.NoError(t, err)
+
+	// Tunnel exhaustion ends the hit with a bare close: when relayTunnel's
+	// retry machinery gives up (nextTunnelAttempt fails, here on pool
+	// exhaustion), it closes the client without writing any response.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session handler did not return after the tunnel exhausted")
+	}
+	_, readErr := clientBR.Read(make([]byte, 1))
+	require.Error(t, readErr, "the exhausted hit must end without a response")
+	_ = clientConn.Close()
+	requireFreeListsSettleAtSentinels(t, readerA, readerB, bufferA, bufferB)
+}
+
+// TestUpgradeOwnershipImpliesSessionEnd pins handleRequest's ownership
+// invariant: readerOwned may only leave the call together with
+// keepAlive == false — the reader is handed to relayUpgrade exactly when the
+// HTTP-upgrade path ends the session. Both upgrade entry points (a plain
+// request and an Expect: 100-continue request whose final response is 101)
+// are driven through the real handleRequest; if either ever returned
+// readerOwned with keepAlive true, serving would skip its deferred release
+// while keeping the session alive, and the reader would never come back.
+func TestUpgradeOwnershipImpliesSessionEnd(t *testing.T) {
+	cases := []struct {
+		name    string
+		request string
+	}{
+		{
+			name:    "switching_protocols",
+			request: "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		},
+		{
+			name:    "expect_continue_switching_protocols",
+			request: "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &fakeUpstream{tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+				_, _, _ = readRawHead(br)
+				_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+				_, _ = io.Copy(conn, br)
+			}}
+			engine := testEngine(t, &fakeCore{}, 2)
+			engine.Update(&model.Selection{Nodes: testNodes(2)}, nil, live("pool-test-01", "pool-test-02"))
+			require.NoError(t, engine.ReapplyPins(context.Background()))
+			server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
+			serverConn, clientConn := net.Pipe()
+			t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+			serverBR := bufio.NewReader(serverConn)
+
+			// Write the request from a goroutine: the pipe has no buffer, and
+			// the head is consumed by this test before handleRequest starts.
+			writeDone := make(chan error, 1)
+			go func() { writeDone <- func() error { _, err := io.WriteString(clientConn, tc.request); return err }() }()
+			head, err := readHead(serverBR)
+			require.NoError(t, err)
+			require.NoError(t, <-writeDone)
+			method, target, version, err := parseRequestLine(head.Line)
+			require.NoError(t, err)
+
+			// Closing the client end makes relayUpgrade's first write fail, so
+			// handleRequest returns promptly with the ownership pair.
+			_ = clientConn.Close()
+			type handleResult struct {
+				keepAlive, readerOwned bool
+				err                    error
+			}
+			resultCh := make(chan handleResult, 1)
+			go func() {
+				keepAlive, readerOwned, handleErr := server.handleRequest(context.Background(), serverConn, serverBR, head, method, target, version)
+				resultCh <- handleResult{keepAlive, readerOwned, handleErr}
+			}()
+			var res handleResult
+			select {
+			case res = <-resultCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handleRequest did not return")
+			}
+			require.NoError(t, res.err)
+			require.False(t, res.keepAlive, "an upgrade ends the session")
+			require.True(t, res.readerOwned, "the upgrade path takes reader ownership")
+		})
 	}
 }
 

@@ -169,7 +169,12 @@ func workloadRounds(t *testing.T) int {
 
 // assertRotationOrder checks that every hit landed on the pinned exit set and
 // that consecutive hits alternated between the two exits in rotation order
-// (slot 0 first: the ring starts at the first pinned slot).
+// (slot 0 first: the ring starts at the first pinned slot). Strict
+// alternation requires a healthy pinned core: a single zero-byte close or
+// first-byte timeout makes the hit retry on the next slot by design, which
+// re-orders the sequence — so this assertion is only valid while the
+// workload's counters stay clean, which the caller asserts alongside it
+// (Retries == 0 and HitsFailed == 0).
 func assertRotationOrder(t *testing.T, exits []string, phase, coreLog string) {
 	t.Helper()
 	for i, exit := range exits {

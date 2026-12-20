@@ -298,6 +298,10 @@ func BenchmarkFirstFlightRelay(b *testing.B) {
 	})
 
 	b.Run("connect", func(b *testing.B) {
+		// The absolute B/op and allocs/op of this sub-benchmark include the
+		// benchmark's own per-iteration client allocations (the dial, the
+		// request writes and http.ReadResponse parsing) alongside the proxy's
+		// work; only the delta across runs is a meaningful signal.
 		connect := "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
 		inner := "GET /bench HTTP/1.1\r\nHost: example.test\r\n\r\n"
 		for b.Loop() {
