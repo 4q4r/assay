@@ -75,16 +75,21 @@ func dialSOCKS(t *testing.T, f *socksFixture) (net.Conn, *bufio.Reader) {
 }
 
 // readClosedWithNothingWritten asserts the server closed the connection
-// without writing a single byte to it.
+// without writing a single byte to it. A read deadline is NOT a close: a
+// server that neither writes nor closes must fail this helper loudly.
 func readClosedWithNothingWritten(t *testing.T, conn net.Conn) {
 	t.Helper()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(1*time.Second)))
 	buf := make([]byte, 64)
 	n, readErr := conn.Read(buf)
 	assert.Zero(t, n, "the connection must close with nothing written")
+	if isTimeoutError(readErr) {
+		t.Fatalf("the read deadline expired: the server did not close the connection (a timeout is not a close)")
+	}
+	require.Error(t, readErr, "the server must close the connection")
 	assert.True(t,
-		errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) || isTimeoutError(readErr),
-		"the server must close the connection, got %v", readErr)
+		errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF),
+		"the server must close the connection with a FIN, got %v", readErr)
 }
 
 func socksHandshake(t *testing.T, conn net.Conn, br *bufio.Reader) {
@@ -143,6 +148,20 @@ func TestMixedPortSniff(t *testing.T) {
 		assert.Equal(t, "HTTP/1.1 200 OK", head.Line, "an absolute-form request reaches the HTTP proxy path")
 		body := readDecodedBody(t, br, head, 200)
 		assert.Equal(t, "ok", string(body))
+	})
+
+	t.Run("origin form with host header routes", func(t *testing.T) {
+		conn, br := dialSOCKS(t, f)
+		_, err := io.WriteString(conn, "GET /path HTTP/1.1\r\nHost: origin.example\r\n\r\n")
+		require.NoError(t, err)
+		_, head, err := readRawHead(br)
+		require.NoError(t, err)
+		assert.Equal(t, "HTTP/1.1 200 OK", head.Line, "an origin-form request with a usable Host header is routed, not closed")
+		body := readDecodedBody(t, br, head, 200)
+		assert.Equal(t, "ok", string(body))
+		connect := up.lastConnect(t)
+		assert.Equal(t, "CONNECT origin.example:80 HTTP/1.1", connect.Line,
+			"the upstream tunnel targets the Host header destination with the default port")
 	})
 
 	t.Run("tls record closes with nothing written", func(t *testing.T) {

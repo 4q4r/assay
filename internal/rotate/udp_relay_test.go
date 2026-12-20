@@ -311,7 +311,15 @@ func TestUDPNoRetry(t *testing.T) {
 		frame := encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}, []byte("q"))
 		_, err = udp.Write(frame)
 		require.NoError(t, err)
-		time.Sleep(100 * time.Millisecond)
+		// The relay read loop polls at 250 ms granularity; the dial is
+		// attempted by the same goroutine that read the datagram, so
+		// attempts == 1 is the exact signal that the datagram was processed
+		// and the upstream associate failed. Two seconds cover eight poll
+		// cycles on any runner.
+		require.Eventually(t, func() bool {
+			attempts, _, _ := up.counters()
+			return attempts == 1
+		}, 2*time.Second, 10*time.Millisecond)
 
 		counters := f.engine.Counters()
 		assert.EqualValues(t, 0, counters.PoolEmpty, "no second NextSlot may run for the hit")

@@ -356,16 +356,16 @@ func looksLikeHTTPRequestStart(b byte) bool {
 	}
 }
 
-func requestDestinationTarget(target string, isConnect bool) (string, string, error) {
+// requestHostPort resolves the destination for one client request target from
+// the REAL request head: the Host header carries the origin-form destination
+// (design §4.1 origin-form forwarding), the absolute-form and CONNECT targets
+// carry their own host:port.
+func requestHostPort(head *Head, target string, isConnect bool) (string, string, string, error) {
 	method := "GET"
 	if isConnect {
 		method = "CONNECT"
 	}
-	return requestDestination(&Head{Line: method + " " + target + " HTTP/1.1", Fields: nil}, method, target)
-}
-
-func requestHostPort(target string, isConnect bool) (string, string, string, error) {
-	originTarget, hostport, err := requestDestinationTarget(target, isConnect)
+	originTarget, hostport, err := requestDestination(head, method, target)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -451,7 +451,7 @@ func (s *Server) handleRequest(
 	head *Head,
 	method, target, version string,
 ) (bool, bool, error) {
-	originTarget, key, hostport, err := requestHostPort(target, false)
+	originTarget, key, hostport, err := requestHostPort(head, target, false)
 	if err != nil {
 		// The request line parses, but the target is not a routable proxy
 		// request (e.g. origin-form without a usable Host): the line never
@@ -1390,7 +1390,7 @@ func (s *Server) handleConnect(
 	head *Head,
 	target string,
 ) {
-	_, key, hostport, err := requestHostPort(target, true)
+	_, key, hostport, err := requestHostPort(head, target, true)
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed CONNECT target\n")
 		return
