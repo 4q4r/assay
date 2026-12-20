@@ -91,12 +91,17 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.test/exit", nil)
 		require.NoError(t, err)
 		resp, err := client.Do(req)
-		require.NoErrorf(t, err, "plain hit %d failed; core log:\n%s", i, fixture.stderr.tail())
+		if err != nil {
+			// The core log is a 64 KiB copy; format it only on the failure path.
+			require.NoErrorf(t, err, "plain hit %d failed; core log:\n%s", i, fixture.stderr.tail())
+		}
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		require.NoErrorf(t, readErr, "plain hit %d body read failed", i)
-		require.Equalf(t, http.StatusOK, resp.StatusCode,
-			"plain hit %d: body %q; core log:\n%s", i, body, fixture.stderr.tail())
+		require.NoError(t, readErr)
+		if resp.StatusCode != http.StatusOK {
+			require.Failf(t, "unexpected status", "plain hit %d: status %d body %q; core log:\n%s",
+				i, resp.StatusCode, body, fixture.stderr.tail())
+		}
 		httpExits = append(httpExits, resp.Header.Get("X-Exit"))
 	}
 	assertRotationOrder(t, httpExits, "plain_http", fixture.stderr.tail())
@@ -150,33 +155,50 @@ func assertRotationOrder(t *testing.T, exits []string, phase, coreLog string) {
 }
 
 // connectWorkloadHit drives one client CONNECT through the mixed listener and
-// returns the X-Exit the tunneled response carries.
+// returns the X-Exit the tunneled response carries. The fixture's core log is
+// a 64 KiB copy, so it is formatted only on failure paths.
 func connectWorkloadHit(ctx context.Context, t *testing.T, addr string, index int, fixture *e2eFixture) string {
 	t.Helper()
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addr)
-	require.NoErrorf(t, err, "connect hit %d dial failed; core log:\n%s", index, fixture.stderr.tail())
+	if err != nil {
+		require.Failf(t, "connect dial failed", "connect hit %d; core log:\n%s", index, fixture.stderr.tail())
+	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	_, err = io.WriteString(conn, "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n")
-	require.NoErrorf(t, err, "connect hit %d write failed", index)
+	if err != nil {
+		require.Failf(t, "connect write failed", "connect hit %d: %v", index, err)
+	}
 	br := bufio.NewReader(conn)
 	tunnelResp, err := http.ReadResponse(br, nil)
-	require.NoErrorf(t, err, "connect hit %d reply read failed; core log:\n%s", index, fixture.stderr.tail())
+	if err != nil {
+		require.Failf(t, "connect reply read failed", "connect hit %d: %v; core log:\n%s", index, err, fixture.stderr.tail())
+	}
 	_ = tunnelResp.Body.Close()
-	require.Equalf(t, http.StatusOK, tunnelResp.StatusCode,
-		"connect hit %d tunnel refused: %d; core log:\n%s", index, tunnelResp.StatusCode, fixture.stderr.tail())
+	if tunnelResp.StatusCode != http.StatusOK {
+		require.Failf(t, "connect tunnel refused", "connect hit %d: %d; core log:\n%s",
+			index, tunnelResp.StatusCode, fixture.stderr.tail())
+	}
 
-	_, err = io.WriteString(conn, "GET /exit HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
-	require.NoErrorf(t, err, "connect hit %d tunnel write failed", index)
+	_, err = io.WriteString(conn, "GET /exit HTTP/1.1\r\nHost: example.test\r\n\r\n")
+	if err != nil {
+		require.Failf(t, "tunnel write failed", "connect hit %d: %v", index, err)
+	}
 	innerResp, err := http.ReadResponse(br, nil)
-	require.NoErrorf(t, err, "connect hit %d response read failed; core log:\n%s", index, fixture.stderr.tail())
+	if err != nil {
+		require.Failf(t, "tunnel response read failed", "connect hit %d: %v; core log:\n%s", index, err, fixture.stderr.tail())
+	}
 	body, readErr := io.ReadAll(innerResp.Body)
 	_ = innerResp.Body.Close()
-	require.NoErrorf(t, readErr, "connect hit %d body read failed", index)
-	require.Equalf(t, http.StatusOK, innerResp.StatusCode,
-		"connect hit %d: body %q; core log:\n%s", index, body, fixture.stderr.tail())
+	if readErr != nil {
+		require.Failf(t, "tunnel body read failed", "connect hit %d: %v", index, readErr)
+	}
+	if innerResp.StatusCode != http.StatusOK {
+		require.Failf(t, "unexpected tunneled status", "connect hit %d: status %d body %q; core log:\n%s",
+			index, innerResp.StatusCode, body, fixture.stderr.tail())
+	}
 	return innerResp.Header.Get("X-Exit")
 }
 
