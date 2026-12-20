@@ -16,6 +16,7 @@ import (
 	"assay/internal/config"
 	"assay/internal/core"
 	"assay/internal/hotapply"
+	"assay/internal/platform"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -365,6 +366,22 @@ func TestWaveHotApplyReappliesPins(t *testing.T) {
 	writeHotApplyPair(t, f, "direct")
 	mgr := hotTestManager(t, f)
 	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: true}
+	// Pin the contract item 5 invariant: the re-apply must run inside the
+	// <data>/apply.lock critical section. While the re-apply executes, a
+	// non-blocking lock on the same file must report the lock as HELD — if
+	// this process can take it, a concurrent `assay apply` could interleave
+	// its own routing replace between the wave's replace and the pin
+	// re-apply (the interleaving the design forbids).
+	engine.onReapply = func() {
+		lock, err := os.OpenFile(filepath.Join(f.cfg.DataDir, "apply.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		require.NoError(t, err)
+		defer func() { _ = lock.Close() }()
+		if err := platform.LockFile(lock); err == nil {
+			t.Error("the pin re-apply ran outside the apply.lock critical section")
+			_ = platform.UnlockFile(lock)
+			return
+		}
+	}
 	installFakeRotation(t, engine)
 
 	cand := mustParseConfig(t, hotApplyConfigBytes(f.cfg.Core.SocksPort, "pool-route-2", "direct"))
