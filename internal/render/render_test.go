@@ -205,7 +205,7 @@ func TestEmptyPoolRefusesObservatoryAndBalancers(t *testing.T) {
 	// no Rotation): empty pool → no pool observatory, no pool balancers
 	// (the balancers key is absent entirely), no pool outbounds; the
 	// bootstrap outbounds are exactly direct+block. An enabled rotation is a
-	// different shape and emits the observatory by design (§18.3).
+	// different shape and emits the observatory by design.
 	m := doRender(t, nil, &model.Selection{})
 	_, has := m["observatory"]
 	assert.False(t, has, "L1: an empty pool with rotation disabled must not render an observatory (busy-loop on 26.3.27)")

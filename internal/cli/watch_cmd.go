@@ -132,7 +132,7 @@ type watchDeps struct {
 	// seam the signals use. Nil on every other path — nil keeps the select
 	// case inert (linux behavior byte-identical).
 	serviceHooks *serviceWiring
-	// startRotation builds and starts the rotation supervisor (design §12.1).
+	// startRotation builds and starts the rotation supervisor.
 	// Production is defaultStartRotation; tests inject a recorder so the daemon
 	// lifecycle is asserted without a real engine, listener or socket. Nil on
 	// the zero deps falls back to the production starter.
@@ -611,7 +611,7 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 	// explicit Stop on the shutdown path below.
 	mgr.Supervise(stop)
 
-	// The rotation supervisor (design §12.1) starts here — after the core
+	// The rotation supervisor starts here — after the core
 	// manager's bootstrap phase, because the readiness gate polls the core and
 	// the engine intersects its ring with the running core's live outbound
 	// tags. Every early return below (exe resolution, service wiring) unwinds
@@ -800,7 +800,8 @@ func runWatch(out io.Writer, cfg *config.Config, deps watchDeps) error {
 	// requestStop → armed second-signal force exit (P3-11) → scheduler
 	// unwind → rotation supervisor stop → explicit core stop → clean
 	// shutdown. Rotation stops BEFORE the core: its slots pin balancers in
-	// the running core and its engine flush writes return-state.json.
+	// the running core, and stopping it first keeps a wave or a pin re-apply
+	// from racing the core shutdown.
 	finishGraceful := func(reason string) error {
 		outln(out, reason)
 		requestStop()

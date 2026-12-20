@@ -1153,7 +1153,7 @@ func loadFile(path string) (*Config, []string, error) {
 		// "strict mode". Only the key paths are rendered: the annotated
 		// StrictMissingError.String() echoes the surrounding document lines,
 		// which may carry passwords, Authorization headers or request
-		// bodies — §17.2 forbids logging those values.
+		// bodies — the error must never log those values.
 		if strict, ok := errors.AsType[*toml.StrictMissingError](err); ok {
 			return nil, nil, fmt.Errorf("parse config %s: %w%s", path, err, formatStrictKeys(strict))
 		}
@@ -1175,7 +1175,7 @@ func loadFile(path string) (*Config, []string, error) {
 // formatStrictKeys renders the unknown-key paths of a strict-decode failure,
 // one per line. It deliberately never prints document source: the annotated
 // StrictMissingError text echoes up to three surrounding lines, which may
-// carry secret values (§17.2). An unknown key in a table array is reported
+// carry secret values. An unknown key in a table array is reported
 // without its element index (the decoder exposes no index).
 func formatStrictKeys(strict *toml.StrictMissingError) string {
 	var b strings.Builder
@@ -2332,7 +2332,7 @@ func ExpandHome(p string) string {
 }
 
 // ---------------------------------------------------------------------------
-// [rotate] rotation proxy (spec §11, §18.2)
+// [rotate] rotation proxy (design §4.8)
 // ---------------------------------------------------------------------------
 
 // Rotate defaults and bounds.
@@ -2530,9 +2530,9 @@ func rotateSubTable(raw map[string]any, key string) map[string]any {
 	return tbl
 }
 
-// validateRotate enforces every §11.2 rule as a hard error naming the TOML
-// key. Listener checks run only for an active listener (a disabled
-// section is inert, §11.3); every other rule always applies.
+// validateRotate enforces every rotation rule as a hard error naming the TOML
+// key. Listener checks run only for an active listener (an empty listen turns
+// the proxy off, design §4.1); every other rule always applies.
 func validateRotate(c *Config) error {
 	r := &c.Rotate
 	if r.Slots < 1 || r.Slots > rotateMaxSlots {
@@ -2628,7 +2628,7 @@ func validateRotateCoreCollision(port int, key string, core CoreConfig) error {
 	return nil
 }
 
-// rotateReservedPorts are the owner's documented reserved ports (§11.3).
+// rotateReservedPorts are the owner's documented reserved ports.
 var rotateReservedPorts = []struct {
 	port int
 	name string

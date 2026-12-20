@@ -219,8 +219,9 @@ Every command accepts optional `-c <path>`; without it the config resolution ord
 
 `[rotate]` turns assay into a client-facing **rotating mixed SOCKS5/HTTP proxy** that runs inside `assay watch`. A slot is pinned to one exact pool exit and stays pinned until its exit fails. The local application keeps one proxy address while the remote service sees a rotating client identity.
 
-- **Exact exit through the slot balancer.** `slots` (1..64) sessions each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node.
-- **Rotation happens on failure, not on a schedule.** A destination is normalized to a stable rotation key (`host:port`, lowercased host, default port by scheme). A hit retries the same destination on another pinned exit for up to three attempts. First-flight failures (no upstream bytes yet, within the bounded first-flight window) evict the failed slot and retry; after upstream bytes commit, the hit fails without evicting the slot.
+- **Exact exit through the slot balancer.** `slots` (1..64) exits each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node.
+- **Rotation happens on every hit.** A destination is normalized to a stable rotation key (`host:port`, lower-cased host, explicit port) that keeps its own cursor, and each hit takes the next pinned slot in ring order; a new destination starts at the global round-robin position.
+- **Retries happen on first-flight failure.** A hit retries the same destination on another pinned exit for up to three attempts. First-flight failures (no upstream bytes yet, within the bounded first-flight window) evict the failed slot and retry; after upstream bytes commit, the hit fails without evicting the slot.
 - **UDP rides SOCKS5 UDP ASSOCIATE.** The same mixed listener accepts SOCKS5 UDP ASSOCIATE and relays datagrams through the loopback rotation UDP inbound; the association ends when the control connection closes or the idle timeout expires.
 
 Disabled (`listen` empty, the default) the block changes nothing. The full four-key config is:
@@ -249,7 +250,7 @@ assay rotate status --json    # machine-readable JSON (offline or --live)
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
 3. **Direct UDP bypasses an HTTP proxy.** A client that sends UDP straight to an origin does not traverse rotation; only SOCKS5 UDP ASSOCIATE clients use the rotation UDP path.
 4. **UDP datagrams are capped at 8192 bytes.** Oversized or fragmented SOCKS5 UDP datagrams are dropped; clients that need larger datagrams must fragment at the application layer.
-5. **A single slot can be evicted by a first-flight failure.** Eviction is scoped to one hit's retry path; a later hit on the same keep-alive connection cannot evict a slot because of an earlier zero-byte close.
+5. **With a single pinned slot, a first-flight failure evicts nothing.** The hit fails and the slot stays pinned; the pool wave is the only cure. With two or more slots, eviction is scoped to one hit: a slot is marked for re-pin only when a later slot in the same hit delivered a byte.
 
 ## 🖥 Cross-platform
 

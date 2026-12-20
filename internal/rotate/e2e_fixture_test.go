@@ -31,7 +31,7 @@ import (
 	"assay/internal/pool"
 )
 
-// The pinned core and the reserved port band (design §19.4). The band belongs
+// The pinned core and the reserved port band (design Appendix B). The band belongs
 // to live waves; a fixture must never bind it.
 const (
 	e2eXrayBin          = "/usr/bin/xray"
@@ -229,7 +229,7 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 	fixture.exits[1] = e2eNewExit(t, "exit-02", "pool-test-02")
 	fixture.echo, fixture.echoAddr = e2eNewEcho(t)
 	// The two UDP exits bind distinct loopback source addresses, so the echo
-	// observes which exit carried the flow (design §19.4).
+	// observes which exit carried the flow (design §6).
 	fixture.udpExits[0] = e2eNewUDPExit(t, "udp-exit-01", "pool-udp-01", net.IPv4(127, 0, 0, 2), fixture.echoAddr)
 	fixture.udpExits[1] = e2eNewUDPExit(t, "udp-exit-02", "pool-udp-02", net.IPv4(127, 0, 0, 3), fixture.echoAddr)
 
@@ -293,7 +293,7 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 	return fixture
 }
 
-// e2eConfig renders the §19.4 fixture tree: the slot HTTP inbound with array
+// e2eConfig renders the e2e fixture tree (design §6): the slot HTTP inbound with array
 // accounts, two http outbounds over the fake TCP exits, the internal SOCKS UDP
 // relay inbound (in-rot-udp) with the same accounts, two SOCKS outbounds over
 // the fake UDP exits, two no-match slot balancers with a block fallback, two

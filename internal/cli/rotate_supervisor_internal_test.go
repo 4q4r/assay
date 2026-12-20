@@ -1,6 +1,7 @@
 package cli
 
-// Task 12 supervisor pins (design §12.1, §12.3, §18.5).
+// Task 12 supervisor pins (the ring feed per design §4.3; the supervisor and
+// drain bounds carry no design section).
 //
 // Every test here is hermetic: no unit file, no real core process, no
 // production port (18500-18999). The supervisor binds 127.0.0.1:0 (ephemeral)
@@ -137,8 +138,8 @@ func rotateTestConfig(t *testing.T) *config.Config {
 	}
 }
 
-// TestWatchReadiness503UntilHealthy pins the readiness snapshot (design §12.1
-// step 2): a not-ready snapshot answers 503 with Retry-After; once the poller
+// TestWatchReadiness503UntilHealthy pins the readiness snapshot: a not-ready
+// snapshot answers 503 with Retry-After; once the poller
 // publishes healthy, the next connection is handed to the proxy untouched.
 func TestReapplyAfterGenerationChange(t *testing.T) {
 	cfg := rotateTestConfig(t)

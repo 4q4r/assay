@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// Ordered HTTP/1.1 head limits (§15.4): 64 KiB total, 16 KiB per field line,
+// Ordered HTTP/1.1 head limits: 64 KiB total, 16 KiB per field line,
 // at most 128 fields. One parser serves every path, so a peer's arrival order
 // and casing survive exactly one code path.
 const (
@@ -140,7 +140,7 @@ func readHead(br *bufio.Reader) (*Head, error) {
 }
 
 // readRawHead parses one head and also returns its exact bytes, so the response
-// path can re-emit the origin's head unchanged (§4.2).
+// path can re-emit the origin's head unchanged.
 func readRawHead(br *bufio.Reader) ([]byte, *Head, error) {
 	return readHeadRaw(br, true)
 }
@@ -458,7 +458,7 @@ func appendHeadFields(out []byte, fields []HeaderField) []byte {
 	return out
 }
 
-// hopByHopNames is the fixed hop-by-hop set (§15.4).
+// hopByHopNames is the fixed hop-by-hop set.
 var hopByHopNames = map[string]bool{
 	"connection":          true,
 	"proxy-connection":    true,
@@ -474,7 +474,7 @@ var hopByHopNames = map[string]bool{
 // Connection header. Transfer-Encoding is the body framing for a chunked
 // message: dropping it while relaying chunk framing verbatim would leave the
 // origin unable to decode the body, so only a chunked framing value survives
-// (design §15.4 requires both "strip" and "relay chunked framing verbatim").
+// the contract requires both "strip" and "relay chunked framing verbatim".
 func stripHopByHop(fields []HeaderField) []HeaderField {
 	named := make(map[string]bool)
 	for _, field := range fields {
@@ -574,7 +574,7 @@ func commonContentLength(values []string) (int64, error) {
 	return c, nil
 }
 
-// requestFraming derives the request body framing (§15.4).
+// requestFraming derives the request body framing.
 func requestFraming(head *Head) (bodyFraming, error) {
 	transferEncoding, hasTE := firstFieldValue(head.Fields, "Transfer-Encoding")
 	// Four duplicate Content-Length values cover every legitimate client;
@@ -739,7 +739,7 @@ func parseRequestLine(line string) (string, string, string, error) {
 // requestDestination resolves the upstream CONNECT target (host:port) and the
 // origin-form target the upstream proxy receives. Absolute-form http:// URLs
 // and origin-form requests with a Host header are the only accepted shapes;
-// CONNECT requires an explicit host:port (§15.4).
+// CONNECT requires an explicit host:port.
 func requestDestination(head *Head, method, target string) (string, string, error) {
 	if strings.EqualFold(method, "CONNECT") {
 		if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {

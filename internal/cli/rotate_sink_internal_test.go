@@ -1,6 +1,6 @@
 package cli
 
-// Task 12 pipeline hooks (design §18.5): the select tail feeds Engine.Update
+// Task 12 pipeline hooks (design §4.3): the select tail feeds Engine.Update
 // and a streaming apply feeds Engine.Reconcile. The seams are tested
 // behaviourally with a fake engine and pinned at their production call sites.
 

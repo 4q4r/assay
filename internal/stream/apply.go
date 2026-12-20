@@ -119,7 +119,7 @@ func (s *Session) applyCycle() error {
 		}
 	}
 	// The rotation hook runs only after the transaction is durable: live.json,
-	// selection.json and the core already agree on this tag set (design §18.5).
+	// selection.json and the core already agree on this tag set (design §4.3).
 	s.notifyApply(desiredPool)
 	s.added += len(plan.add)
 	s.removed += len(plan.remove)
@@ -142,7 +142,7 @@ func (s *Session) runAfterCoreApply(ctx context.Context) {
 	}
 }
 
-// notifyApply is the optional successful-apply hook (design §13.3/§18.5): it
+// notifyApply is the optional successful-apply hook (design §4.3): it
 // hands the rotation engine the pool tag set the running core now holds. A nil
 // hook is inert — the dependency is optional by construction — and a drained
 // pool arrives as an empty (never nil) set so "nothing live" stays

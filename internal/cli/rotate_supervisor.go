@@ -1,18 +1,18 @@
 package cli
 
-// The rotation supervisor (design §12.1, §12.3): one owner for the
+// The rotation supervisor: one owner for the
 // engine, the client-facing mixed proxy, the control socket and the pipeline
 // sink. `assay watch` starts it after the core manager's bootstrap phase and
 // stops it BEFORE the core.
 //
-//	start : engine (+secret/state) → triggers → proxy → control socket →
-//	        readiness listener (+ its poller) → pipeline sink → live line
+//	start : engine (+secret/state) → proxy → control socket → pool seed →
+//	        engine Run (the re-pin worker) → readiness listener (+ its poller)
 //	stop  : stop accepting → control socket → bounded TCP session drain →
-//	        root ctx → engine ctx (state flush inside Run) → sink
+//	        root ctx → engine ctx → sink uninstall
 //
 // The readiness gate answers 503 + Retry-After from a cached snapshot until the
 // core reports healthy, so a rotation listener never proxies into a dead core
-// and Accept never waits on a health round trip (design §12.1 step 2).
+// and Accept never waits on a health round trip.
 
 import (
 	"context"
@@ -59,7 +59,7 @@ const (
 	// throws the peer's receive buffer away, so the client sees WSAECONNRESET
 	// instead of the documented 503 + Retry-After (the windows-latest -race leg
 	// this pins). The response is written FIRST, so the refusal stays immediate
-	// (design §12.1 step 2) and this budget only bounds the lingering close that
+	// and this budget only bounds the lingering close that
 	// turns the RST into a FIN.
 	readinessDrainBudget = 250 * time.Millisecond
 	// readinessDrainLimit caps the bytes a refusal reads back before giving up
@@ -67,7 +67,7 @@ const (
 	// that streams more is abandoned at the cap, because an oversized request
 	// must not hold the refusal goroutine.
 	readinessDrainLimit = 8 << 10
-	// rotateBalancerPrefix is the renderer's slot balancer prefix (§3.3). The
+	// rotateBalancerPrefix is the renderer's slot balancer prefix (design §4.3). The
 	// engine pins one balancer per slot.
 	rotateBalancerPrefix = "rot_"
 )
@@ -124,8 +124,8 @@ type rotationSupervisor struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 	// acceptCtx ends the ACCEPT loop alone. The sessions it already spawned
-	// keep observing rootCtx until the drain has joined them (design §12.1
-	// step 3), so closing the listener never aborts an in-flight request.
+	// keep observing rootCtx until the drain has joined them, so closing the
+	// listener never aborts an in-flight request.
 	//
 	//nolint:containedctx // the accept loop's lifetime, not a call scope.
 	acceptCtx    context.Context
@@ -210,7 +210,7 @@ func (s *rotationSupervisor) logWriter() io.Writer {
 
 // newEngine maps the [rotate] block onto the engine's constructor inputs. The
 // selector mirrors [rotate.pool] one key at a time: the engine consumes the same
-// predicates the render uses (design §11.1).
+// predicates the render uses (design §4.8).
 func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, error) {
 	cfg := s.cfg
 	engine, err := rotate.New(rotate.EngineConfig{
@@ -375,7 +375,7 @@ func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rot
 }
 
 // startReadinessPoll launches the single health poller behind the cached
-// readiness snapshot (design §12.1 step 2). Accept never calls the gate
+// readiness snapshot. Accept never calls the gate
 // directly: a slow health round trip can only delay the snapshot, never a
 // client. New connections get 503 until the snapshot becomes healthy.
 func (s *rotationSupervisor) startReadinessPoll() {
@@ -463,12 +463,11 @@ func (s *rotationSupervisor) stop() {
 		cancel()
 	}
 	// A forced abort is preferred to blocking shutdown, at a documented price: a
-	// session still unwinding its defers when the drain expires can call
-	// Engine.Release after Engine.Run returned (step 6), so its return deadline
-	// reaches the debounced writer with no flusher left and is lost from
-	// return-state.json. No panic and no deadlock either way — the slot pool is
-	// buffered to its slot count, the dirty signal is a non-blocking cap-1 send,
-	// and the probe queue is never closed — only that one write is missing.
+	// session still unwinding its defers when the drain expires can report its
+	// hit after Engine.Run returned, so that one Report's counter update is
+	// lost, and its response write races the close. No panic and no deadlock
+	// either way — the drain closes the connections still registered at the
+	// bound — only that one counter increment is missing.
 	// 5. End the root context so the readiness poller stops.
 	if s.rootCancel != nil {
 		s.rootCancel()
@@ -535,8 +534,8 @@ func (l *readinessListener) Accept() (net.Conn, error) {
 		// Untracked by design and needs no join: refuse is self-terminating at
 		// rotationRefuseDeadline (2s) — one write plus a bounded drain that makes
 		// the close graceful — it never touches the listener, and the listener is
-		// loopback-only by default (rotate.bind 127.0.0.1) — a wider bind needs
-		// allow_non_loopback plus credentials.
+		// loopback-only by construction: a non-loopback bind is rejected at
+		// configuration load.
 		go l.refuse(conn)
 	}
 }

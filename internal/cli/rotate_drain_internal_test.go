@@ -1,6 +1,6 @@
 package cli
 
-// Shutdown-drain and readiness-snapshot pins (design §12.1 step 2/3).
+// Shutdown-drain and readiness-snapshot pins.
 //
 // The supervisor is started hermetically: the core is a fake gate/CoreAPI pair,
 // the client listener binds 127.0.0.1:0 and the internal CONNECT proxy is a
@@ -159,7 +159,7 @@ func waitRotationReady(t *testing.T, sup *rotationSupervisor) {
 		"the readiness poller must publish a healthy snapshot before the test dials")
 }
 
-// TestWatchStopDrainsInFlightSession pins design §12.1 step 3: Stop must stop
+// TestWatchStopDrainsInFlightSession pins the stop drain: Stop must stop
 // accepting, then WAIT for the sessions already accepted, and the session ctx
 // must stay alive through that wait so an in-flight request still completes.
 // The pre-fix code cancelled the shared session context first and returned as
@@ -257,8 +257,8 @@ func (g *slowRotationGate) GenerationChanges() <-chan uint64 {
 	return g.ch
 }
 
-// TestWatchReadinessAcceptsAreNotSerializedBehindHealth pins design §12.1 step
-// 2: Accept answers from a cached snapshot, so one slow health round trip can
+// TestWatchReadinessAcceptsAreNotSerializedBehindHealth pins the readiness
+// snapshot: Accept answers from a cached snapshot, so one slow health round trip can
 // never hold every connection in the backlog. Two clients dial concurrently
 // against a 750 ms gate; both refusals must arrive without waiting for it.
 func TestWatchReadinessAcceptsAreNotSerializedBehindHealth(t *testing.T) {
@@ -301,8 +301,8 @@ func TestWatchReadinessAcceptsAreNotSerializedBehindHealth(t *testing.T) {
 	}
 }
 
-// TestWatchStopAbortsWedgedSessionAtBound pins the other half of design §12.1
-// step 3: a session that never sends a byte is aborted when the stop bound
+// TestWatchStopAbortsWedgedSessionAtBound pins the other stop-drain half: a
+// session that never sends a byte is aborted when the stop bound
 // expires, Stop still returns, and nothing the supervisor started survives it.
 func TestWatchStopAbortsWedgedSessionAtBound(t *testing.T) {
 	upstream := startInternalUpstreamOnPort(t, 0, func(net.Conn, *bufio.Reader) {})

@@ -1,6 +1,6 @@
 package cli
 
-// Rotation pipeline hooks (design §13.3, §18.5). The rotation engine's pool is
+// Rotation pipeline hooks (design §4.3). The rotation engine's pool is
 // fed from two places: the select stage's authoritative tail (Update) and the
 // streaming coordinator's successful apply (Reconcile). Both writes go through
 // ONE installable sink the supervisor owns, so every non-rotation command and
@@ -95,9 +95,8 @@ func updateRotationAfterSelection(sel *model.Selection, nodes []*model.Node, geo
 }
 
 // reconcileRotationAfterApply is the streaming coordinator's OnApply hook: the
-// applied pool tag set becomes the engine's new ring, and the QUIC flows pinned
-// to tags that left it are closed with reason=node_removed. The tag set is
-// sorted so the logs and the flow sweep are deterministic.
+// applied pool tag set becomes the engine's new ring via Reconcile. The tag
+// set is sorted so the logs are deterministic.
 func reconcileRotationAfterApply(applied map[string]bool) {
 	state := currentRotationState()
 	if state == nil {

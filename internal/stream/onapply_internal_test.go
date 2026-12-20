@@ -1,6 +1,6 @@
 package stream
 
-// Task 12 streaming hook (design §13.3, §18.5): Config.OnApply is called after
+// Task 12 streaming hook (design §4.3): Config.OnApply is called after
 // every successful apply cycle with the pool tag set the running core now
 // holds, so the rotation engine can reconcile its ring without a second lso
 // read of its own. A nil hook is inert.
