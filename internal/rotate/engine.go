@@ -142,7 +142,6 @@ type Engine struct {
 	cursorByK   map[string]int
 	cursorOrder []string
 	generation  uint64
-	pinsGen     uint64
 	pinnedGen   uint64
 	counters    counterTotals
 
@@ -301,7 +300,6 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 	}
 	e.slots = kept
 	e.generation++
-	e.pinsGen = e.generation
 	e.pinnedGen = 0
 	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
 	e.mu.Unlock()
@@ -595,7 +593,9 @@ func (h *Hit) NextSlot() (*Slot, error) {
 	}
 	if slotIndex < 0 {
 		e.mu.Unlock()
-		e.counters.PoolEmpty.Add(1)
+		// Every pinned slot is already used by this hit: fewer pinned slots
+		// than maxAttempts. The pool itself is not empty, so this is not a
+		// pool-empty event.
 		return nil, ErrPoolEmpty
 	}
 	_, seen := e.cursorByK[h.key]
@@ -743,9 +743,6 @@ func (e *Engine) LiveSlots() []LiveSlot {
 
 // Counters returns a snapshot for control/status.
 func (e *Engine) Counters() Counters { return e.counters.Snapshot() }
-
-// StatusCounters returns a snapshot for control status.
-func (e *Engine) StatusCounters() Counters { return e.Counters() }
 
 // FirstByteTimeout returns the configured first-byte deadline.
 func (e *Engine) FirstByteTimeout() time.Duration { return e.cfg.FirstByteTimeout }

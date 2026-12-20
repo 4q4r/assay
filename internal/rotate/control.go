@@ -265,7 +265,7 @@ func (c *ControlServer) status() controlStatus {
 		status.StartedAt = c.server.startedAt
 		if c.server.engine != nil {
 			status.Slots = c.server.engine.LiveSlots()
-			status.Counters = controlCounterStatusFrom(c.server.engine.StatusCounters())
+			status.Counters = controlCounterStatusFrom(c.server.engine.Counters())
 		}
 	}
 	return status

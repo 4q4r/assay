@@ -387,6 +387,24 @@ func TestUpdateRepinsEvictedSlotWhenNewNodeAppears(t *testing.T) {
 	assert.Equal(t, "n9", s.Tag)
 }
 
+// TestNextSlotExhaustionDoesNotCountPoolEmpty pins the pool_empty counter
+// semantics: a hit that has merely used every pinned slot is not a pool-empty
+// event; only a truly empty ring is.
+func TestNextSlotExhaustionDoesNotCountPoolEmpty(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngine(t, core, 1)
+	e.Update(sel("n1"), nil, live("n1"))
+	require.NoError(t, e.ReapplyPins(context.Background()))
+
+	h := e.StartHit("x.example:443")
+	s, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s, AttemptZeroByte)
+	_, err = h.NextSlot()
+	require.ErrorIs(t, err, ErrPoolEmpty)
+	assert.EqualValues(t, 0, e.Counters().PoolEmpty, "an exhausted pinned set is not a pool-empty event")
+}
+
 func TestRotationKeyNormalization(t *testing.T) {
 	assert.Equal(t, "example.com:443", RotationKey("Example.COM.", "443"))
 	assert.Equal(t, RotationKey("example.com", "443"), RotationKey("EXAMPLE.COM.", "443"))
