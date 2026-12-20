@@ -365,6 +365,12 @@ func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rot
 	if applied, still := rotationPinsApplied(); !still || !applied {
 		return false
 	}
+	// A newer generation may have completed while the re-apply ran; leave it
+	// to the next round (already signalled) so readiness never admits hits
+	// into a restart this round has not covered.
+	if latest := s.gate.Generation(); latest != gen {
+		return false
+	}
 	return true
 }
 

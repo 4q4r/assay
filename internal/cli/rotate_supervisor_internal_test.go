@@ -192,6 +192,51 @@ func TestReapplyAfterGenerationChange(t *testing.T) {
 	gate.emitGeneration(3)
 	require.Eventually(t, func() bool { return calls() > stableCalls }, 5*time.Second, 10*time.Millisecond)
 	assert.True(t, sup.listener.ready.Load(), "the re-apply for the new generation restores readiness")
+
+	// A generation completing while the re-apply is in flight must cost one
+	// more round before readiness returns: the hook bumps the generation
+	// during every re-apply, so the round that handled generation 4 hands
+	// generation 5 to the next round instead of publishing readiness.
+	engine.mu.Lock()
+	engine.onReapply = func() { gate.emitGeneration(5) }
+	engine.mu.Unlock()
+	stableCalls = calls()
+	gate.emitGeneration(4)
+	require.Eventually(t, func() bool { return calls() >= stableCalls+2 }, 5*time.Second, 10*time.Millisecond,
+		"the in-flight generation change must force a second re-apply round")
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond,
+		"readiness returns only after the newer generation has been re-applied")
+}
+
+// TestReadinessReapplyRaceWithNewGeneration pins the Minor-1 tightening
+// deterministically: a generation that completes while the re-apply runs must
+// not be published ready by that round — applyReadiness re-reads the gate's
+// generation after a successful re-apply and leaves the newer one to the next
+// round.
+func TestReadinessReapplyRaceWithNewGeneration(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	gate.emitGeneration(7)
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: true}
+	// The restart completes while the re-apply is in flight: the hook bumps
+	// the generation before ReapplyPins returns.
+	engine.onReapply = func() { gate.emitGeneration(8) }
+
+	out := &syncWriter{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, out)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// Install the fake after supervisor start: the constructor installs its
+	// own engine as the global sink (the sibling tests' ordering).
+	installFakeRotation(t, engine)
+
+	st := &rotationReapplyState{lastGen: 6}
+	assert.False(t, sup.applyReadiness(nil, 7, st),
+		"the round that handled generation 7 must not publish readiness over generation 8")
+	assert.Equal(t, uint64(7), st.lastGen, "the handled generation is recorded; the newer one stays pending")
+	assert.True(t, sup.applyReadiness(nil, 8, st), "the next round covers the newer generation")
+	assert.Equal(t, uint64(8), st.lastGen)
 }
 
 func TestReadinessRefusesUntilPinsApplied(t *testing.T) {
