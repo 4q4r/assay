@@ -162,3 +162,107 @@ func TestConfigErrorAssertionsAreNotFedByTheTempPath(t *testing.T) {
 		})
 	}
 }
+
+func TestRemovedRotateKeysMigrationError(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		paths   []string
+		secrets []string
+	}{
+		{
+			name:  "scalar",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\nmax_retries = 9\n",
+			paths: []string{"rotate.max_retries"},
+		},
+		{
+			name:  "mimicry table",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[rotate.mimicry]\nenabled = true\n",
+			paths: []string{"rotate.mimicry.enabled"},
+		},
+		{
+			name:  "quic table",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[rotate.quic]\nenabled = true\n",
+			paths: []string{"rotate.quic.enabled"},
+		},
+		{
+			name:  "control table",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[rotate.control]\nenabled = true\n",
+			paths: []string{"rotate.control.enabled"},
+		},
+		{
+			name:  "pool extra",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n[rotate.pool]\nservice = \"all\"\norder = [\"de\"]\n",
+			paths: []string{"rotate.pool.order"},
+		},
+		{
+			name:    "trigger array",
+			body:    "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\n",
+			paths:   []string{"rotate.trigger[0].name", "rotate.trigger[0].when.status_in"},
+			secrets: []string{"[429]"},
+		},
+		{
+			name: "return policy array",
+			body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[[rotate.return_policy]]\nname = \"p\"\n[rotate.return_policy.match]\ndomain = \"x.example\"\n[rotate.return_policy.request]\nmethod = \"GET\"\nurl = \"https://x.example/\"\n[rotate.return_policy.extract]\nmode = \"none\"\n",
+			paths: []string{
+				"rotate.return_policy[0].name",
+				"rotate.return_policy[0].match.domain",
+				"rotate.return_policy[0].request.method",
+				"rotate.return_policy[0].request.url",
+				"rotate.return_policy[0].extract.mode",
+			},
+			secrets: []string{"url = \"https://x.example/\"", "domain = \"x.example\""},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(writeCfg(t, tc.body))
+			require.Error(t, err)
+			msg := err.Error()
+			for _, p := range tc.paths {
+				assert.Contains(t, msg, p)
+			}
+			assert.Contains(t, msg, "listen")
+			assert.Contains(t, msg, "slots")
+			assert.Contains(t, msg, "pool.service")
+			assert.Contains(t, msg, "pool.countries")
+			assert.Contains(t, msg, "see README \"Rotation proxy\"")
+			for _, secret := range tc.secrets {
+				assert.NotContains(t, msg, secret)
+			}
+			assert.NotContains(t, msg, "429")
+			assert.NotContains(t, msg, "https://x.example/")
+			assert.NotContains(t, msg, "hunter2-secret")
+		})
+	}
+}
+
+func TestMigrationErrorHidesSource(t *testing.T) {
+	body := "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\npassword = \"hunter2-secret\"\n"
+	_, err := config.Load(writeCfg(t, body))
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "rotate.password")
+	assert.NotContains(t, msg, "hunter2-secret")
+	assert.NotContains(t, msg, "password = \"hunter2-secret\"")
+	assert.Contains(t, msg, "see README \"Rotation proxy\"")
+}
+
+func TestMigrationErrorCaseFolded(t *testing.T) {
+	body := "data_dir = \"d\"\n\n[ROTATE]\nLISTEN = \"127.0.0.1:18080\"\nMAX_RETRIES = 9\n\n[ROTATE.MIMICRY]\nENABLED = true\n"
+	_, err := config.Load(writeCfg(t, body))
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "rotate.max_retries")
+	assert.Contains(t, msg, "rotate.mimicry.enabled")
+	assert.Contains(t, msg, "see README \"Rotation proxy\"")
+	assert.NotContains(t, msg, "MAX_RETRIES = 9")
+}
+
+func TestUnknownRotateKeyStillStrict(t *testing.T) {
+	_, err := config.Load(writeCfg(t, rotateOn+"bogus_key = 1\n"))
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "bogus_key")
+	assert.NotContains(t, msg, "see README \"Rotation proxy\"")
+}

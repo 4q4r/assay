@@ -1109,6 +1109,9 @@ func loadFile(path string) (*Config, []string, error) {
 		if err := checkRemovedSections(probe); err != nil {
 			return nil, nil, fmt.Errorf("config %s: %w", path, err)
 		}
+		if err := checkRemovedRotateKeys(probe); err != nil {
+			return nil, nil, fmt.Errorf("config %s: %w", path, err)
+		}
 		// The raw [rotate] table tells the defaults pass which keys the
 		// document actually set: a present key is never overwritten, so an
 		// explicit zero (e.g. max_replay_body = "0" = replay bodyless
@@ -1181,6 +1184,167 @@ func formatStrictKeys(strict *toml.StrictMissingError) string {
 		b.WriteString(strings.Join(strict.Errors[i].Key(), "."))
 	}
 	return b.String()
+}
+
+// rotateRemovedTopLevelKeys is the Appendix A removed-key set for [rotate].
+// Unknown keys outside this set (and outside the four-key shape) still go
+// through the strict decoder so "never existed" keys keep their strict error.
+var rotateRemovedTopLevelKeys = map[string]bool{
+	"enabled":              true,
+	"bind":                 true,
+	"http_port":            true,
+	"max_conns":            true,
+	"internal_port":        true,
+	"internal_udp_port":    true,
+	"acquire_timeout":      true,
+	"dial_timeout":         true,
+	"handshake_timeout":    true,
+	"idle_timeout":         true,
+	"max_session_age":      true,
+	"max_session_requests": true,
+	"exhaustion_wait":      true,
+	"silent_swap":          true,
+	"max_retries":          true,
+	"retry_deadline":       true,
+	"max_replay_body":      true,
+	"inspect_body":         true,
+	"opaque_retry_buffer":  true,
+	"intercept":            true,
+	"intercept_ports":      true,
+	"intercept_bypass":     true,
+	"allow_non_loopback":   true,
+	"username":             true,
+	"password":             true,
+	"probe_max_parallel":   true,
+	"state_file":           true,
+	"mimicry":              true,
+	"quic":                 true,
+	"control":              true,
+	"trigger":              true,
+	"return_policy":        true,
+}
+
+var rotateRemovedPoolKeys = map[string]bool{
+	"services":          true,
+	"service_mode":      true,
+	"return":            true,
+	"cities":            true,
+	"exclude_countries": true,
+	"exclude_cities":    true,
+	"order":             true,
+	"limit":             true,
+	"min_speed_bps":     true,
+	"max_rtt_ms":        true,
+}
+
+const rotateMigrationHelp = "the rotation config was reduced to four keys:\n" +
+	"  [rotate]\n" +
+	"  listen = \"127.0.0.1:18080\"\n" +
+	"  slots = 8\n" +
+	"  [rotate.pool]\n" +
+	"  service = \"all\"\n" +
+	"  countries = []\n" +
+	"allowed keys: listen, slots, pool.service, pool.countries\n" +
+	"see README \"Rotation proxy\""
+
+// checkRemovedRotateKeys fails LOUD on removed [rotate] keys (Appendix A of
+// the rotation rework). It walks the case-folded rotate table recursively and
+// reports every removed key path with an element index where the raw walk has
+// one. It never prints values. Unknown keys outside Appendix A are left to the
+// strict decoder.
+func checkRemovedRotateKeys(probe map[string]any) error {
+	rotateRaw, err := foldRotateRaw(probe)
+	if err != nil {
+		return err
+	}
+	if rotateRaw == nil {
+		return nil
+	}
+	paths := collectRemovedRotatePaths("rotate", rotateRaw)
+	if len(paths) == 0 {
+		return nil
+	}
+	slices.Sort(paths)
+	return fmt.Errorf("removed rotate config key(s):\n  %s\n%s", strings.Join(paths, "\n  "), rotateMigrationHelp)
+}
+
+func collectRemovedRotatePaths(prefix string, value any) []string {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make([]string, 0, len(v))
+		for key, child := range v {
+			path := prefix + "." + key
+			if isRemovedRotatePath(prefix, key) {
+				out = append(out, removedRotateLeafPaths(path, child)...)
+				continue
+			}
+			// Unknown/non-removed nested keys are left to strict decode;
+			// recurse only into allowed containers so removed descendants are
+			// still reported with full paths.
+			if isAllowedRotateContainer(prefix, key) {
+				out = append(out, collectRemovedRotatePaths(path, child)...)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for i, elem := range v {
+			out = append(out, collectRemovedRotatePaths(fmt.Sprintf("%s[%d]", prefix, i), elem)...)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func isRemovedRotatePath(prefix, key string) bool {
+	switch prefix {
+	case "rotate":
+		return rotateRemovedTopLevelKeys[key]
+	case "rotate.pool":
+		return rotateRemovedPoolKeys[key]
+	default:
+		return false
+	}
+}
+
+func isAllowedRotateContainer(prefix, key string) bool {
+	return prefix == "rotate" && key == "pool"
+}
+
+// removedRotateLeafPaths reports a removed key path. For removed tables/arrays,
+// it reports concrete descendant field paths (with indexes) when present so the
+// migration error names the exact offending paths; for a scalar/empty value it
+// reports the key path itself.
+func removedRotateLeafPaths(path string, value any) []string {
+	switch v := value.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return []string{path}
+		}
+		out := make([]string, 0, len(v))
+		for key, child := range v {
+			out = append(out, removedRotateLeafPaths(path+"."+key, child)...)
+		}
+		if len(out) == 0 {
+			return []string{path}
+		}
+		return out
+	case []any:
+		if len(v) == 0 {
+			return []string{path}
+		}
+		out := make([]string, 0, len(v))
+		for i, elem := range v {
+			out = append(out, removedRotateLeafPaths(fmt.Sprintf("%s[%d]", path, i), elem)...)
+		}
+		if len(out) == 0 {
+			return []string{path}
+		}
+		return out
+	default:
+		return []string{path}
+	}
 }
 
 // checkRemovedSections fails LOUD on removed layouts, naming the exact
