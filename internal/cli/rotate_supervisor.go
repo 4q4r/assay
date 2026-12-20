@@ -76,6 +76,8 @@ const (
 // daemon's *core.Manager satisfies it directly.
 type rotationCoreGate interface {
 	Healthy(ctx context.Context) error
+	Generation() uint64
+	GenerationChanges() <-chan uint64
 }
 
 // rotationHandle is the daemon's handle over a live supervisor.
@@ -314,6 +316,64 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 	return nil
 }
 
+// rotationReapplyState is the readiness poller's re-apply bookkeeping: the
+// last core generation whose pins were re-applied, and whether the unknown
+// generation (0) already had its one re-apply.
+type rotationReapplyState struct {
+	lastGen        uint64
+	unknownGenDone bool
+}
+
+// generationPending reports whether gen has not had its re-apply yet.
+func generationPending(gen uint64, st *rotationReapplyState) bool {
+	if gen == 0 {
+		return !st.unknownGenDone
+	}
+	return gen != st.lastGen
+}
+
+// reapplyPinsBounded re-applies the sink's pins under the poll timeout.
+func (s *rotationSupervisor) reapplyPinsBounded() error {
+	reapplyCtx, reapplyCancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
+	defer reapplyCancel()
+	return reapplyRotationPins(reapplyCtx)
+}
+
+// applyReadiness folds one poll round into the readiness snapshot: the core
+// must be healthy AND its current generation fully pinned. A needed re-apply
+// runs inside the round; readiness stays false while pins are still missing.
+func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rotationReapplyState) bool {
+	if healthErr != nil {
+		return false
+	}
+	pinsApplied, ok := rotationPinsApplied()
+	if !ok || (pinsApplied && !generationPending(gen, st)) {
+		return true
+	}
+	// A core restart drops the in-core balancer overrides while the engine
+	// still reports them applied, so a generation change alone forces the
+	// re-apply (design §4.4); the engine's own flag covers selection changes
+	// the engine has not pinned yet.
+	switch err := s.reapplyPinsBounded(); {
+	case err != nil:
+		outf(s.logWriter(), "rotation: pin reapply failed for core generation %d: %v\n", gen, err)
+	case gen == 0:
+		st.unknownGenDone = true
+	default:
+		st.lastGen = gen
+	}
+	if applied, still := rotationPinsApplied(); !still || !applied {
+		return false
+	}
+	// A newer generation may have completed while the re-apply ran; leave it
+	// to the next round (already signalled) so readiness never admits hits
+	// into a restart this round has not covered.
+	if latest := s.gate.Generation(); latest != gen {
+		return false
+	}
+	return true
+}
+
 // startReadinessPoll launches the single health poller behind the cached
 // readiness snapshot (design §12.1 step 2). Accept never calls the gate
 // directly: a slow health round trip can only delay the snapshot, never a
@@ -325,14 +385,21 @@ func (s *rotationSupervisor) startReadinessPoll() {
 		defer close(done)
 		interval := time.NewTicker(readinessPollInterval)
 		defer interval.Stop()
+		// The seed pins the pool for whatever core generation already runs, so
+		// the poller starts with that generation recorded as re-applied.
+		reapply := &rotationReapplyState{lastGen: s.gate.Generation()}
+		genCh := s.gate.GenerationChanges()
 		for {
 			pollCtx, cancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
 			healthErr := s.gate.Healthy(pollCtx)
 			cancel()
-			s.listener.SetReady(healthErr == nil)
+			gen := s.gate.Generation()
+			s.listener.SetReady(s.applyReadiness(healthErr, gen, reapply))
 			select {
 			case <-s.rootCtx.Done():
 				return
+			case <-genCh:
+				// Re-evaluate readiness immediately on a new core generation.
 			case <-interval.C:
 			}
 		}
@@ -492,21 +559,18 @@ func (l *readinessListener) refuse(conn net.Conn) {
 	if err != nil {
 		// No bytes arrived (silent probe) or sniff failed: preserve the
 		// historical HTTP 503 refusal for unknown/idle clients.
-		_ = conn.SetWriteDeadline(deadline)
-		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
-			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-		drainRefusedConn(conn, deadline)
-		return
+		kind = rotate.ProtocolHTTP
+	}
+	srv := l.server
+	if srv == nil {
+		srv = rotate.NewServer(nil, rotate.ServerOptions{})
 	}
 	switch kind {
 	case rotate.ProtocolSOCKS5:
-		if l.server != nil {
-			l.server.RefuseSOCKS5(conn, rest, deadline)
-		}
+		srv.RefuseSOCKS5(conn, rest, deadline)
+		return
 	case rotate.ProtocolHTTP, rotate.ProtocolUnknown:
-		_ = conn.SetWriteDeadline(deadline)
-		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
-			"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		srv.RefuseHTTP(conn, deadline)
 		drainRefusedConn(conn, deadline)
 	default:
 		// Future protocol kinds: close silently rather than guessing.

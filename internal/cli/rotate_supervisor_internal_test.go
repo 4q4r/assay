@@ -34,6 +34,9 @@ import (
 type fakeRotationGate struct {
 	calls   atomic.Int64
 	healthy atomic.Bool
+	gen     atomic.Uint64
+	genCh   chan uint64
+	genOnce sync.Once
 }
 
 func (g *fakeRotationGate) Healthy(context.Context) error {
@@ -42,6 +45,39 @@ func (g *fakeRotationGate) Healthy(context.Context) error {
 		return nil
 	}
 	return errors.New("core: not ready")
+}
+
+func (g *fakeRotationGate) Generation() uint64 { return g.gen.Load() }
+
+func (g *fakeRotationGate) GenerationChanges() <-chan uint64 {
+	g.genOnce.Do(func() {
+		if g.genCh == nil {
+			g.genCh = make(chan uint64, 1)
+		}
+	})
+	return g.genCh
+}
+
+func (g *fakeRotationGate) emitGeneration(v uint64) {
+	g.gen.Store(v)
+	g.genOnce.Do(func() {
+		if g.genCh == nil {
+			g.genCh = make(chan uint64, 1)
+		}
+	})
+	ch := g.genCh
+	select {
+	case ch <- v:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- v:
+		default:
+		}
+	}
 }
 
 // fakeRotationCore is the rotate.CoreAPI double: it owns a static live-tag
@@ -104,11 +140,176 @@ func rotateTestConfig(t *testing.T) *config.Config {
 // TestWatchReadiness503UntilHealthy pins the readiness snapshot (design §12.1
 // step 2): a not-ready snapshot answers 503 with Retry-After; once the poller
 // publishes healthy, the next connection is handed to the proxy untouched.
+func TestReapplyAfterGenerationChange(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	gate := &fakeRotationGate{}
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: false}
+
+	out := &syncWriter{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, out)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// Install fake after supervisor start: poller uses global sink hooks.
+	installFakeRotation(t, engine)
+
+	// Healthy but pins not applied: supervisor must reapply and stay not-ready.
+	gate.healthy.Store(true)
+	gate.emitGeneration(1)
+	require.Eventually(t, func() bool {
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		return engine.reapplyCalls >= 1
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.False(t, sup.listener.ready.Load(), "must not become ready before pins are applied")
+
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+
+	// New generation requires another reapply.
+	engine.mu.Lock()
+	engine.pinsApplied = false
+	engine.mu.Unlock()
+	gate.emitGeneration(2)
+	require.Eventually(t, func() bool {
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		return engine.reapplyCalls >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// A stale pins-applied report must not hide a generation change: the core
+	// restart drops the in-core overrides without touching engine state, so
+	// the poller has to re-apply from the generation signal alone. The old
+	// behaviour (re-apply only when the engine reports pins missing) never
+	// fires here, so the growth below is the fix's discriminator.
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+	calls := func() int { engine.mu.Lock(); defer engine.mu.Unlock(); return engine.reapplyCalls }
+	stableCalls := calls()
+	gate.emitGeneration(3)
+	// The counter grows INSIDE the poller round while the snapshot is
+	// published only at the round's end (SetReady after applyReadiness
+	// returns), so the counter wait below can return while the generation-3
+	// round is still in flight — read readiness as a convergence, never at
+	// one instant (CI run 50654887936, ubuntu-latest -race).
+	require.Eventually(t, func() bool { return calls() > stableCalls }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond,
+		"the re-apply for the new generation restores readiness")
+
+	// Convergence check of the poller under a generation change that
+	// completes during the re-apply: the hook bumps the generation during
+	// every re-apply, so handling generation 4 hands generation 5 to a
+	// second round before readiness converges again. This scenario alone
+	// does NOT discriminate the generation re-read (it converges with the
+	// re-read removed, review fix1 N1); the deterministic discriminator is
+	// TestReadinessReapplyRaceWithNewGeneration below.
+	engine.mu.Lock()
+	engine.onReapply = func() { gate.emitGeneration(5) }
+	engine.mu.Unlock()
+	stableCalls = calls()
+	gate.emitGeneration(4)
+	require.Eventually(t, func() bool { return calls() >= stableCalls+2 }, 5*time.Second, 10*time.Millisecond,
+		"the in-flight generation change must converge through a second re-apply round")
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond,
+		"readiness converges after the newer generation has been re-applied")
+}
+
+// TestReadinessReapplyRaceWithNewGeneration pins the Minor-1 tightening
+// deterministically: a generation that completes while the re-apply runs must
+// not be published ready by that round — applyReadiness re-reads the gate's
+// generation after a successful re-apply and leaves the newer one to the next
+// round.
+func TestReadinessReapplyRaceWithNewGeneration(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	gate.emitGeneration(7)
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: true}
+	// The restart completes while the re-apply is in flight: the hook bumps
+	// the generation before ReapplyPins returns.
+	engine.onReapply = func() { gate.emitGeneration(8) }
+
+	out := &syncWriter{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, out)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// Install the fake after supervisor start: the constructor installs its
+	// own engine as the global sink (the sibling tests' ordering).
+	installFakeRotation(t, engine)
+
+	st := &rotationReapplyState{lastGen: 6}
+	assert.False(t, sup.applyReadiness(nil, 7, st),
+		"the round that handled generation 7 must not publish readiness over generation 8")
+	assert.Equal(t, uint64(7), st.lastGen, "the handled generation is recorded; the newer one stays pending")
+	assert.True(t, sup.applyReadiness(nil, 8, st), "the next round covers the newer generation")
+	assert.Equal(t, uint64(8), st.lastGen)
+}
+
+func TestReadinessRefusesUntilPinsApplied(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: false}
+
+	out := &syncWriter{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, out)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// Install fake after supervisor start: poller uses global sink hooks.
+	installFakeRotation(t, engine)
+
+	addr := sup.listener.Addr().String()
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+
+	// HTTP refusal while not ready.
+	conn, err := dialer.DialContext(context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, "1", resp.Header.Get("Retry-After"))
+	_ = resp.Body.Close()
+	_ = conn.Close()
+
+	// SOCKS5 refusal while not ready.
+	conn2, err := dialer.DialContext(context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	_, err = conn2.Write([]byte{0x05, 0x01, 0x00})
+	require.NoError(t, err)
+	method := make([]byte, 2)
+	_, err = io.ReadFull(conn2, method)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x05, 0x00}, method)
+	_, err = conn2.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+	require.NoError(t, err)
+	reply := make([]byte, 4)
+	_, err = io.ReadFull(conn2, reply)
+	require.NoError(t, err)
+	assert.Equal(t, byte(0x05), reply[0])
+	assert.Equal(t, byte(0x01), reply[1])
+	rest := make([]byte, 6)
+	_, err = io.ReadFull(conn2, rest)
+	require.NoError(t, err)
+	_ = conn2.Close()
+
+	engine.mu.Lock()
+	engine.pinsApplied = true
+	engine.mu.Unlock()
+	gate.emitGeneration(1)
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+}
+
 func TestWatchReadiness503UntilHealthy(t *testing.T) {
 	listen := net.ListenConfig{}
 	inner, err := listen.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	listener := newReadinessListener(inner, nil, func(string, ...any) {})
+	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
 	t.Cleanup(func() { _ = listener.Close() })
 
 	// One Accept call spans the whole contract: the loop refuses while the

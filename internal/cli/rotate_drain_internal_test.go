@@ -231,6 +231,9 @@ func TestWatchStopDrainsInFlightSession(t *testing.T) {
 type slowRotationGate struct {
 	delay time.Duration
 	calls atomic.Int64
+	gen   atomic.Uint64
+	ch    chan uint64
+	once  sync.Once
 }
 
 func (g *slowRotationGate) Healthy(ctx context.Context) error {
@@ -242,6 +245,16 @@ func (g *slowRotationGate) Healthy(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	return errors.New("core: not ready")
+}
+
+func (g *slowRotationGate) Generation() uint64 { return g.gen.Load() }
+func (g *slowRotationGate) GenerationChanges() <-chan uint64 {
+	g.once.Do(func() {
+		if g.ch == nil {
+			g.ch = make(chan uint64, 1)
+		}
+	})
+	return g.ch
 }
 
 // TestWatchReadinessAcceptsAreNotSerializedBehindHealth pins design §12.1 step

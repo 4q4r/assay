@@ -16,6 +16,7 @@ import (
 	"assay/internal/config"
 	"assay/internal/core"
 	"assay/internal/hotapply"
+	"assay/internal/platform"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -359,6 +360,65 @@ func TestWaveMixedDiffTakesFullRestartPath(t *testing.T) {
 // path, whose mutations prove the fallback actually ran: backup, live.json
 // replaced from the candidate, core restarted, health checked. The last
 // activation recorded for status is the RESTART.
+func TestWaveHotApplyReappliesPins(t *testing.T) {
+	f := newOwnFixture(t)
+	f.cfg.Core.APIPort = f.cfg.Core.SocksPort + 4
+	writeHotApplyPair(t, f, "direct")
+	mgr := hotTestManager(t, f)
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: true}
+	// Pin the contract item 5 invariant: the re-apply must run inside the
+	// <data>/apply.lock critical section. While the re-apply executes, a
+	// non-blocking lock on the same file must report the lock as HELD — if
+	// this process can take it, a concurrent `assay apply` could interleave
+	// its own routing replace between the wave's replace and the pin
+	// re-apply (the interleaving the design forbids).
+	engine.onReapply = func() {
+		lock, err := os.OpenFile(filepath.Join(f.cfg.DataDir, "apply.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		require.NoError(t, err)
+		defer func() { _ = lock.Close() }()
+		if err := platform.LockFile(lock); err == nil {
+			t.Error("the pin re-apply ran outside the apply.lock critical section")
+			_ = platform.UnlockFile(lock)
+			return
+		}
+	}
+	installFakeRotation(t, engine)
+
+	cand := mustParseConfig(t, hotApplyConfigBytes(f.cfg.Core.SocksPort, "pool-route-2", "direct"))
+	client := &recordedHotClient{ruleQueue: [][]hotapply.RuleEntry{rulesForVerification(t, cand)}}
+	hotPathOnly(t, client)
+
+	require.NoError(t, runActivateStageWithManager(f.cmd, f.cfg, mgr))
+
+	engine.mu.Lock()
+	calls := engine.reapplyCalls
+	engine.mu.Unlock()
+	assert.Equal(t, 1, calls, "successful hot apply must reapply rotation pins before persist")
+}
+
+func TestWaveHotApplyHealReappliesPins(t *testing.T) {
+	f := newOwnFixture(t)
+	f.cfg.Core.APIPort = f.cfg.Core.SocksPort + 4
+	writeHotApplyPair(t, f, "direct")
+	mgr := hotTestManager(t, f)
+	engine := &fakeRotationEngine{pinsSet: true, pinsApplied: true}
+	installFakeRotation(t, engine)
+
+	live := mustParseConfig(t, hotApplyConfigBytes(f.cfg.Core.SocksPort, "pool-route-1", "direct"))
+	client := &recordedHotClient{
+		replaceErrs: []error{errors.New("boom")},
+		ruleQueue:   [][]hotapply.RuleEntry{rulesForVerification(t, live)},
+	}
+	hotPathOnly(t, client)
+
+	require.NoError(t, runActivateStageWithManager(f.cmd, f.cfg, mgr))
+
+	engine.mu.Lock()
+	calls := engine.reapplyCalls
+	engine.mu.Unlock()
+	assert.Equal(t, 1, calls, "healed hot apply must reapply pins after restoring last-good routing")
+}
+
 func TestWaveHotApplyFailureFallsBackLoudToFullActivation(t *testing.T) {
 	t.Run("healing restores last-good before the fallback", func(t *testing.T) {
 		f := newOwnFixture(t)

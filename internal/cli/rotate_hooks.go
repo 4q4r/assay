@@ -9,10 +9,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sort"
+	"strconv"
 	"sync/atomic"
 
+	"assay/internal/config"
+	"assay/internal/hotapply"
 	"assay/internal/model"
 )
 
@@ -22,6 +26,8 @@ import (
 type rotationEngine interface {
 	Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string)
 	Reconcile(liveTags []string)
+	ReapplyPins(ctx context.Context) error
+	PinsApplied() bool
 }
 
 // rotationState is the installed rotation sink. The supervisor installs exactly
@@ -105,4 +111,79 @@ func reconcileRotationAfterApply(applied map[string]bool) {
 	}
 	sort.Strings(tags)
 	state.engine.Reconcile(tags)
+}
+
+// reapplyRotationPins re-execs pins for the installed rotation engine.
+func reapplyRotationPins(ctx context.Context) error {
+	state := currentRotationState()
+	if state == nil || state.engine == nil {
+		return nil
+	}
+	return state.engine.ReapplyPins(ctx)
+}
+
+// rotationPinsApplied reports whether the installed engine is fully pinned.
+func rotationPinsApplied() (bool, bool) {
+	state := currentRotationState()
+	if state == nil || state.engine == nil {
+		return false, false
+	}
+	return state.engine.PinsApplied(), true
+}
+
+// warnRotationReapply re-applies slot pins after a routing replace and logs a
+// WARNING when the re-apply fails. The apply itself stays successful: the
+// readiness gate keeps refusing until the re-apply succeeds.
+func warnRotationReapply(ctx context.Context, cfg *config.Config, out io.Writer, what string) {
+	if err := reapplyRotationAfterReplace(ctx, cfg); err != nil {
+		outf(out, "WARNING: apply: %s but rotation pin reapply failed: %v"+
+			" (rotation may refuse until reapply succeeds)\n", what, err)
+	}
+}
+
+// reapplyRotationAfterReplace re-applies slot pins after a routing replace or a
+// core generation change. When this process owns the rotation sink (daemon/watch),
+// it delegates to the engine. Otherwise it reads daemon status over the control
+// socket and re-execs balancer overrides through the core API client; if no
+// daemon is reachable, it is a no-op.
+func reapplyRotationAfterReplace(ctx context.Context, cfg *config.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	if state := currentRotationState(); state != nil && state.engine != nil {
+		return state.engine.ReapplyPins(ctx)
+	}
+
+	var st struct {
+		Slots []struct {
+			Index  int    `json:"index"`
+			Tag    string `json:"tag"`
+			Pinned bool   `json:"pinned"`
+		} `json:"slots"`
+	}
+	//nolint:contextcheck // controlCall is the status-only control socket client; it owns its own dial timeout
+	if err := controlCall(cfg, "status", &st); err != nil {
+		if errors.Is(err, errControlDaemonAbsent) {
+			// No daemon/control socket: nothing to reapply.
+			return nil
+		}
+		// A live daemon answered with a protocol failure: surface it so the
+		// caller logs the WARNING instead of silently skipping the re-apply.
+		return err
+	}
+	if len(st.Slots) == 0 {
+		return nil
+	}
+	client := hotapply.NewClient(coreXrayBin(cfg), cfg.Core.APIPort)
+	var firstErr error
+	for _, slot := range st.Slots {
+		if slot.Tag == "" {
+			continue
+		}
+		balancer := rotateBalancerPrefix + strconv.Itoa(slot.Index)
+		if err := client.OverrideBalancerTarget(ctx, balancer, slot.Tag); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

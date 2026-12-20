@@ -825,6 +825,42 @@ func TestRefusedRollbackResetsAndReattempts(t *testing.T) {
 // NewManager receives CoreConfig + dataDir (not the whole Config), so it
 // resolves the managed default and the explicit override ITSELF — that
 // resolution must match config.CoreXrayBin byte-for-byte and never drift.
+func TestManagerGenerationSignal(t *testing.T) {
+	dataDir := t.TempDir()
+	const port = 22979
+	writeLiveFixture(t, dataDir, port, "generation-signal")
+
+	log := &syncBuffer{}
+	m := newTestManager(t, config.CoreConfig{SocksPort: port}, dataDir, log)
+	genCh := m.GenerationChanges()
+	require.NotNil(t, genCh)
+	assert.Equal(t, uint64(0), m.Generation())
+
+	require.NoError(t, m.EnsureRunning(context.Background()))
+	select {
+	case got := <-genCh:
+		assert.Equal(t, uint64(1), got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected generation signal after spawn")
+	}
+	assert.Equal(t, uint64(1), m.Generation())
+
+	// coalesced/non-blocking: repeated signals must not block and keep the latest value.
+	m.signalGeneration(2)
+	m.signalGeneration(3)
+	select {
+	case got := <-genCh:
+		assert.Equal(t, uint64(3), got)
+	case <-time.After(time.Second):
+		t.Fatal("expected coalesced generation signal")
+	}
+	select {
+	case extra := <-genCh:
+		t.Fatalf("unexpected extra generation signal: %d", extra)
+	default:
+	}
+}
+
 func TestManagerBinResolutionMatchesCoreXrayBin(t *testing.T) {
 	dir := t.TempDir()
 	m, err := NewManager(config.CoreConfig{}, dir, &syncBuffer{})

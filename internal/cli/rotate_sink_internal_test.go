@@ -36,6 +36,15 @@ type fakeRotationEngine struct {
 	onUpdate   func()
 	updates    []rotationUpdate
 	reconciles [][]string
+
+	reapplyCalls int
+	reapplyErr   error
+	pinsApplied  bool
+	pinsSet      bool
+	// onReapply runs at the top of ReapplyPins, before the call is counted:
+	// tests model mid-flight events (a generation completing during the
+	// re-apply, a lock probe) with it.
+	onReapply func()
 }
 
 func (f *fakeRotationEngine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, live []string) {
@@ -51,6 +60,25 @@ func (f *fakeRotationEngine) Reconcile(liveTags []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reconciles = append(f.reconciles, append([]string(nil), liveTags...))
+}
+
+func (f *fakeRotationEngine) ReapplyPins(context.Context) error {
+	if f.onReapply != nil {
+		f.onReapply()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reapplyCalls++
+	return f.reapplyErr
+}
+
+func (f *fakeRotationEngine) PinsApplied() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.pinsSet {
+		return true
+	}
+	return f.pinsApplied
 }
 
 func (f *fakeRotationEngine) recorded() ([]rotationUpdate, [][]string) {

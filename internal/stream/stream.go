@@ -120,6 +120,11 @@ type Config struct {
 	// QUIC flows pinned to removed tags. A nil hook is inert; the callback runs
 	// on the applier goroutine and must not block.
 	OnApply func(applied map[string]bool)
+	// AfterCoreApply runs after a successful core apply, before live.json and
+	// selection.json are persisted. Errors are logged by the caller and do
+	// not fail the cycle: the readiness gate keeps refusing and retrying the
+	// re-apply until the pins are back (design §4.4).
+	AfterCoreApply func(ctx context.Context) error
 }
 
 // eventKind is the applier queue vocabulary. evBarrier exists only for the

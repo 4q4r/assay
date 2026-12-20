@@ -6,7 +6,10 @@ package stream
 // read of its own. A nil hook is inert.
 
 import (
+	"context"
 	"maps"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -46,6 +49,80 @@ func TestStreamOnApplyNilNoChange(t *testing.T) {
 // TestStreamOnApplyReceivesLiveTags pins the hook contract: the callback runs
 // after the successful apply with the exact pool tag set the core now holds —
 // including an empty (non-nil) set once the pool drains.
+func TestStreamingAfterCoreApplyRunsEvenWhenPersistFails(t *testing.T) {
+	f := newFixture(t)
+	node := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})
+	client := newFakeClient()
+
+	var called int
+	f.writeFiles(t)
+	// The selection persist gets its own directory, so only that write can be
+	// made to fail while the marker, live.json and the hotapply payloads (all
+	// under the writable fixture root) keep succeeding.
+	selDir := filepath.Join(f.dir, "sel")
+	f.selectionPath = filepath.Join(selDir, "selection.json")
+	cfg := f.config(client)
+	cfg.AfterCoreApply = func(context.Context) error {
+		called++
+		return nil
+	}
+	sess, err := Open(cfg)
+	require.NoError(t, err)
+	t.Cleanup(sess.Close)
+
+	// First cycle applies and persists cleanly.
+	settleAlive(t, sess, node, 100)
+	assert.True(t, client.hasTag("pool-us-01"), "the first cycle must apply cleanly")
+
+	// Second cycle: the hijack veto dirties the session, so the cycle writes
+	// the core-unpersisted marker, removes the outbound and runs the hook
+	// BEFORE the failing selection write. The selection directory is made
+	// unwritable, so the failure lands exactly at the persist.
+	require.NoError(t, os.Chmod(selDir, 0o550))
+	t.Cleanup(func() { _ = os.Chmod(selDir, 0o750) })
+	sess.OnReport(node, hijackReport(node))
+	sess.barrier()
+
+	assert.Equal(t, 2, called, "AfterCoreApply must run after a successful core apply even when the persist fails")
+	assert.False(t, client.hasTag("pool-us-01"), "the removal core apply must have succeeded")
+}
+
+func TestStreamingReapplyAfterOutboundRemoval(t *testing.T) {
+	f := newFixture(t)
+	node := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})
+	client := newFakeClient()
+
+	var mu sync.Mutex
+	calls := 0
+	afterCalls := 0
+	f.writeFiles(t)
+	cfg := f.config(client)
+	cfg.OnApply = func(applied map[string]bool) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		_ = applied
+	}
+	cfg.AfterCoreApply = func(context.Context) error {
+		mu.Lock()
+		afterCalls++
+		mu.Unlock()
+		return nil
+	}
+	sess, err := Open(cfg)
+	require.NoError(t, err)
+	t.Cleanup(sess.Close)
+
+	settleAlive(t, sess, node, 100)
+	sess.OnSettle(node, failedResult(node))
+	sess.barrier()
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, calls)
+	assert.Equal(t, 2, afterCalls)
+}
+
 func TestStreamOnApplyReceivesLiveTags(t *testing.T) {
 	f := newFixture(t)
 	node := f.addNode(t, "a.example.com", "us", "NY", nodeOpts{alive: true})

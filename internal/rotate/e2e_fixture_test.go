@@ -426,6 +426,58 @@ func (f *e2eFixture) stop() {
 	})
 }
 
+// restart stops the fixture's own core by its exact PID and respawns it with
+// the same config, waiting for the API to answer again. The respawn re-reads
+// the on-disk config, so every in-core balancer override dies with the old
+// process — the precondition the generation re-apply exists for.
+func (f *e2eFixture) restart(t *testing.T) {
+	t.Helper()
+	if f.core == nil || f.core.Process == nil {
+		t.Fatal("restart before the first start")
+	}
+	oldPID := f.core.Process.Pid
+	_ = f.core.Process.Kill()
+	select {
+	case <-f.coreDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("old core pid %d did not exit within 5s\n%s", oldPID, f.stderr.tail())
+	}
+
+	cmd := exec.Command(e2eXrayBin, "run", "-c", f.cfgPath)
+	cmd.Env = append(os.Environ(),
+		"HOME="+filepath.Join(f.dir, "home"),
+		"XDG_CONFIG_HOME="+filepath.Join(f.dir, "xdg-config"),
+		"XDG_CACHE_HOME="+filepath.Join(f.dir, "xdg-cache"),
+		"TMPDIR="+filepath.Join(f.dir, "tmp"),
+		"GOENV=off",
+	)
+	cmd.Stdout = f.stderr
+	cmd.Stderr = f.stderr
+	require.NoError(t, cmd.Start())
+	f.core = cmd
+	f.coreDone = make(chan error, 1)
+	go func() { f.coreDone <- cmd.Wait() }()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		select {
+		case err := <-f.coreDone:
+			t.Fatalf("core exited before the API answered after the restart: %v\n%s", err, f.stderr.tail())
+		default:
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := f.client.Reachable(probeCtx)
+		cancel()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("core API did not answer within 20s after the restart: %v\n%s", err, f.stderr.tail())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // e2eRequirePinnedCore makes the fixture honest: absent binary and a
 // different pinned version skip (the E2E is tag-gated and local-only), never
 // silently run against an unverified core.
@@ -922,4 +974,87 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "exit-02", resp.Header.Get("X-Exit"))
 	assert.Equal(t, "exit-02", string(body))
+}
+
+// TestPinsReappliedAfterCoreRestartE2E pins the §4.4 re-apply contract end to
+// end: a core restart drops the in-core balancer overrides (the respawn reads
+// the on-disk config), hits fail closed on the block fallback, and the
+// engine's explicit re-apply — the call the supervisor drives from the core
+// manager's generation signal — restores the pinned exits.
+func TestPinsReappliedAfterCoreRestartE2E(t *testing.T) {
+	fixture := e2eNewFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var logs safeLog
+	engine, err := New(EngineConfig{
+		Slots:            2,
+		BalancerPrefix:   "rot_",
+		Selector:         pool.Selector{Service: pool.ServiceAll},
+		SecretFile:       fixture.secretPath,
+		FirstByteTimeout: 2 * time.Second,
+		RepinInterval:    10 * time.Second,
+	}, EngineDeps{Core: HotapplyCore{Client: fixture.client}, Clock: realClock{}, LogOut: &logs})
+	require.NoError(t, err)
+	engine.Update(&model.Selection{Nodes: []model.SelectedNode{
+		{Tag: "pool-test-01", Key: "a", RTTMs: 1},
+		{Tag: "pool-test-02", Key: "b", RTTMs: 2},
+	}}, nil, []string{"pool-test-01", "pool-test-02"})
+	require.NoError(t, engine.ReapplyPins(ctx))
+
+	// The proxy in front of the engine, wired exactly like the production
+	// supervisor: the server dials the fixture core's slot inbound.
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
+	}})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srvDone := make(chan error, 1)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	go func() { srvDone <- srv.Serve(serveCtx, serveCtx, ln) }()
+	t.Cleanup(func() { serveCancel(); _ = ln.Close(); <-srvDone })
+
+	// hit drives one plain-HTTP GET through the engine-backed server. Per-hit
+	// rotation means consecutive hits alternate slots, so the assertion is on
+	// the pinned exit set, never on one slot.
+	hit := func() (int, string, error) {
+		proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test/exit", nil)
+		if err != nil {
+			return 0, "", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, resp.Header.Get("X-Exit"), nil
+	}
+
+	// Pins live: the hit leaves through one of the pinned exits.
+	status, exitHeader, err := hit()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, []string{"exit-01", "exit-02"}, exitHeader)
+
+	// The restart kills the in-core overrides with the old process.
+	fixture.restart(t)
+
+	// Without the re-apply the balancer has no override and falls back to
+	// block: the hit fails closed instead of leaving through any exit.
+	status, _, err = hit()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, status,
+		"the hit must fail closed while the pins are gone; engine log=%s", logs.String())
+
+	// The explicit re-apply restores the pinned exits.
+	require.NoError(t, engine.ReapplyPins(ctx))
+	status, exitHeader, err = hit()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, []string{"exit-01", "exit-02"}, exitHeader)
 }

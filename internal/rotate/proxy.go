@@ -94,6 +94,13 @@ func (s *Server) DialForTest() func(ctx context.Context, network, address string
 	return s.dial
 }
 
+// RefuseHTTP answers a not-ready HTTP client with the fixed 503 refusal.
+func (s *Server) RefuseHTTP(conn net.Conn, deadline time.Time) {
+	_ = conn.SetWriteDeadline(deadline)
+	_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\n"+
+		"Retry-After: "+rotationRetryAfter+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
 func (s *Server) engineFirstByteTimeout() time.Duration {
 	if s == nil || s.engine == nil {
 		return DefaultFirstByteTimeout

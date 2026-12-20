@@ -56,12 +56,17 @@ const (
 	cliFakeModeEnv      = "ASSAY_CLI_COREFAKE"
 	cliFakeModeServe    = "serve"
 	cliFakeModeServeAll = "serve_all" // binds EVERY inbound port (for multi-inbound probe batch tests)
+	cliFakeModeArgvLog  = "argv_log"  // appends argv to the log file and exits 0 (fake core for every OS)
 	cliFakeGateFail     = "CLI_COREFAKE_GATE_FAIL"
 	cliFakeProbeGateEnv = "ASSAY_CLI_COREFAKE_PROBE_GATE"
 	// cliFakeVersionEnv overrides the fake's `version` banner (the status
 	// core block reads the same banner contract xrayupdate.CurrentVersion
 	// parses).
 	cliFakeVersionEnv = "ASSAY_CLI_COREFAKE_VERSION"
+
+	// cliArgvLogPathEnv names the file the argv_log helper process appends
+	// its arguments to (the manual-apply re-exec test reads it back).
+	cliArgvLogPathEnv = "ASSAY_CLI_ARGVLOG_PATH"
 
 	testMainReexecEnv   = "ASSAY_CLI_TESTMAIN_REEXEC"
 	testMainSentinelEnv = "ASSAY_CLI_TESTMAIN_SENTINEL"
@@ -199,6 +204,9 @@ func defaultSchedulerSeams() {
 // ensureCoreBinary is stubbed per test via stubInstallBootstrap(t).
 func TestMain(m *testing.M) {
 	switch os.Getenv(cliFakeModeEnv) {
+	case cliFakeModeArgvLog:
+		runCliFakeArgvLog()
+		return // exits 0 after appending argv; never runs the tests
 	case cliFakeModeServe:
 		runCliFakeCore(false)
 		return // killed by the manager's exact-PID Stop; never runs the tests
@@ -207,6 +215,25 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(runTestMain(m))
+}
+
+// runCliFakeArgvLog is the fake core for the manual-apply re-exec test. The
+// test re-executes THIS binary (os.Executable) through the hotapply client,
+// which works on every OS — a POSIX shell script is not executable on
+// Windows. The child appends its arguments to the log file named by
+// cliArgvLogPathEnv and exits 0.
+func runCliFakeArgvLog() {
+	path := os.Getenv(cliArgvLogPathEnv)
+	if path == "" {
+		os.Exit(2)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		os.Exit(2)
+	}
+	_, _ = fmt.Fprintf(f, "%s\n", strings.Join(os.Args[1:], " "))
+	_ = f.Close()
+	os.Exit(0)
 }
 
 func runTestMain(m *testing.M) int {
