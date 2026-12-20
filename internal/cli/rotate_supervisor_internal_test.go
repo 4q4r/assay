@@ -190,8 +190,14 @@ func TestReapplyAfterGenerationChange(t *testing.T) {
 	calls := func() int { engine.mu.Lock(); defer engine.mu.Unlock(); return engine.reapplyCalls }
 	stableCalls := calls()
 	gate.emitGeneration(3)
+	// The counter grows INSIDE the poller round while the snapshot is
+	// published only at the round's end (SetReady after applyReadiness
+	// returns), so the counter wait below can return while the generation-3
+	// round is still in flight — read readiness as a convergence, never at
+	// one instant (CI run 50654887936, ubuntu-latest -race).
 	require.Eventually(t, func() bool { return calls() > stableCalls }, 5*time.Second, 10*time.Millisecond)
-	assert.True(t, sup.listener.ready.Load(), "the re-apply for the new generation restores readiness")
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond,
+		"the re-apply for the new generation restores readiness")
 
 	// Convergence check of the poller under a generation change that
 	// completes during the re-apply: the hook bumps the generation during
