@@ -165,10 +165,9 @@ func TestConfigErrorAssertionsAreNotFedByTheTempPath(t *testing.T) {
 
 func TestRemovedRotateKeysMigrationError(t *testing.T) {
 	cases := []struct {
-		name    string
-		body    string
-		paths   []string
-		secrets []string
+		name  string
+		body  string
+		paths []string
 	}{
 		{
 			name:  "scalar",
@@ -196,10 +195,9 @@ func TestRemovedRotateKeysMigrationError(t *testing.T) {
 			paths: []string{"rotate.pool.order"},
 		},
 		{
-			name:    "trigger array",
-			body:    "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\n",
-			paths:   []string{"rotate.trigger[0].name", "rotate.trigger[0].when.status_in"},
-			secrets: []string{"[429]"},
+			name:  "trigger array",
+			body:  "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\n",
+			paths: []string{"rotate.trigger[0].name", "rotate.trigger[0].when.status_in"},
 		},
 		{
 			name: "return policy array",
@@ -211,12 +209,12 @@ func TestRemovedRotateKeysMigrationError(t *testing.T) {
 				"rotate.return_policy[0].request.url",
 				"rotate.return_policy[0].extract.mode",
 			},
-			secrets: []string{"url = \"https://x.example/\"", "domain = \"x.example\""},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := config.Load(writeCfg(t, tc.body))
+			path := writeCfg(t, tc.body)
+			_, err := config.Load(path)
 			require.Error(t, err)
 			msg := err.Error()
 			for _, p := range tc.paths {
@@ -227,14 +225,57 @@ func TestRemovedRotateKeysMigrationError(t *testing.T) {
 			assert.Contains(t, msg, "pool.service")
 			assert.Contains(t, msg, "pool.countries")
 			assert.Contains(t, msg, "see README \"Rotation proxy\"")
-			for _, secret := range tc.secrets {
-				assert.NotContains(t, msg, secret)
-			}
-			assert.NotContains(t, msg, "429")
-			assert.NotContains(t, msg, "https://x.example/")
-			assert.NotContains(t, msg, "hunter2-secret")
+			assertNoRotateDocumentText(t, msg, path)
 		})
 	}
+}
+
+// assertNoRotateDocumentText asserts the migration error never echoes
+// document text. The loader prefixes the error with the config file path,
+// and a temp path can contain digits that would turn the raw-message value
+// checks into random failures (macOS runners: random numeric TempDir
+// suffixes; CI run 50672077534), so the exact path handed to config.Load is
+// removed before every negative check.
+func assertNoRotateDocumentText(t *testing.T, msg, cfgPath string) {
+	t.Helper()
+	body := strings.ReplaceAll(msg, cfgPath, "")
+	for _, needle := range []string{
+		"status_in = [429]",
+		"[429]",
+		"429", // bare form is safe only on the path-stripped body above
+		"https://x.example/",
+		"domain = \"x.example\"",
+		"hunter2-secret",
+	} {
+		assert.NotContains(t, body, needle)
+	}
+}
+
+// TestRemovedRotateKeysMigrationErrorPathWithNeedle pins the path
+// independence of the migration-error value checks. The loader embeds the
+// config file path in its error message; when a temp directory name happens
+// to contain a document value such as "429" (the shape of the macOS CI
+// flake, where a random numeric TempDir suffix contained the digits), the
+// checks must still pass. Loading the offending document from a directory
+// named after the needle reproduces that condition deterministically on
+// every OS.
+func TestRemovedRotateKeysMigrationErrorPathWithNeedle(t *testing.T) {
+	body := "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n\n[[rotate.trigger]]\nname = \"t\"\n[rotate.trigger.when]\nstatus_in = [429]\n"
+	dir := filepath.Join(t.TempDir(), "429")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	path := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	_, err := config.Load(path)
+	require.Error(t, err)
+	msg := err.Error()
+	// Precondition: the needle-bearing path really is embedded in the
+	// message, so this run reproduces the CI condition. If the loader ever
+	// stops embedding paths, this line flags that the test no longer
+	// exercises the flake shape.
+	require.Contains(t, msg, "429", "the config path carrying the needle must be embedded in the error message")
+	assert.Contains(t, msg, "rotate.trigger[0].when.status_in")
+	assert.Contains(t, msg, "see README \"Rotation proxy\"")
+	assertNoRotateDocumentText(t, msg, path)
 }
 
 func TestMigrationErrorHidesSource(t *testing.T) {
