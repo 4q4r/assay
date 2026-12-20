@@ -234,7 +234,11 @@ func (s *Server) serveSession(
 		return
 	}
 	if !looksLikeHTTPRequestStart(firstByte[0]) {
+		// Neither SOCKS5 nor an HTTP method byte: close without writing
+		// anything (design §4.1). An HTTP status line would be noise to a
+		// TLS or binary client.
 		s.logf("event=rotation_non_http_probe first_byte=0x%02x", firstByte[0])
+		return
 	}
 
 	first := true
@@ -339,6 +343,10 @@ func (s *Server) readRequestLine(conn net.Conn, head *Head) (string, string, str
 	return method, target, version, true
 }
 
+// looksLikeHTTPRequestStart reports whether a first byte can begin an HTTP/1.x
+// proxy request method. It is the ONE start-byte predicate for the mixed
+// listener: serveSession's sniff and the readiness refusal's SniffProtocol
+// classify with the same set.
 func looksLikeHTTPRequestStart(b byte) bool {
 	switch b {
 	case 'A', 'B', 'C', 'D', 'G', 'H', 'L', 'M', 'N', 'O', 'P', 'R', 'S', 'T', 'U':
@@ -445,7 +453,10 @@ func (s *Server) handleRequest(
 ) (bool, bool, error) {
 	originTarget, key, hostport, err := requestHostPort(target, false)
 	if err != nil {
-		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request target\n")
+		// The request line parses, but the target is not a routable proxy
+		// request (e.g. origin-form without a usable Host): the line never
+		// parsed as an HTTP/1.x proxy request, so the connection is closed
+		// without a response (design §4.1).
 		return false, false, err
 	}
 	hit := s.engine.StartHit(key)
@@ -457,9 +468,6 @@ func (s *Server) handleRequest(
 	forwarded := forwardedFields(head.Fields)
 	expectContinue := framing.mode != framingNone && headHasToken(head.Fields, "Expect", "100-continue")
 	bodyCapture := newBoundedCapture(io.Discard, firstFlightBytes)
-	if framing.mode != framingNone {
-		bodyCapture = newBoundedCapture(io.Discard, firstFlightBytes)
-	}
 	var sentBody []byte
 	sentBodyKnown := false
 

@@ -2,10 +2,14 @@ package rotate
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"assay/internal/model"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -258,6 +262,64 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	assert.EqualValues(t, 0, counters.FlowsOpen.Load())
 }
 
-func TestUDPNoRetry(_ *testing.T) {
-	var _ UDPRelay = (*fakeUDPRelay)(nil)
+// TestUDPNoRetry pins design §4.5's UDP rule: the associate path takes the
+// hit's slot exactly once and never retries, no matter how the upstream
+// associate fails.
+func TestUDPNoRetry(t *testing.T) {
+	t.Run("empty pool takes one slot and replies failure", func(t *testing.T) {
+		f := newSOCKSFixture(t, 2, []model.SelectedNode{}, &fakeUpstream{tcp: true})
+		conn, br := dialSOCKS(t, f)
+		// Method negotiation plus one UDP ASSOCIATE request (cmd 03).
+		_, err := conn.Write([]byte{0x05, 0x01, 0x00, 0x05, socks5CmdAssociate, 0x00, socks5AtypIPv4, 127, 0, 0, 1, 0x00, 0x00})
+		require.NoError(t, err)
+		handshake := make([]byte, 2)
+		_, err = io.ReadFull(br, handshake)
+		require.NoError(t, err)
+		require.Equal(t, []byte{socks5Version, socks5MethodNoAuth}, handshake)
+		reply := make([]byte, 10)
+		_, err = io.ReadFull(br, reply)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{socks5Version, socks5ReplyFail, 0x00, socks5AtypIPv4, 0, 0, 0, 0, 0, 0}, reply,
+			"the associate must fail closed with the SOCKS5 failure reply")
+		assert.EqualValues(t, 1, f.engine.Counters().PoolEmpty,
+			"exactly one NextSlot may run for the hit; a retry would double the count")
+	})
+
+	t.Run("failing upstream associate takes no second slot", func(t *testing.T) {
+		up := &fakeUpstream{tcp: true, dialErr: func(int) error {
+			return errors.New("upstream associate refused")
+		}}
+		f := newSOCKSFixture(t, 1, nil, up)
+		conn, br := dialSOCKS(t, f)
+		_, err := conn.Write([]byte{0x05, 0x01, 0x00, 0x05, socks5CmdAssociate, 0x00, socks5AtypIPv4, 127, 0, 0, 1, 0x00, 0x00})
+		require.NoError(t, err)
+		handshake := make([]byte, 2)
+		_, err = io.ReadFull(br, handshake)
+		require.NoError(t, err)
+		require.Equal(t, []byte{socks5Version, socks5MethodNoAuth}, handshake)
+		reply := make([]byte, 10)
+		_, err = io.ReadFull(br, reply)
+		require.NoError(t, err)
+		require.EqualValues(t, socks5ReplyOK, reply[1], "the local associate handshake succeeds")
+		relayPort := int(reply[8])<<8 | int(reply[9])
+
+		// One datagram through the relay: the upstream associate dial fails
+		// and the datagram is dropped, with no second slot taken.
+		udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: relayPort})
+		require.NoError(t, err)
+		defer func() { _ = udp.Close() }()
+		frame := encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}, []byte("q"))
+		_, err = udp.Write(frame)
+		require.NoError(t, err)
+		time.Sleep(100 * time.Millisecond)
+
+		counters := f.engine.Counters()
+		assert.EqualValues(t, 0, counters.PoolEmpty, "no second NextSlot may run for the hit")
+		assert.EqualValues(t, 0, counters.HitsFailed, "a retried slot take would fail the hit")
+		// And no failure reply follows the success reply on the control conn.
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+		_, err = br.ReadByte()
+		assert.True(t, isTimeoutError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF),
+			"no failure reply may follow the success reply, got %v", err)
+	})
 }
