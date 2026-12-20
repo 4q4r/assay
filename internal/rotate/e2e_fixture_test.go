@@ -112,8 +112,9 @@ func (b *e2eTailBuffer) tail() string {
 // instant. The reserved wave band is never allocated.
 func e2eReservePort(t *testing.T) (int, net.Listener) {
 	t.Helper()
+	var lc net.ListenConfig
 	for range 100 {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			continue
 		}
@@ -171,7 +172,8 @@ func e2eTunnelConnect(w http.ResponseWriter, r *http.Request, upstreamHost strin
 		http.Error(w, "e2e exit: unknown CONNECT target", http.StatusBadGateway)
 		return
 	}
-	upstreamConn, err := net.Dial("tcp", upstreamHost)
+	var d net.Dialer
+	upstreamConn, err := d.DialContext(r.Context(), "tcp", upstreamHost)
 	if err != nil {
 		http.Error(w, "e2e exit: upstream dial failed", http.StatusBadGateway)
 		return
@@ -206,10 +208,9 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 	t.Helper()
 	e2eRequirePinnedCore(t)
 
-	base := e2eCacheDir(t)
-	dir, err := os.MkdirTemp(base, "run-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	// The test-owned temp dir lands wherever TMPDIR points; the machine test
+	// rules pin TMPDIR away from the /tmp tmpfs.
+	dir := t.TempDir()
 
 	fixture := &e2eFixture{
 		dir:      dir,
@@ -219,6 +220,7 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 	t.Cleanup(func() { fixture.stop() })
 
 	fixture.secretPath = filepath.Join(dir, "rotate", "slot.secret")
+	var err error
 	fixture.secret, err = loadOrCreateSlotSecret(fixture.secretPath)
 	require.NoError(t, err)
 	require.Len(t, fixture.secret, slotSecretBytes)
@@ -253,7 +255,10 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o700))
 	}
 
-	fixture.core = exec.Command(e2eXrayBin, "run", "-c", fixture.cfgPath)
+	// exec.CommandContext with a never-canceled context: the fixture owns the
+	// core's lifecycle itself (stop/restart by exact PID), and a canceling
+	// context would change who kills the process.
+	fixture.core = exec.CommandContext(context.Background(), e2eXrayBin, "run", "-c", fixture.cfgPath)
 	fixture.core.Env = append(os.Environ(),
 		"HOME="+filepath.Join(dir, "home"),
 		"XDG_CONFIG_HOME="+filepath.Join(dir, "xdg-config"),
@@ -303,9 +308,8 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 		})
 	}
 
-	outbounds := []any{
-		map[string]any{"tag": "block", "protocol": "blackhole"},
-	}
+	outbounds := make([]any, 0, 1+len(fixture.exits)+len(fixture.udpExits))
+	outbounds = append(outbounds, map[string]any{"tag": "block", "protocol": "blackhole"})
 	for _, exit := range fixture.exits {
 		outbounds = append(outbounds, map[string]any{
 			"tag":      exit.tag,
@@ -326,13 +330,12 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 	}
 
 	balancers := make([]any, 0, 2)
-	rules := []any{
-		map[string]any{
-			"type":        "field",
-			"inboundTag":  []any{"api-in"},
-			"outboundTag": "api",
-		},
-	}
+	rules := make([]any, 0, 3)
+	rules = append(rules, map[string]any{
+		"type":        "field",
+		"inboundTag":  []any{"api-in"},
+		"outboundTag": "api",
+	})
 	for index := range 2 {
 		balancers = append(balancers, map[string]any{
 			"tag":         slotBalancer("rot_", index),
@@ -407,7 +410,8 @@ func (f *e2eFixture) stop() {
 			_ = f.core.Process.Kill()
 		}
 		select {
-		case <-f.coreDone:
+		case coreErr := <-f.coreDone:
+			_ = coreErr // the core's exit status during teardown is not actionable
 		case <-time.After(5 * time.Second):
 		}
 		for _, exit := range f.exits {
@@ -438,12 +442,16 @@ func (f *e2eFixture) restart(t *testing.T) {
 	oldPID := f.core.Process.Pid
 	_ = f.core.Process.Kill()
 	select {
-	case <-f.coreDone:
+	case coreErr := <-f.coreDone:
+		_ = coreErr // the kill result is checked by the API probe below
 	case <-time.After(5 * time.Second):
 		t.Fatalf("old core pid %d did not exit within 5s\n%s", oldPID, f.stderr.tail())
 	}
 
-	cmd := exec.Command(e2eXrayBin, "run", "-c", f.cfgPath)
+	// exec.CommandContext with a never-canceled context: the fixture owns the
+	// core's lifecycle itself (stop/restart by exact PID), and a canceling
+	// context would change who kills the process.
+	cmd := exec.CommandContext(context.Background(), e2eXrayBin, "run", "-c", f.cfgPath)
 	cmd.Env = append(os.Environ(),
 		"HOME="+filepath.Join(f.dir, "home"),
 		"XDG_CONFIG_HOME="+filepath.Join(f.dir, "xdg-config"),
@@ -497,25 +505,8 @@ func e2eRequirePinnedCore(t *testing.T) {
 }
 
 func e2eFirstLine(value string) string {
-	if index := strings.IndexByte(value, '\n'); index >= 0 {
-		return value[:index]
-	}
-	return value
-}
-
-// e2eCacheDir is the isolated fixture root under the user cache directory
-// (never /tmp tmpfs, never the project tree).
-func e2eCacheDir(t *testing.T) string {
-	t.Helper()
-	base := os.Getenv("XDG_CACHE_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		require.NoError(t, err)
-		base = filepath.Join(home, ".cache")
-	}
-	dir := filepath.Join(base, "assay-rotate-e2e")
-	require.NoError(t, os.MkdirAll(dir, 0o700))
-	return dir
+	line, _, _ := strings.Cut(value, "\n")
+	return line
 }
 
 // e2eRequest drives one proxied GET through the slot's inbound identity. The
@@ -538,7 +529,8 @@ type e2eUDPExit struct {
 // e2eNewUDPExit binds the control listener and starts the accept loop.
 func e2eNewUDPExit(t *testing.T, id, tag string, bindIP net.IP, echo *net.UDPAddr) *e2eUDPExit {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	exit := &e2eUDPExit{id: id, tag: tag, bindIP: bindIP, listener: listener, echo: echo, closed: make(chan struct{})}
 	t.Cleanup(exit.close)
@@ -570,7 +562,7 @@ func (e *e2eUDPExit) serve() {
 // associate performs the SOCKS5 method negotiation and the UDP ASSOCIATE
 // exchange, then relays datagrams until the control connection closes.
 func (e *e2eUDPExit) associate(control net.Conn) {
-	defer control.Close()
+	defer func() { _ = control.Close() }()
 	if err := e2eSocksGreeting(control); err != nil {
 		return
 	}
@@ -582,7 +574,7 @@ func (e *e2eUDPExit) associate(control net.Conn) {
 	if err != nil {
 		return
 	}
-	defer relay.Close()
+	defer func() { _ = relay.Close() }()
 	local := relay.LocalAddr().(*net.UDPAddr)
 	reply := []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 	copy(reply[4:8], e.bindIP.To4())
@@ -787,40 +779,15 @@ func e2eNewEcho(t *testing.T) (*net.UDPConn, *net.UDPAddr) {
 	return conn, conn.LocalAddr().(*net.UDPAddr)
 }
 
-func (f *e2eFixture) e2eRequest(slot *Slot) (status int, exitHeader, body string, err error) {
-	proxyURL := &url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("127.0.0.1:%d", f.rotPort),
-		User:   url.UserPassword(slot.User, slot.Pass),
-	}
-	transport := &http.Transport{
-		Proxy:             http.ProxyURL(proxyURL),
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test/exit", nil)
-	if err != nil {
-		return 0, "", "", err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return 0, "", "", err
-	}
-	defer response.Body.Close()
-	raw, readErr := io.ReadAll(response.Body)
-	return response.StatusCode, response.Header.Get("X-Exit"), string(raw), readErr
-}
-
 // e2eNewClosedPortExit reserves a loopback port and closes it so the xray
 // outbound sees a local connect failure. The assay proxy's tunnel to xray still
 // handshakes (HTTP 200 Connection Established from in-rot); the upstream exit
 // then produces no first response byte and xray closes the tunnel.
 func e2eNewClosedPortExit(t *testing.T, tag string) (string, int) {
 	t.Helper()
+	var lc net.ListenConfig
 	for range 100 {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			continue
 		}
@@ -839,10 +806,9 @@ func e2eNewClosedPortExit(t *testing.T, tag string) (string, int) {
 func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	e2eRequirePinnedCore(t)
 
-	base := e2eCacheDir(t)
-	dir, err := os.MkdirTemp(base, "run-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	// The test-owned temp dir lands wherever TMPDIR points; the machine test
+	// rules pin TMPDIR away from the /tmp tmpfs.
+	dir := t.TempDir()
 
 	fixture := &e2eFixture{
 		dir:      dir,
@@ -852,6 +818,7 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	t.Cleanup(func() { fixture.stop() })
 
 	fixture.secretPath = filepath.Join(dir, "rotate", "slot.secret")
+	var err error
 	fixture.secret, err = loadOrCreateSlotSecret(fixture.secretPath)
 	require.NoError(t, err)
 
@@ -900,7 +867,10 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o700))
 	}
 
-	fixture.core = exec.Command(e2eXrayBin, "run", "-c", fixture.cfgPath)
+	// exec.CommandContext with a never-canceled context: the fixture owns the
+	// core's lifecycle itself (stop/restart by exact PID), and a canceling
+	// context would change who kills the process.
+	fixture.core = exec.CommandContext(context.Background(), e2eXrayBin, "run", "-c", fixture.cfgPath)
 	fixture.core.Env = append(os.Environ(),
 		"HOME="+filepath.Join(dir, "home"),
 		"XDG_CONFIG_HOME="+filepath.Join(dir, "xdg-config"),
@@ -945,16 +915,23 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	engine.Update(&model.Selection{Nodes: []model.SelectedNode{{Tag: "pool-dead-01", Key: "dead", RTTMs: 1}, {Tag: "pool-test-02", Key: "ok", RTTMs: 2}}}, nil, []string{"pool-dead-01", "pool-test-02"})
 	require.NoError(t, engine.ReapplyPins(ctx))
 
-	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
 	}})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	srvDone := make(chan error, 1)
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	go func() { srvDone <- srv.Serve(serveCtx, serveCtx, ln) }()
-	t.Cleanup(func() { serveCancel(); _ = ln.Close(); <-srvDone })
+	t.Cleanup(func() {
+		serveCancel()
+		_ = ln.Close()
+		if err := <-srvDone; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
 
 	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String(), User: url.UserPassword(slotUser(0), deriveSlotPassword(fixture.secret, 0))}
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
@@ -964,7 +941,7 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	require.NoError(t, err)
 	resp, err := client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 
 	t.Logf("status=%d exit=%q body=%q log=%q slots=%+v", resp.StatusCode, resp.Header.Get("X-Exit"), string(body), logs.String(), engine.LiveSlots())
@@ -1004,15 +981,22 @@ func TestPinsReappliedAfterCoreRestartE2E(t *testing.T) {
 
 	// The proxy in front of the engine, wired exactly like the production
 	// supervisor: the server dials the fixture core's slot inbound.
-	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
 	}})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srvDone := make(chan error, 1)
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	go func() { srvDone <- srv.Serve(serveCtx, serveCtx, ln) }()
-	t.Cleanup(func() { serveCancel(); _ = ln.Close(); <-srvDone })
+	t.Cleanup(func() {
+		serveCancel()
+		_ = ln.Close()
+		if err := <-srvDone; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
 
 	// hit drives one plain-HTTP GET through the engine-backed server. Per-hit
 	// rotation means consecutive hits alternate slots, so the assertion is on
@@ -1030,7 +1014,7 @@ func TestPinsReappliedAfterCoreRestartE2E(t *testing.T) {
 		if err != nil {
 			return 0, "", err
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode, resp.Header.Get("X-Exit"), nil
 	}
