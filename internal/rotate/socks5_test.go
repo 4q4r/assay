@@ -184,6 +184,74 @@ func TestMixedPortSniff(t *testing.T) {
 	})
 }
 
+// TestOriginFormHostRejected pins RFC 9112 §3.2's invalid-Host rule: an
+// origin-form request whose Host authority is malformed is answered by the
+// proxy itself with 400 Bad Request, and no upstream tunnel is opened.
+func TestOriginFormHostRejected(t *testing.T) {
+	up := &fakeUpstream{tcp: true, script: func(int, *Head, []byte) fakeReply {
+		return fakeReply{status: 200, body: "ok"}
+	}}
+	f := newSOCKSFixture(t, 2, nil, up)
+	cases := []struct{ name, host string }{
+		{"several colons", "a:b:c"},
+		{"embedded space", "bad host name"},
+		{"url in the header", "http://evil.example"},
+		{"empty value", ""},
+		{"bare unbracketed ipv6", "::1"},
+		{"unbalanced bracket", "[::1"},
+		{"path in host", "evil.example/path"},
+		{"port out of range", "origin.example:70000"},
+		{"non numeric port", "origin.example:http"},
+		{"empty port", "origin.example:"},
+		{"control character in value", "bad\x01name"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before, _, _ := up.counters()
+			conn, br := dialSOCKS(t, f)
+			_, err := io.WriteString(conn, "GET /path HTTP/1.1\r\nHost: "+tc.host+"\r\n\r\n")
+			require.NoError(t, err)
+			_, head, err := readRawHead(br)
+			require.NoError(t, err, "the proxy must answer the client itself")
+			assert.Equal(t, "HTTP/1.1 400 Bad Request", head.Line, "a malformed Host authority must be rejected with 400")
+			after, _, _ := up.counters()
+			assert.Equal(t, before, after, "no upstream tunnel may be opened for a malformed Host")
+		})
+	}
+}
+
+// TestOriginFormHostAccepted pins the valid authority shapes the validator
+// must keep routing (beyond the plain name already covered by the sniff
+// subtest): bracketed IPv6 with and without a port, a name with a port, and
+// the default port 80 when the header carries no port.
+func TestOriginFormHostAccepted(t *testing.T) {
+	up := &fakeUpstream{tcp: true, script: func(int, *Head, []byte) fakeReply {
+		return fakeReply{status: 200, body: "ok"}
+	}}
+	f := newSOCKSFixture(t, 2, nil, up)
+	cases := []struct{ name, host, wantTarget string }{
+		{"bracketed ipv6 with port", "[2001:db8::1]:8443", "CONNECT [2001:db8::1]:8443 HTTP/1.1"},
+		{"bracketed ipv6 without port", "[::1]", "CONNECT [::1]:80 HTTP/1.1"},
+		{"name with port", "origin.example:8080", "CONNECT origin.example:8080 HTTP/1.1"},
+		{"default port when absent", "absent-port.example", "CONNECT absent-port.example:80 HTTP/1.1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before, _, _ := up.counters()
+			conn, br := dialSOCKS(t, f)
+			_, err := io.WriteString(conn, "GET /path HTTP/1.1\r\nHost: "+tc.host+"\r\n\r\n")
+			require.NoError(t, err)
+			_, head, err := readRawHead(br)
+			require.NoError(t, err)
+			assert.Equal(t, "HTTP/1.1 200 OK", head.Line, "a valid authority must route")
+			connect := up.lastConnect(t)
+			assert.Equal(t, tc.wantTarget, connect.Line, "the upstream tunnel targets the Host authority")
+			after, _, _ := up.counters()
+			assert.Equal(t, before+1, after, "exactly one upstream tunnel is opened")
+		})
+	}
+}
+
 // TestSOCKS5NoAuthOnly pins the method negotiation: the server offers method
 // 00 (no authentication) only.
 func TestSOCKS5NoAuthOnly(t *testing.T) {

@@ -749,8 +749,14 @@ func requestDestination(head *Head, method, target string) (string, string, erro
 	}
 	if strings.HasPrefix(target, "/") {
 		host, ok := firstFieldValue(head.Fields, "Host")
-		if !ok || host == "" {
+		if !ok {
 			return "", "", errors.New("rotate: origin-form request without a Host header")
+		}
+		if host == "" {
+			return "", "", fmt.Errorf("%w: empty host", errInvalidHostAuthority)
+		}
+		if err := validateHostAuthority(host); err != nil {
+			return "", "", err
 		}
 		hostport, err := hostWithDefaultPort(host, "80")
 		if err != nil {
@@ -774,6 +780,129 @@ func requestDestination(head *Head, method, target string) (string, string, erro
 		return "", "", err
 	}
 	return path, hostport, nil
+}
+
+// errInvalidHostAuthority marks a Host field value that is not a valid
+// authority (RFC 9112 §3.2): the proxy answers such a request with 400 itself
+// instead of opening an upstream tunnel to a garbage target.
+var errInvalidHostAuthority = errors.New("rotate: malformed Host authority")
+
+// validateHostAuthority enforces the origin-form Host authority rule
+// (RFC 9112 §3.2 / RFC 3986): host[:port], where host is a registered name
+// (unreserved characters plus percent escapes) or an IPv6 literal — in
+// brackets only — and the optional port is numeric 0..65535. Anything else —
+// several colons outside brackets, whitespace or control characters, a URL or
+// scheme in the header, an empty host or port — is rejected so the proxy can
+// answer the client with 400 instead of forwarding garbage upstream.
+func validateHostAuthority(authority string) error {
+	reject := func(reason string) error {
+		return fmt.Errorf("%w: %s", errInvalidHostAuthority, reason)
+	}
+	if containsWhitespaceOrControl(authority) {
+		return reject("whitespace or control character")
+	}
+	if literal, rest, bracketed := strings.Cut(authority, "]"); bracketed {
+		// The bracketed form is the IPv6 literal: the content must parse as
+		// an IPv6 address and the remainder must be empty or ":port".
+		if !strings.HasPrefix(literal, "[") {
+			return reject("unbalanced bracket")
+		}
+		literal = strings.TrimPrefix(literal, "[")
+		if net.ParseIP(literal) == nil || !strings.Contains(literal, ":") {
+			return reject("bracketed host is not an IPv6 literal")
+		}
+		return validateBracketedPort(rest)
+	}
+	host, port, hasPort := strings.CutLast(authority, ":")
+	if err := validateRegisteredName(host); err != nil {
+		return err
+	}
+	if hasPort && !isNumericPort(port) {
+		return reject("port is not numeric 0..65535")
+	}
+	return nil
+}
+
+// validateBracketedPort validates the text after a bracketed IPv6 literal:
+// empty (the default port applies) or a colon followed by a numeric port.
+func validateBracketedPort(rest string) error {
+	if rest == "" {
+		return nil
+	}
+	if rest[0] != ':' {
+		return fmt.Errorf("%w: text between the bracket and the port", errInvalidHostAuthority)
+	}
+	if !isNumericPort(rest[1:]) {
+		return fmt.Errorf("%w: port is not numeric 0..65535", errInvalidHostAuthority)
+	}
+	return nil
+}
+
+// validateRegisteredName validates the unbracketed host of a Host authority:
+// a non-empty registered name of unreserved characters plus percent escapes
+// (RFC 3986), carrying at most the one port-delimiting colon.
+func validateRegisteredName(host string) error {
+	switch {
+	case host == "":
+		return fmt.Errorf("%w: empty host", errInvalidHostAuthority)
+	case strings.Contains(host, ":"):
+		return fmt.Errorf("%w: several colons without brackets", errInvalidHostAuthority)
+	case strings.ContainsFunc(host, func(r rune) bool { return !isRegNameRune(r) }):
+		return fmt.Errorf("%w: character not allowed in a registered name", errInvalidHostAuthority)
+	case badPercentEscape(host):
+		return fmt.Errorf("%w: incomplete percent escape", errInvalidHostAuthority)
+	}
+	return nil
+}
+
+// isRegNameRune reports whether r may appear in a registered name (RFC 3986
+// unreserved characters; percent escapes are validated separately).
+func isRegNameRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	case r == '-' || r == '.' || r == '_' || r == '~' || r == '%':
+		return true
+	default:
+		return false
+	}
+}
+
+// badPercentEscape reports whether s carries a percent sign that is not
+// followed by two hex digits (%-encoded reg-name, RFC 3986).
+func badPercentEscape(s string) bool {
+	for i := range len(s) {
+		if s[i] == '%' && (i+2 >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2])) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsWhitespaceOrControl(s string) bool {
+	for i := range len(s) {
+		if s[i] <= ' ' || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isNumericPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	number, err := strconv.Atoi(port)
+	return err == nil && number <= 65535
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 func hostWithDefaultPort(host, defaultPort string) (string, error) {

@@ -453,8 +453,14 @@ func (s *Server) handleRequest(
 ) (bool, bool, error) {
 	originTarget, key, hostport, err := requestHostPort(head, target, false)
 	if err != nil {
+		if errors.Is(err, errInvalidHostAuthority) {
+			// RFC 9112 §3.2: an invalid Host field value is answered by the
+			// proxy itself with 400; no upstream tunnel is opened for it.
+			s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed request target\n")
+			return false, false, err
+		}
 		// The request line parses, but the target is not a routable proxy
-		// request (e.g. origin-form without a usable Host): the line never
+		// request (e.g. origin-form without a Host header): the line never
 		// parsed as an HTTP/1.x proxy request, so the connection is closed
 		// without a response (design §4.1).
 		return false, false, err
