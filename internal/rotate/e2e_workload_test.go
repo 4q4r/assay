@@ -50,7 +50,13 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	}}, nil, []string{"pool-test-01", "pool-test-02"})
 	require.NoErrorf(t, engine.ReapplyPins(ctx), "core log:\n%s", fixture.stderr.tail())
 
-	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+	srv := NewServer(engine, ServerOptions{LogOut: &logs, Dial: func(dialCtx context.Context, _, address string) (net.Conn, error) {
+		// Only the proxy's own HTTP/CONNECT upstream is re-pointed at the
+		// fixture's slot inbound; every other dial — the UDP association's
+		// control connection to in-rot-udp — must reach its own address.
+		if address != net.JoinHostPort("127.0.0.1", strconv.Itoa(InternalHTTPPort)) {
+			return (&net.Dialer{}).DialContext(dialCtx, "tcp", address)
+		}
 		return (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.rotPort)))
 	}})
 	// The association relay must reach the core's in-rot-udp SOCKS inbound on
@@ -200,10 +206,16 @@ func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr strin
 	require.Equal(t, byte(0x05), reply[0])
 	require.Equal(t, byte(0x00), reply[1], "associate reply code")
 	require.Equal(t, byte(0x01), reply[3], "the bind address must be IPv4")
+	addrBuf := make([]byte, 4)
+	_, err = io.ReadFull(control, addrBuf)
+	require.NoError(t, err)
 	portBuf := make([]byte, 2)
 	_, err = io.ReadFull(control, portBuf)
 	require.NoError(t, err)
-	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(portBuf))}
+	relayAddr := &net.UDPAddr{
+		IP:   net.IPv4(addrBuf[0], addrBuf[1], addrBuf[2], addrBuf[3]),
+		Port: int(binary.BigEndian.Uint16(portBuf)),
+	}
 
 	clientUDP := mustUDPListener(t)
 	frame := encodeSOCKS5UDPDatagram(fixture.echoAddr, []byte("ping-workload"))
