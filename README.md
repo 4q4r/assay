@@ -102,7 +102,7 @@ assay/
 │   ├── probe/                    real-xray probe engine: pre-filter, batches, halving
 │   ├── geo/                      classification battery: gate, ladder, consensus, hijack, media, risk
 │   ├── checker/                  site-check engine: temp instances, blockpage classifier, socks5h client, DNS/STUN
-│   ├── rotate/                   rotating proxy: mixed SOCKS5/HTTP listener, exact-exit slots, replay, and return policies
+│   ├── rotate/                   rotating proxy: mixed SOCKS5/HTTP listener, exact-exit slots, and repin-on-failure
 │   ├── rank/                     selection: ranking, unbounded caps, hijack exclusion
 │   ├── render/                   own-config renderer: transports, balancers, observatory
 │   ├── activate/                 -test gate, backup, atomic replace of live.json
@@ -210,28 +210,46 @@ assay check nyaa.si --top 10        # rank the pool by how well each location se
 | `assay check` | Site-to-location ranking through the alive pool (default cap 60 nodes; temp xray instances) |
 | `assay list` | Pool inventory by country/city, `--json` machine-readable twin |
 | `assay watch` | The daemon: plugin watchdog + scheduled waves + the supervised own core (what install enables) |
-| `assay rotate` | Rotation control surface: `now` (rotate every session at its next boundary), `status` (offline state, `--live` over the control socket, `--json`), `policies` (compiled return policies) |
+| `assay rotate status` | Rotation status: offline config summary by default, `--live` reads the daemon control socket, `--json` emits machine-readable JSON |
 | `assay xray-update` | Managed-core update: latest release, sha256-verify, `-test`, atomic replace with rollback |
 
 Every command accepts optional `-c <path>`; without it the config resolution order is the local-share default `~/.local/share/assay/config.toml`, then the deprecated legacy home location `~/.config/assay/config.toml` when it exists (still honored, with a loud move warning), then `./config.toml`, then configless built-in defaults — one file wins whole, nothing is ever merged, and the resolved source prints as a `config:` line.
 
 ## 🔁 Rotation proxy
 
-`[rotate]` turns assay into a client-facing **rotating HTTP proxy** that runs inside `assay watch`. A session (slot) is pinned to one exact pool exit; when a configured trigger fires, the session releases that node and acquires the next one from the pool. The local application keeps one proxy address while the remote service sees a rotating client identity.
+`[rotate]` turns assay into a client-facing **rotating mixed SOCKS5/HTTP proxy** that runs inside `assay watch`. A slot is pinned to one exact pool exit and stays pinned until its exit fails. The local application keeps one proxy address while the remote service sees a rotating client identity.
 
-- **Exact exit through the slot balancer.** `slots` (1..64) sessions each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node (design §5.2: session → slot → user → rule → balancer → override → node tag); the shared pool and service balancers are never in the path.
-- **Triggers decide rotation.** `[[rotate.trigger]]` predicates cover status codes, headers/cookies, body prefixes, TTFB/total time, session age, request count and classified transport errors, combined with `all`/`any`/`not` (64 nodes, depth 8). Triggers observe plain-HTTP responses only: an HTTPS `CONNECT` is always an opaque tunnel, so no predicate sees inside it.
-- **Replay is bounded and honest.** A trigger decided before any response byte reaches the client can replay the buffered request on the next exit without touching the client connection (`silent_swap`, per-trigger override). `max_replay_body` bounds the buffer; `max_retries` and `retry_deadline` bound the attempts. A response whose bytes already reached the client is never replayed; at exhaustion the last complete response is returned unchanged when nothing was committed, and a classified `502` appears only when no complete response ever arrived.
-- **Return policies shape reuse.** `fixed` (cooldown ± jitter), `extract` (a deadline read from a header, JSON body or regex, scoped per node/pool/global with a gate where the scope requires one), `probe` (bounded health probing with backoff before reuse) and `chain` (AND steps); `on_missing`/`on_failure` choose fallback vs eviction, and the built-in `cycle` release is the default.
+- **Exact exit through the slot balancer.** `slots` (1..64) sessions each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node.
+- **Rotation happens on failure, not on a schedule.** A destination is normalized to a stable rotation key (`host:port`, lowercased host, default port by scheme). A hit retries the same destination on another pinned exit up to the configured attempt budget. First-flight failures (no upstream bytes yet, within the bounded first-flight window) evict the failed slot and retry; after upstream bytes commit, the hit fails without evicting the slot.
 - **UDP rides SOCKS5 UDP ASSOCIATE.** The same mixed listener accepts SOCKS5 UDP ASSOCIATE and relays datagrams through the loopback rotation UDP inbound; the association ends when the control connection closes or the idle timeout expires.
 
-Disabled (`listen` empty, the default) the block changes nothing: the render is byte-identical to a build without rotation. Every knob and the complete worked example are in [`config.example.toml`](config.example.toml).
+Disabled (`listen` empty, the default) the block changes nothing. The full four-key config is:
+
+```toml
+[rotate]
+listen = "127.0.0.1:18080"   # mixed SOCKS5 + HTTP proxy; omit = off
+slots = 8                    # 1..64 exits kept pinned
+
+[rotate.pool]
+service = "all"              # all | clean | chatgpt | netflix | youtube
+countries = []               # ISO 3166-1 alpha-2 or "unknown"; [] = any
+```
+
+Status is available offline and live:
+
+```bash
+assay rotate status           # config-only summary, daemon not required
+assay rotate status --live    # live slot/counter snapshot from the control socket
+assay rotate status --json    # machine-readable JSON (offline or --live)
+```
 
 ### Honest limits
 
 1. **L3/L4 traits belong to the exit host.** TTL, TCP window, MSS and timestamps are the exit machine's stack; a userspace proxy cannot make them match the client's OS. An observer correlating layers sees the exit host.
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
 3. **Direct UDP bypasses an HTTP proxy.** A client that sends UDP straight to an origin does not traverse rotation; only SOCKS5 UDP ASSOCIATE clients use the rotation UDP path.
+4. **UDP datagrams are capped at 8192 bytes.** Oversized or fragmented SOCKS5 UDP datagrams are dropped; clients that need larger datagrams must fragment at the application layer.
+5. **A single slot can be evicted by a first-flight failure.** Eviction is scoped to one hit's retry path; a later hit on the same keep-alive connection cannot evict a slot because of an earlier zero-byte close.
 
 ## 🖥 Cross-platform
 
@@ -411,7 +429,7 @@ Activation drives the own core: `-test` gate → dated backup → atomic replace
 | `memory_gate_min_avail` | `1.5Gi` | heavy stages (fetch/parse/filter) hold while host `MemAvailable` is below this — the anti-swap-thrash gate |
 | `memory_gate_max_wait` | `30m` | per-stage gate wait budget; expired under the floor = the wave skips its remaining heavy stages loudly; `"0s"` disables the gate |
 
-**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): an empty `listen` keeps the render byte-identical; when set, `listen` is the loopback mixed SOCKS5/HTTP address and `slots` bounds concurrent exits (1..64). `[[rotate.return_policy]]` and `[[rotate.trigger]]` carry the return and rotation grammar.
+**`[rotate]` — the rotation proxy** is documented in full in [`config.example.toml`](config.example.toml): an empty `listen` keeps the render byte-identical; when set, `listen` is the loopback mixed SOCKS5/HTTP address, `slots` bounds concurrent exits (1..64), and `[rotate.pool]` selects by service/countries.
 
 ## 🔒 Security
 

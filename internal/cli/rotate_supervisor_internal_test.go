@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"assay/internal/config"
-	"assay/internal/model"
 	"assay/internal/plugins"
 	"assay/internal/rotate"
 
@@ -95,12 +94,9 @@ func rotateTestConfig(t *testing.T) *config.Config {
 	return &config.Config{
 		DataDir: dir,
 		Rotate: config.RotateConfig{
-			Listen:         "127.0.0.1:0",
-			Slots:          2,
-			AcquireTimeout: config.Duration{Duration: time.Second},
-			ExhaustionWait: config.Duration{Duration: time.Second},
-			IdleTimeout:    config.Duration{Duration: time.Minute},
-			Pool:           config.RotatePoolConfig{Service: "all", Order: "rtt"},
+			Listen: "127.0.0.1:0",
+			Slots:  2,
+			Pool:   config.RotatePoolConfig{Service: "all"},
 		},
 	}
 }
@@ -219,38 +215,6 @@ func TestWatchSupervisorStartFailureUnwinds(t *testing.T) {
 	require.Nil(t, currentRotationState(), "no sink survives a failed start")
 	require.NotContains(t, out.String(), "timed out",
 		"the unwind waits only on goroutines that actually started")
-}
-
-// TestWatchFlushStateOnShutdown pins the ordered shutdown flush: a released
-// slot with a persisted return deadline reaches return-state.json before Stop
-// returns.
-func TestWatchFlushStateOnShutdown(t *testing.T) {
-	cfg := rotateTestConfig(t)
-	cfg.Rotate.Pool.Return = "cool30"
-	cfg.Rotate.ReturnPolicies = []config.ReturnPolicyConfig{{
-		Name:     "cool30",
-		Kind:     "fixed",
-		Cooldown: config.Duration{Duration: 30 * time.Minute},
-	}}
-	out := &syncWriter{}
-	gate := &fakeRotationGate{}
-	gate.healthy.Store(true)
-	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{
-		core: &fakeRotationCore{tags: []string{"pool-de-01"}},
-		gate: gate,
-	}, out)
-	require.NoError(t, err)
-	t.Cleanup(sup.Stop)
-
-	sel := &model.Selection{Nodes: []model.SelectedNode{{
-		Tag: "pool-de-01", Key: "key-de-01", Country: "de", RTTMs: 20,
-	}}}
-	geo := map[string]*model.GeoRecord{
-		"key-de-01": {Scheme: "vless", Host: "de.example", Port: 443, Alive: true},
-	}
-	sup.engine.Update(sel, geo, []string{"pool-de-01"})
-	sup.Stop()
-	assert.Nil(t, currentRotationState(), "stop removes the pipeline sink")
 }
 
 // rotationHandleFunc adapts a func to the watch seam.

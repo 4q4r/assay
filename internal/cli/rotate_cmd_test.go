@@ -44,83 +44,77 @@ func rotateShortDir(t *testing.T) string {
 
 // rotateWriteConfig writes the minimal config with an explicit data_dir and
 // returns its path; rotate control paths default under the data dir.
-func rotateWriteConfig(t *testing.T, dir, _ string) string {
+func rotateWriteConfig(t *testing.T, dir, rotateBlock string) string {
 	t.Helper()
-	cfgPath := filepath.Join(dir, "config.toml")
-	body := fmt.Sprintf("data_dir = %q\n", dir)
-	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o600))
-	return cfgPath
+	path := filepath.Join(dir, "config.toml")
+	content := fmt.Sprintf("data_dir = %q\n%s", filepath.ToSlash(dir), rotateBlock)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	return path
 }
 
-// rotateFakeControl is a minimal control-socket peer for the CLI tests: it
-// owns the token file and answers one request per connection, exactly like
-// the daemon's protocol.
-type rotateFakeControl struct {
-	socket  string
-	token   string
-	replies map[string]string
+func rotateEnabledConfig() string {
+	return "\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 8\n[rotate.pool]\nservice = \"all\"\ncountries = []\n"
+}
 
+// rotateFakeControl is a one-shot JSON-lines control socket that answers a
+// canned reply per verb and records the requests.
+type rotateFakeControl struct {
+	token string
 	mu    sync.Mutex
 	verbs []string
-	ln    net.Listener
 }
 
-// newRotateFakeControl binds the config's default control socket under dir,
-// writes the token file, and serves until the test ends.
+// newRotateFakeControl binds a unix socket at <dir>/rotate/control.sock with
+// token <dir>/rotate/control.token. The replies map verb -> JSON object.
 func newRotateFakeControl(t *testing.T, dir string, replies map[string]string) *rotateFakeControl {
 	t.Helper()
-	socket := filepath.Join(dir, "rotate", "control.sock")
-	tokenPath := filepath.Join(dir, "rotate", "control.token")
-	require.NoError(t, os.MkdirAll(filepath.Dir(socket), 0o700))
-	token := strings.Repeat("ab", 32)
-	require.NoError(t, os.WriteFile(tokenPath, []byte(token+"\n"), 0o600))
-
-	listenConfig := &net.ListenConfig{}
-	ln, err := listenConfig.Listen(context.Background(), "unix", socket)
+	rdir := filepath.Join(dir, "rotate")
+	require.NoError(t, os.MkdirAll(rdir, 0o700))
+	token := "0123456789abcdef0123456789abcdef"
+	require.NoError(t, os.WriteFile(filepath.Join(rdir, "control.token"), []byte(token+"\n"), 0o600))
+	sock := filepath.Join(rdir, "control.sock")
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sock)
 	require.NoError(t, err)
-	fake := &rotateFakeControl{socket: socket, token: token, replies: replies, ln: ln}
-	t.Cleanup(func() { _ = ln.Close() })
-	go fake.serve()
-	return fake
-}
-
-// serve answers connections until the listener closes.
-func (f *rotateFakeControl) serve() {
-	for {
-		conn, err := f.ln.Accept()
-		if err != nil {
-			return
+	t.Cleanup(func() { _ = l.Close() })
+	f := &rotateFakeControl{token: token}
+	go func() {
+		for {
+			conn, acceptErr := l.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go f.handle(conn, replies)
 		}
-		f.handle(conn)
-	}
+	}()
+	return f
 }
 
-// handle reads one bounded request and writes one bodyline reply.
-func (f *rotateFakeControl) handle(conn net.Conn) {
+func (f *rotateFakeControl) handle(conn net.Conn, replies map[string]string) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	reader := bufio.NewReader(io.LimitReader(conn, 1<<12))
-	line, err := reader.ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(conn, 1<<20)).ReadBytes('\n')
 	if err != nil {
 		return
 	}
-	var request struct {
+	var req struct {
 		Token string `json:"token"`
 		Verb  string `json:"verb"`
 	}
-	if err := json.Unmarshal([]byte(line), &request); err != nil {
+	if err := json.Unmarshal(line, &req); err != nil {
 		_, _ = io.WriteString(conn, `{"error":"malformed"}`+"\n")
 		return
 	}
 	f.mu.Lock()
-	f.verbs = append(f.verbs, request.Verb)
+	f.verbs = append(f.verbs, req.Verb)
 	f.mu.Unlock()
-	reply, ok := f.replies[request.Verb]
+	reply := `{"error":"unknown_verb"}`
 	switch {
-	case request.Token != f.token:
+	case req.Token != f.token:
 		reply = `{"error":"unauthorized"}`
-	case !ok:
-		reply = `{"error":"unknown_verb"}`
+	default:
+		if v, ok := replies[req.Verb]; ok {
+			reply = v
+		}
 	}
 	_, _ = io.WriteString(conn, reply+"\n")
 }
@@ -145,24 +139,59 @@ func runRotate(t *testing.T, cfgPath string, args ...string) (string, error) {
 	return buf.String(), err
 }
 
-// rotateStatusReply is the fake live status object for T4a status-only control.
+// rotateStatusReply is the fake live status object for status-only control.
 func rotateStatusReply() string {
 	return `{"readiness":"ready","listener":"127.0.0.1:8080","started_at":"2026-01-02T03:04:05Z",` +
 		`"slots":[{"index":0,"tag":"de-01","country":"DE","city":"Berlin","pinned":true,"hits":3,"failures":1,"repins":1,"last_failure":"2026-01-02T03:04:05Z"}],` +
 		`"counters":{"hits":3,"retries":1,"hits_failed":0,"pins_applied":1,"pin_failures":0,"pool_empty":0,"udp_associations":0}}`
 }
 
-func TestStatusLiveCommand(t *testing.T) {
+func TestStatusOfflineDisabled(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
+
+	out, err := runRotate(t, cfgPath, "status")
+	require.NoError(t, err)
+	assert.Contains(t, out, "disabled")
+	assert.Contains(t, out, "no [rotate].listen")
+}
+
+func TestStatusOfflineEnabled(t *testing.T) {
+	dir := rotateShortDir(t)
+	cfgPath := rotateWriteConfig(t, dir, rotateEnabledConfig())
+
+	out, err := runRotate(t, cfgPath, "status")
+	require.NoError(t, err)
+	assert.Contains(t, out, "listen 127.0.0.1:18080")
+	assert.Contains(t, out, "slots 8")
+	assert.Contains(t, out, "pool service=all")
+	assert.Contains(t, out, "countries=any")
+}
+
+func TestStatusLiveShape(t *testing.T) {
+	dir := rotateShortDir(t)
+	cfgPath := rotateWriteConfig(t, dir, rotateEnabledConfig())
 	newRotateFakeControl(t, dir, map[string]string{"status": rotateStatusReply()})
 
 	out, err := runRotate(t, cfgPath, "status", "--live")
 	require.NoError(t, err)
-	assert.Contains(t, out, "readiness: ready")
-	assert.Contains(t, out, "listener: 127.0.0.1:8080")
-	assert.Contains(t, out, "hits: 3")
-	assert.Contains(t, out, "slot 0 -> de-01")
+	assert.Contains(t, out, "slot 0")
+	assert.Contains(t, out, "node=de-01")
+	assert.Contains(t, out, "country=DE")
+	assert.Contains(t, out, "city=Berlin")
+	assert.Contains(t, out, "pinned=true")
+	assert.Contains(t, out, "hits=3")
+	assert.Contains(t, out, "failures=1")
+	assert.Contains(t, out, "repins=1")
+	assert.Contains(t, out, "last_failure=2026-01-02T03:04:05Z")
+	assert.Contains(t, out, "counters:")
+	assert.Contains(t, out, "hits=3")
+}
+
+func TestStatusLiveJSON(t *testing.T) {
+	dir := rotateShortDir(t)
+	cfgPath := rotateWriteConfig(t, dir, rotateEnabledConfig())
+	newRotateFakeControl(t, dir, map[string]string{"status": rotateStatusReply()})
 
 	jsonOut, err := runRotate(t, cfgPath, "status", "--live", "--json")
 	require.NoError(t, err)
@@ -177,29 +206,31 @@ func TestStatusLiveCommand(t *testing.T) {
 	assert.Equal(t, uint64(3), decoded.Counters.Hits)
 }
 
-func TestStatusOfflineCommand(t *testing.T) {
+func TestStatusOfflineJSON(t *testing.T) {
 	dir := rotateShortDir(t)
-	cfgPath := rotateWriteConfig(t, dir, "")
-
-	out, err := runRotate(t, cfgPath, "status")
-	require.NoError(t, err, "offline status must work with no daemon")
-	assert.Contains(t, out, "offline")
-	assert.Contains(t, out, "socket:")
+	cfgPath := rotateWriteConfig(t, dir, rotateEnabledConfig())
 
 	jsonOut, err := runRotate(t, cfgPath, "status", "--json")
 	require.NoError(t, err)
 	var decoded struct {
-		Mode   string `json:"mode"`
-		Daemon bool   `json:"daemon"`
+		Mode      string   `json:"mode"`
+		Enabled   bool     `json:"enabled"`
+		Listen    string   `json:"listen"`
+		Slots     int      `json:"slots"`
+		Service   string   `json:"service"`
+		Countries []string `json:"countries"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(jsonOut)), &decoded))
 	assert.Equal(t, "offline", decoded.Mode)
-	assert.False(t, decoded.Daemon)
+	assert.True(t, decoded.Enabled)
+	assert.Equal(t, "127.0.0.1:18080", decoded.Listen)
+	assert.Equal(t, 8, decoded.Slots)
+	assert.Equal(t, "all", decoded.Service)
 }
 
 func TestRotateCmdNoSecrets(t *testing.T) {
 	dir := rotateShortDir(t)
-	cfgPath := rotateWriteConfig(t, dir, "")
+	cfgPath := rotateWriteConfig(t, dir, rotateEnabledConfig())
 	fake := newRotateFakeControl(t, dir, map[string]string{
 		"status": rotateStatusReply(),
 	})
@@ -222,7 +253,6 @@ func TestRotateCmdNoSecrets(t *testing.T) {
 	}
 }
 
-// TestRotateCACommandRemoved pins the removal of the `rotate ca` subtree.
 func TestRotateCACommandRemoved(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
@@ -231,12 +261,8 @@ func TestRotateCACommandRemoved(t *testing.T) {
 	require.Error(t, err, "the ca commands are gone; output: %s", out)
 	assert.NotZero(t, cli.RotateExitCode(err))
 	assert.Contains(t, out, "unknown command")
-	assert.NotContains(t, out, dir, "no certificate path is printed")
-	assert.NoFileExists(t, filepath.Join(dir, "rotate", "ca.pem"))
 }
 
-// TestRotateExitCodes pins the documented mapping: 0 success, 1 runtime
-// failure (daemon down), 2 usage/config error.
 func TestRotateExitCodes(t *testing.T) {
 	assert.Zero(t, cli.RotateExitCode(nil))
 
@@ -253,7 +279,6 @@ func TestRotateExitCodes(t *testing.T) {
 	assert.Equal(t, 2, cli.RotateExitCode(err), "output: %s", out)
 }
 
-// TestRotateUsageFailuresExitTwo pins the cobra-level usage failures.
 func TestRotateUsageFailuresExitTwo(t *testing.T) {
 	dir := rotateShortDir(t)
 	cfgPath := rotateWriteConfig(t, dir, "")
@@ -273,9 +298,6 @@ func TestRotateUsageFailuresExitTwo(t *testing.T) {
 	}
 }
 
-// TestRotateRootAndNonRotateErrorsStayOne pins the blast radius: only the
-// rotate subtree is classified. A root flag error and a non-rotate config
-// error keep exit 1.
 func TestRotateRootAndNonRotateErrorsStayOne(t *testing.T) {
 	root := cli.New()
 	buf := &bytes.Buffer{}

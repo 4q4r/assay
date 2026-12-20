@@ -248,10 +248,7 @@ func (e *Engine) callRepinHook(index int) {
 
 // Update rebuilds the ring from a selection and live core tags.
 func (e *Engine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string) {
-	e.mu.Lock()
-	prevOrder := e.prevOrderLocked()
-	e.mu.Unlock()
-	candidates := pool.Match(sel, geo, e.cfg.Selector, prevOrder)
+	candidates := pool.Match(sel, geo, e.cfg.Selector)
 	e.publish(intersectByTag(candidates, liveTags), false)
 }
 
@@ -265,16 +262,6 @@ func (e *Engine) Reconcile(liveTags []string) {
 		return
 	}
 	e.publish(intersectByTag(snapshot.Candidates, liveTags), true)
-}
-
-func (e *Engine) prevOrderLocked() []string {
-	out := make([]string, 0, len(e.slots))
-	for _, slot := range e.slots {
-		if slot.node.key != "" {
-			out = append(out, slot.node.tag)
-		}
-	}
-	return out
 }
 
 func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {

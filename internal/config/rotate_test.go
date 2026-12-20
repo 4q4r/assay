@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"assay/internal/config"
@@ -11,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rotateOn is the Task 3 enabled mixed-listener fixture.
+// rotateOn is the Task 4b enabled mixed-listener fixture.
 const rotateOn = "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n"
 
 func TestRotateDefaults(t *testing.T) {
@@ -22,43 +23,24 @@ func TestRotateDefaults(t *testing.T) {
 	assert.Empty(t, r.Listen)
 	assert.Equal(t, 8, r.Slots)
 	assert.Equal(t, "all", r.Pool.Service)
-	assert.Equal(t, "cycle", r.Pool.Return)
-	assert.Equal(t, "rtt", r.Pool.Order)
+	assert.Empty(t, r.Pool.Countries)
+}
+
+func TestRotateConfiglessDefaults(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", "")
+	res, err := config.Resolve("", t.TempDir(), t.TempDir())
+	require.NoError(t, err)
+	require.Equal(t, config.SourceConfigless, res.Source)
+	assert.Equal(t, 8, res.Config.Rotate.Slots)
+	assert.Equal(t, "all", res.Config.Rotate.Pool.Service)
+	assert.Empty(t, res.Config.Rotate.Pool.Countries)
+	assert.False(t, res.Config.RotateEnabled())
 }
 
 func TestRotateListenEnabled(t *testing.T) {
 	cfg := load(t, rotateOn)
 	assert.True(t, cfg.RotateEnabled())
 	assert.Equal(t, "127.0.0.1:18080", cfg.RotateListenAddress())
-}
-
-func TestRotateSilentSwapExplicitFalse(t *testing.T) {
-	cfg := load(t, rotateOn+"silent_swap = false\n")
-	assert.False(t, cfg.Rotate.SilentSwap)
-}
-
-func TestRotateExplicitZerosSurvive(t *testing.T) {
-	cfg := load(t, rotateOn+`
-max_retries = 0
-max_replay_body = "0"
-inspect_body = "0"
-opaque_retry_buffer = "0"
-probe_max_parallel = 0
-`)
-	assert.Zero(t, cfg.Rotate.MaxRetries)
-	assert.Zero(t, cfg.Rotate.MaxReplayBody.Bytes)
-	assert.Zero(t, cfg.Rotate.InspectBody.Bytes)
-	assert.Zero(t, cfg.Rotate.OpaqueRetryBuffer.Bytes)
-	assert.Zero(t, cfg.Rotate.ProbeMaxParallel)
-}
-
-func TestRotateConfiglessSilentSwapDefault(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", "")
-	res, err := config.Resolve("", t.TempDir(), t.TempDir())
-	require.NoError(t, err)
-	require.Equal(t, config.SourceConfigless, res.Source)
-	assert.True(t, res.Config.Rotate.SilentSwap)
-	assert.Equal(t, 8, res.Config.Rotate.Slots)
 }
 
 func TestRotateCaseFoldedKeys(t *testing.T) {
@@ -72,7 +54,7 @@ func TestRotateCaseFoldedKeys(t *testing.T) {
 func TestRotateStrictDecodeUnknownKey(t *testing.T) {
 	_, err := config.Load(writeCfg(t, rotateOn+"bogus_key = 1\n"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "rotate.bogus_key")
+	assertRotateValidationError(t, err, "rotate.bogus_key", "bogus_key = 1")
 }
 
 func TestRotateStrictDecodeHidesSource(t *testing.T) {
@@ -93,10 +75,25 @@ func TestRotateDisabledRenderInvariant(t *testing.T) {
 	assert.Equal(t, base, off)
 }
 
-func TestRotateExplicitSlotsZeroRejected(t *testing.T) {
-	_, err := config.Load(writeCfg(t, "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 0\n"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "rotate.slots")
+func TestRotateValidationMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    string
+		notWant string
+	}{
+		{name: "slots zero rejected", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 0\n", want: "rotate.slots", notWant: "slots = 0"},
+		{name: "slots sixty five rejected", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 65\n", want: "rotate.slots", notWant: "slots = 65"},
+		{name: "pool service invalid", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n[rotate.pool]\nservice = \"bogus\"\n", want: "rotate.pool.service", notWant: "service = \"bogus\""},
+		{name: "pool country invalid", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n[rotate.pool]\ncountries = [\"usa\"]\n", want: "rotate.pool.countries", notWant: "usa"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(writeCfg(t, tc.body))
+			require.Error(t, err)
+			assertRotateValidationError(t, err, tc.want, tc.notWant)
+		})
+	}
 }
 
 func TestValidateRotateListenLoopback(t *testing.T) {
@@ -113,7 +110,7 @@ func TestValidateRotateListenRejectsNonLoopback(t *testing.T) {
 		t.Run(addr, func(t *testing.T) {
 			_, err := config.Load(writeCfg(t, "data_dir = \"d\"\n\n[rotate]\nlisten = \""+addr+"\"\n"))
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "rotate.listen")
+			assertRotateValidationError(t, err, "rotate.listen", "listen = \""+addr+"\"")
 		})
 	}
 }
@@ -122,6 +119,46 @@ func TestValidateRotateListenLocalhostNeverResolved(t *testing.T) {
 	cfg, err := config.Load(writeCfg(t, "data_dir = \"d\"\n\n[rotate]\nlisten = \"localhost:18080\"\n"))
 	require.NoError(t, err)
 	assert.Equal(t, "localhost:18080", cfg.RotateListenAddress())
-	// validation accepts literal localhost only as a loopback name; runtime bind
-	// must still use a loopback IP literal (covered by supervisor/startup code).
+}
+
+func assertRotateValidationError(t *testing.T, err error, want, notWant string) {
+	t.Helper()
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, want)
+	if notWant != "" && strings.Contains(notWant, want) {
+		stripped := strings.ReplaceAll(msg, notWant, "")
+		assert.Contains(t, stripped, want, "error text must not be satisfied only by the config value/path")
+	}
+}
+
+func TestConfigErrorAssertionsAreNotFedByTheTempPath(t *testing.T) {
+	// Guard against vacuous assertions: a temp config path can contain a
+	// checked token, so "error contains want" can pass on the path alone.
+	// Load real invalid configs from temp paths whose names include the key
+	// token, then assert the key is still present after stripping the literal
+	// config value from the message.
+	cases := []struct {
+		name    string
+		body    string
+		want    string
+		notWant string
+	}{
+		{name: "slots zero", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 0\n", want: "rotate.slots", notWant: "slots = 0"},
+		{name: "pool service invalid", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n[rotate.pool]\nservice = \"bogus\"\n", want: "rotate.pool.service", notWant: "service = \"bogus\""},
+		{name: "pool country invalid", body: "data_dir = \"d\"\n\n[rotate]\nlisten = \"127.0.0.1:18080\"\n[rotate.pool]\ncountries = [\"usa\"]\n", want: "rotate.pool.countries", notWant: "usa"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, strings.ReplaceAll(tc.want, ".", "_")+".toml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.body), 0o600))
+			_, err := config.Load(path)
+			require.Error(t, err)
+			msg := err.Error()
+			stripped := strings.ReplaceAll(msg, tc.notWant, "")
+			assert.Contains(t, stripped, tc.want,
+				"error must name the key even after stripping the config literal/path-shaped value")
+		})
+	}
 }

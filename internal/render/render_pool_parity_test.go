@@ -98,7 +98,7 @@ func TestRenderPoolParity(t *testing.T) {
 			sort.Strings(rendered)
 
 			matched := make([]string, 0, len(sel.Nodes))
-			for _, candidate := range pool.Match(sel, selGeo, pool.Selector{Service: tc.service}, nil) {
+			for _, candidate := range pool.Match(sel, selGeo, pool.Selector{Service: tc.service}) {
 				matched = append(matched, candidate.Tag)
 			}
 			sort.Strings(matched)

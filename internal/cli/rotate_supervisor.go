@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"sync"
@@ -419,40 +418,11 @@ func (s *rotationSupervisor) stop() {
 	outf(s.logWriter(), "rotation: supervisor stopped\n")
 }
 
-// rotateSelector maps [rotate.pool] onto the pool package's selector. The two
-// structs mirror each other field by field; MinSpeedBPS is the one narrowing
-// conversion (config int64 → selector int), clamped so an absurd floor can
-// never wrap negative.
+// rotateSelector maps [rotate.pool] onto the pool package's selector.
 func rotateSelector(cfg config.RotatePoolConfig) pool.Selector {
-	services := make([]pool.Service, 0, len(cfg.Services))
-	for _, service := range cfg.Services {
-		services = append(services, pool.Service(service))
-	}
 	return pool.Selector{
-		Service:          pool.Service(cfg.Service),
-		Services:         services,
-		ServiceMode:      cfg.ServiceMode,
-		Countries:        append([]string(nil), cfg.Countries...),
-		ExcludeCountries: append([]string(nil), cfg.ExcludeCountries...),
-		Cities:           append([]string(nil), cfg.Cities...),
-		ExcludeCities:    append([]string(nil), cfg.ExcludeCities...),
-		Order:            cfg.Order,
-		Limit:            cfg.Limit,
-		MinSpeedBPS:      clampSpeedFloor(cfg.MinSpeedBPS),
-		MaxRTTMS:         cfg.MaxRTTMS,
-	}
-}
-
-// clampSpeedFloor converts the configured int64 speed floor to the selector's
-// int without an overflow wrap on 32-bit builds.
-func clampSpeedFloor(value int64) int {
-	switch {
-	case value <= 0:
-		return 0
-	case value > int64(math.MaxInt):
-		return math.MaxInt
-	default:
-		return int(value)
+		Service:   pool.Service(cfg.Service),
+		Countries: append([]string(nil), cfg.Countries...),
 	}
 }
 
