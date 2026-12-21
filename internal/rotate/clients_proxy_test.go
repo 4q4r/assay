@@ -276,7 +276,31 @@ func TestPerIPSessionWithoutAddressRefused(t *testing.T) {
 
 	// A session whose peer carries no IP cannot be identified as a client:
 	// it closes before anything is read, without an answer.
-	readClosedWithNothingWritten(t, clientSide)
+	//
+	// The client side is a net.Pipe: a deadline call on it fails with
+	// io.ErrClosedPipe once the server closed its end, so the shared
+	// readClosedWithNothingWritten helper (written for real sockets) races
+	// the immediate refusal close. Read without a deadline instead: a
+	// net.Pipe read returns io.EOF once the peer closed, and the bound
+	// below turns a server that never closes into a loud failure.
+	type pipeRead struct {
+		n       int
+		readErr error
+	}
+	readDone := make(chan pipeRead, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, readErr := clientSide.Read(buf)
+		readDone <- pipeRead{n: n, readErr: readErr}
+	}()
+	select {
+	case res := <-readDone:
+		assert.Zero(t, res.n, "the connection must close with nothing written")
+		require.ErrorIs(t, res.readErr, io.EOF,
+			"a net.Pipe read after the peer closed must report io.EOF")
+	case <-time.After(2 * time.Second):
+		t.Fatalf("the server did not close the connection")
+	}
 
 	attempts, _, _ := h.up.counters()
 	assert.Zero(t, attempts, "no upstream dial may run for a session without an address")
