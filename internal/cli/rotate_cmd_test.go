@@ -293,8 +293,11 @@ func TestStatusLiveJSON(t *testing.T) {
 
 	jsonOut, err := runRotate(t, cfgPath, "status", "--live", "--json")
 	require.NoError(t, err)
-	// --json prints the control object verbatim, including the new fields.
-	assert.Equal(t, strings.TrimSpace(reply), strings.TrimSpace(jsonOut))
+	// --json prints the control object verbatim, including the new fields:
+	// the same JSON document, byte for byte.
+	assert.JSONEq(t, reply, strings.TrimSpace(jsonOut))
+	assert.True(t, bytes.Equal([]byte(reply), []byte(strings.TrimSpace(jsonOut))),
+		"--json must print the control object verbatim, got %q", strings.TrimSpace(jsonOut))
 
 	var decoded struct {
 		Readiness string `json:"readiness"`

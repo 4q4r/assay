@@ -275,7 +275,8 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 		}
 	}
 	_, _ = fmt.Fprintf(w,
-		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d udp_associations=%d auth_failures=%d\n",
+		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d"+
+			" udp_associations=%d auth_failures=%d\n",
 		status.Counters.Hits,
 		status.Counters.Retries,
 		status.Counters.HitsFailed,
