@@ -151,7 +151,8 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bind *net.TCPAddr) error {
 }
 
 func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *bufio.Reader, hostport string) {
-	hit := s.engine.StartHit(hostport)
+	hit := s.startHit(ctx, conn, hostport)
+	defer hit.End()
 	var (
 		slot       *Slot
 		upstream   net.Conn
@@ -186,15 +187,19 @@ func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *buf
 }
 
 func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ string) {
-	hit := s.engine.StartHit("udp-associate:0")
+	hit := s.startHit(ctx, conn, "udp-associate:0")
+	defer hit.End()
 	slot, err := hit.NextSlot()
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
 		return
 	}
 
+	// The relay binds the address the client reached the proxy on and the
+	// reply carries that address (design §4.9, O13).
+	bindIP := s.clientFacingIP(conn)
 	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+	pc, err := lc.ListenPacket(ctx, "udp", net.JoinHostPort(bindIP.String(), "0"))
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
 		return
@@ -208,7 +213,7 @@ func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ str
 	defer func() { _ = udpConn.Close() }()
 
 	addr := udpConn.LocalAddr().(*net.UDPAddr)
-	replyAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port}
+	replyAddr := &net.TCPAddr{IP: addr.IP, Port: addr.Port}
 	if err := writeSOCKS5Reply(conn, socks5ReplyOK, replyAddr); err != nil {
 		return
 	}
@@ -217,7 +222,22 @@ func (s *Server) handleSOCKS5Associate(ctx context.Context, conn net.Conn, _ str
 	if s.engine != nil {
 		counters = &s.engine.counters
 	}
-	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idleTimeout, s.clock.Now, s.upstreamUDPDialer(), counters)
+	runUDPAssociation(ctx, udpConn, conn, slot, maxDatagram, idleTimeout, s.clock.Now, s.upstreamUDPDialer(), counters,
+		udpClient{peerIP: controlPeerIP(conn), touch: hit.Touch})
+}
+
+// controlPeerIP returns the control connection's peer IP, IPv4-mapped forms
+// unmapped; nil when the address carries no IP (test fakes), which makes the
+// association accept datagrams from any source.
+func controlPeerIP(conn net.Conn) net.IP {
+	tcp, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok || tcp.IP == nil {
+		return nil
+	}
+	if v4 := tcp.IP.To4(); v4 != nil {
+		return v4
+	}
+	return tcp.IP
 }
 
 func (s *Server) upstreamUDPDialer() func(context.Context, string, *Slot) (UDPRelay, error) {

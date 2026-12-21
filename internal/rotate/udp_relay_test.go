@@ -79,7 +79,7 @@ func TestUDPRelayRoundTrip(t *testing.T) {
 		recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 	}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{User: "rot-0", Pass: "p"}, maxDatagram, 2*time.Second, time.Now, dial, nil)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{User: "rot-0", Pass: "p"}, maxDatagram, 2*time.Second, time.Now, dial, nil, udpClient{})
 
 	// Send one datagram from "client" side.
 	frame := encodeSOCKS5UDPDatagram(echoAddr, []byte("ping"))
@@ -116,7 +116,7 @@ func TestUDPRelayReplySourcePreserved(t *testing.T) {
 		},
 	}
 	dial := func(context.Context, string, *Slot) (UDPRelay, error) { return relay, nil }
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil, udpClient{})
 
 	client := mustUDPListener(t)
 	// Tell server where replies should go by first sending from client.
@@ -147,7 +147,7 @@ func TestUDPRelayOneUpstreamPerDestination(t *testing.T) {
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, nil, udpClient{})
 
 	client := mustUDPListener(t)
 	for range 2 {
@@ -173,7 +173,7 @@ func TestUDPRelayDropsOversize(t *testing.T) {
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, 8, 2*time.Second, time.Now, dial, counters)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, 8, 2*time.Second, time.Now, dial, counters, udpClient{})
 
 	client := mustUDPListener(t)
 	_, err := client.WriteToUDP(encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, []byte("123456789")), serverUDP.LocalAddr().(*net.UDPAddr))
@@ -198,7 +198,7 @@ func TestUDPRelayDropsFragments(t *testing.T) {
 			recvFn: func(ctx context.Context) ([]byte, *net.UDPAddr, error) { <-ctx.Done(); return nil, nil, ctx.Err() },
 		}, nil
 	}
-	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters)
+	go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters, udpClient{})
 
 	client := mustUDPListener(t)
 	frame := encodeSOCKS5UDPDatagram(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, []byte("x"))
@@ -223,7 +223,7 @@ func TestUDPAssociationEndsWithControlConn(t *testing.T) {
 	dial := func(ctx context.Context, _ string, _ *Slot) (UDPRelay, error) { return relay, ctx.Err() }
 	done := make(chan struct{})
 	go func() {
-		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters)
+		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 2*time.Second, time.Now, dial, counters, udpClient{})
 		close(done)
 	}()
 	_ = controlClient.Close()
@@ -250,7 +250,7 @@ func TestUDPAssociationIdleTimeout(t *testing.T) {
 	dial := func(ctx context.Context, _ string, _ *Slot) (UDPRelay, error) { return relay, ctx.Err() }
 	done := make(chan struct{})
 	go func() {
-		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 50*time.Millisecond, time.Now, dial, counters)
+		runUDPAssociation(ctx, serverUDP, controlServer, &Slot{}, maxDatagram, 50*time.Millisecond, time.Now, dial, counters, udpClient{})
 		close(done)
 	}()
 	select {

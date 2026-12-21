@@ -126,6 +126,61 @@ func (s *Server) upstreamAddr() string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(InternalHTTPPort))
 }
 
+// mode returns the server's rotation mode: per-hit when no engine is set.
+func (s *Server) mode() Mode {
+	if s == nil || s.engine == nil {
+		return ModePerHit
+	}
+	return s.engine.Mode()
+}
+
+// clientKey returns the normalized peer IP of the connection: the client's
+// identity (design §4.2). ok is false for addresses without an IP.
+func (s *Server) clientKey(conn net.Conn) (ClientKey, bool) {
+	return NormalizeClientAddr(conn.RemoteAddr())
+}
+
+// startHit opens the slot sequence of one hit: the destination cursor in
+// per-hit mode, the client's own exit with failover candidates otherwise.
+// The returned hit must be finished with End.
+//
+//nolint:ireturn // the slot source is an interface by design: *Hit and *ClientHit share it
+func (s *Server) startHit(ctx context.Context, conn net.Conn, key string) slotSource {
+	if s.mode() == ModePerHit {
+		return s.engine.StartHit(key)
+	}
+	clientKey, _ := s.clientKey(conn)
+	return s.engine.StartClientHit(ctx, clientKey)
+}
+
+// refusePerIPWithoutIdentity closes a per-ip session whose peer carries no
+// IP: the connection cannot be identified as a client (call 29). It reports
+// whether the session was refused.
+func (s *Server) refusePerIPWithoutIdentity(conn net.Conn) bool {
+	if s.mode() != ModePerIP {
+		return false
+	}
+	if _, ok := s.clientKey(conn); ok {
+		return false
+	}
+	s.logf("event=rotation_client_unknown stage=session_start")
+	return true
+}
+
+// clientFacingIP returns the IP the client reached the proxy on: the local
+// address of the control connection, IPv4-mapped forms unmapped. It falls
+// back to 127.0.0.1 when the address carries no IP (test fakes).
+func (s *Server) clientFacingIP(conn net.Conn) net.IP {
+	addr, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok || addr.IP == nil {
+		return net.IPv4(127, 0, 0, 1).To4()
+	}
+	if v4 := addr.IP.To4(); v4 != nil {
+		return v4
+	}
+	return addr.IP
+}
+
 // Serve accepts client connections up to maxConns and hands each to a session
 // goroutine. A permit is taken on accept, so the limit is a connection limit,
 // not a request limit.
@@ -209,6 +264,9 @@ func (s *Server) serveSession(
 	defer func() { _ = conn.Close() }()
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
+	if s.refusePerIPWithoutIdentity(conn) {
+		return
+	}
 	conn = newDeadlineConn(conn, newIdleMeter(s.idleTimeoutDuration()))
 	// The session reader is borrowed from the shared 16 KiB free list (Reset
 	// drops any bytes buffered by a previous session) and returned exactly
@@ -465,7 +523,8 @@ func (s *Server) handleRequest(
 		// without a response (design §4.1).
 		return false, false, err
 	}
-	hit := s.engine.StartHit(key)
+	hit := s.startHit(ctx, client, key)
+	defer hit.End()
 	framing, err := requestFraming(head)
 	if err != nil {
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "invalid request framing\n")
@@ -1401,7 +1460,8 @@ func (s *Server) handleConnect(
 		s.writeStatus(client, http.StatusBadRequest, "Bad Request", nil, "malformed CONNECT target\n")
 		return
 	}
-	hit := s.engine.StartHit(key)
+	hit := s.startHit(ctx, client, key)
+	defer hit.End()
 	var (
 		slot       *Slot
 		upstream   net.Conn
@@ -1744,7 +1804,7 @@ func (s *Server) waitForClientBytesOrClose(
 
 func (s *Server) nextTunnelAttempt(
 	ctx context.Context,
-	hit *Hit,
+	hit slotSource,
 	hostport string,
 	attemptsUsed *int,
 ) (*Slot, net.Conn, *bufio.Reader, bool) {
@@ -1790,7 +1850,7 @@ func (s *Server) relayTunnel(
 	upstreamBR *bufio.Reader,
 	slotPtr **Slot,
 	hostport string,
-	hit *Hit,
+	hit slotSource,
 ) {
 	state := &tunnelState{limit: firstFlightBytes}
 	relay := newTunnelRelay(upstream, state, s.engineFirstByteTimeout())
@@ -2010,7 +2070,7 @@ func pumpUpstreamToClient(
 	src *bufio.Reader,
 	dst net.Conn,
 	state *tunnelState,
-	hit *Hit,
+	hit slotSource,
 	slot *Slot,
 	firstByteTimeout time.Duration,
 ) tunnelResult {

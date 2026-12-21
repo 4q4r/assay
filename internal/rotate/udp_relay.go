@@ -24,15 +24,25 @@ type udpRelayEntry struct {
 	relay UDPRelay
 }
 
+// udpClient scopes an association to one client: datagrams are accepted only
+// from peerIP (nil = any source, the shape of the direct-association tests),
+// and every relayed datagram in either direction calls touch (nil = none) to
+// keep the client's record active in the engine (design §4.9, O16).
+type udpClient struct {
+	peerIP net.IP
+	touch  func()
+}
+
 type udpAssociation struct {
-	clientUDP *net.UDPConn
-	control   net.Conn
-	slot      *Slot
-	maxSize   int
-	idle      time.Duration
-	now       func() time.Time
-	dial      udpRelayDialer
-	counters  *counterTotals
+	clientUDP   *net.UDPConn
+	control     net.Conn
+	slot        *Slot
+	clientScope udpClient
+	maxSize     int
+	idle        time.Duration
+	now         func() time.Time
+	dial        udpRelayDialer
+	counters    *counterTotals
 
 	mu         sync.Mutex
 	relays     map[string]*udpRelayEntry
@@ -52,18 +62,20 @@ func runUDPAssociation(
 	now func() time.Time,
 	dial udpRelayDialer,
 	counters *counterTotals,
+	client udpClient,
 ) {
 	a := &udpAssociation{
-		clientUDP: clientUDP,
-		control:   control,
-		slot:      slot,
-		maxSize:   maxSize,
-		idle:      idle,
-		now:       now,
-		dial:      dial,
-		counters:  counters,
-		relays:    map[string]*udpRelayEntry{},
-		lastAct:   now(),
+		clientUDP:   clientUDP,
+		control:     control,
+		slot:        slot,
+		clientScope: client,
+		maxSize:     maxSize,
+		idle:        idle,
+		now:         now,
+		dial:        dial,
+		counters:    counters,
+		relays:      map[string]*udpRelayEntry{},
+		lastAct:     now(),
 	}
 	if counters != nil {
 		counters.FlowsOpen.Add(1)
@@ -141,6 +153,12 @@ func (a *udpAssociation) run(ctx context.Context) { //nolint:gocognit,cyclop // 
 			}
 			return
 		}
+		if !a.accepts(src) {
+			// Not the association's client: dropped and counted before
+			// anything else happens (design §4.9).
+			a.drop()
+			continue
+		}
 		a.noteClient(src)
 		a.touch()
 		payload, dst, frag, ok := decodeSOCKS5UDPDatagram(ctx, buf[:n])
@@ -156,6 +174,17 @@ func (a *udpAssociation) run(ctx context.Context) { //nolint:gocognit,cyclop // 
 			continue
 		}
 	}
+}
+
+// accepts reports whether a datagram from src belongs to the association's
+// client: the source IP must be the control connection's peer IP. A client
+// without a peer IP (nil) accepts any source.
+func (a *udpAssociation) accepts(src *net.UDPAddr) bool {
+	peer := a.clientScope.peerIP
+	if peer == nil {
+		return true
+	}
+	return src != nil && src.IP != nil && src.IP.Equal(peer)
 }
 
 func (a *udpAssociation) noteClient(addr *net.UDPAddr) {
@@ -190,6 +219,12 @@ func (a *udpAssociation) touch() {
 	a.mu.Lock()
 	a.lastAct = a.now()
 	a.mu.Unlock()
+	// Every relayed datagram in either direction counts as client activity
+	// (O16). The hook is read without the lock: it is set once at
+	// construction and never mutated.
+	if a.clientScope.touch != nil {
+		a.clientScope.touch()
+	}
 }
 
 func (a *udpAssociation) relayFor( //nolint:ireturn // interface allows upstream fakes
