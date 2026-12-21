@@ -681,7 +681,7 @@ func TestPerIPReleasedClientHitFailsWithoutTouchingTheSlot(t *testing.T) {
 	e.Update(sel("a", "b", "c"), nil, live("a", "b", "c"))
 
 	hx := hit(t, e, "X") // slot 0 (a)
-	sx := hx.slots[0]
+	sx := hx.records[0].slot
 
 	clock.Advance(time.Minute)
 	start(t, e, "Y") // slot 1 (b)
