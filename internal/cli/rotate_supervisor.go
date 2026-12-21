@@ -208,14 +208,18 @@ func (s *rotationSupervisor) logWriter() io.Writer {
 	return s.logs
 }
 
-// newEngine maps the [rotate] block onto the engine's constructor inputs. The
+// newEngine maps the [rotate] block onto the engine's constructor inputs.
+// Mode and ClientIdle come straight from the validated configuration: mode is
+// required with the listener and client_idle only survives validation in
+// per-ip, where an unset value becomes the engine's DefaultClientIdle. The
 // selector mirrors [rotate.pool] one key at a time: the engine consumes the same
 // predicates the render uses (design §4.8).
 func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, error) {
 	cfg := s.cfg
 	engine, err := rotate.New(rotate.EngineConfig{
 		Slots:          cfg.Rotate.Slots,
-		Mode:           rotate.ModePerHit, // Task 3 replaces this with the configured mode.
+		Mode:           rotate.Mode(cfg.Rotate.Mode),
+		ClientIdle:     cfg.Rotate.ClientIdle.Duration,
 		BalancerPrefix: rotateBalancerPrefix,
 		Selector:       rotateSelector(cfg.Rotate.Pool),
 		SecretFile:     rotate.SlotSecretFile(cfg.DataDir),

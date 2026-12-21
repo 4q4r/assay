@@ -53,7 +53,7 @@ func rotateWriteConfig(t *testing.T, dir, rotateBlock string) string {
 }
 
 func rotateEnabledConfig() string {
-	return "\n[rotate]\nlisten = \"127.0.0.1:18080\"\nslots = 8\n[rotate.pool]\nservice = \"all\"\ncountries = []\n"
+	return "\n[rotate]\nlisten = \"127.0.0.1:18080\"\nmode = \"per-hit\"\nslots = 8\n[rotate.pool]\nservice = \"all\"\ncountries = []\n"
 }
 
 // rotateFakeControl is a one-shot JSON-lines control socket that answers a

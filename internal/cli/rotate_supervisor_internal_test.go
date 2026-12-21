@@ -132,6 +132,7 @@ func rotateTestConfig(t *testing.T) *config.Config {
 		DataDir: dir,
 		Rotate: config.RotateConfig{
 			Listen: "127.0.0.1:0",
+			Mode:   "per-hit",
 			Slots:  2,
 			Pool:   config.RotatePoolConfig{Service: "all"},
 		},
@@ -469,7 +470,7 @@ func TestRotateGuardRemoved(t *testing.T) {
 			HTTPPort:  corePort + 1,
 			Loglevel:  "warning",
 		},
-		Rotate: config.RotateConfig{Listen: "127.0.0.1:0"},
+		Rotate: config.RotateConfig{Listen: "127.0.0.1:0", Mode: "per-hit"},
 	}
 	done := make(chan error, 1)
 	go func() { done <- runWatch(out, cfg, dep) }()
@@ -505,6 +506,7 @@ func TestOwnRenderKnobsPopulatesRotationRender(t *testing.T) {
 		DataDir: dir,
 		Rotate: config.RotateConfig{
 			Listen: "127.0.0.1:18080",
+			Mode:   "per-hit",
 			Slots:  3,
 		},
 	}
