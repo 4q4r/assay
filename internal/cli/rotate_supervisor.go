@@ -263,9 +263,16 @@ func (s *rotationSupervisor) seedInitialPool() {
 	updateRotationAfterSelection(sel, nodes, geoRecs)
 }
 
-// newProxy builds the client-facing server.
+// newProxy builds the client-facing server. The proxy pair flows straight
+// from the validated configuration (design §4.8): validation guarantees both
+// keys are set together and neither is empty, so an empty AuthUser here
+// means the configuration deliberately carries no pair.
 func (s *rotationSupervisor) newProxy(engine *rotate.Engine) *rotate.Server {
-	return rotate.NewServer(engine, rotate.ServerOptions{LogOut: s.logWriter()})
+	return rotate.NewServer(engine, rotate.ServerOptions{
+		LogOut:       s.logWriter(),
+		AuthUser:     s.cfg.Rotate.Username,
+		AuthPassword: s.cfg.Rotate.Password,
+	})
 }
 
 // serverDialForTest exposes the server dial seam for hermetic internal tests.
