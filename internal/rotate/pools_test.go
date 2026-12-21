@@ -13,17 +13,22 @@ import (
 
 // ccNode is one selection row carrying its country: the country filter reads
 // the row (pool.matchesCountry), so no geo records are needed for the pools.
+// clean marks the row clean for the clean service family; QualifiesClean
+// accepts a nil geo record.
 type ccNode struct {
 	tag     string
 	country string
 	rtt     float64
+	clean   bool
 }
 
 // selCC builds an RTT-described selection whose nodes carry countries.
 func selCC(nodes ...ccNode) *model.Selection {
 	out := make([]model.SelectedNode, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, model.SelectedNode{Tag: n.tag, Key: n.tag + "-key", Country: n.country, RTTMs: n.rtt})
+		out = append(out, model.SelectedNode{
+			Tag: n.tag, Key: n.tag + "-key", Country: n.country, RTTMs: n.rtt, IsClean: n.clean,
+		})
 	}
 	return &model.Selection{Nodes: out}
 }
@@ -73,6 +78,96 @@ func TestSelectorKeyDistinguishesPools(t *testing.T) {
 
 	assert.Equal(t, selectorKey(cleanDE), selectorKey(pool.Selector{Service: pool.ServiceClean, Countries: []string{"DE"}}),
 		"the same selector always yields the same key")
+}
+
+// TestRotateKeyFilterScopesCandidates pins the rotation-key pool scope: a
+// client rotated with a DE key lands on a DE node and keeps rotating inside
+// DE while lower-RTT non-DE nodes are free.
+func TestRotateKeyFilterScopesCandidates(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 4)
+
+	start(t, e, "X") // slot 0 (a)
+
+	deKey := deAll()
+	out, err := e.RotateClient(context.Background(), "X", &deKey)
+	require.NoError(t, err)
+	assert.Equal(t, "c", out.Node, "the DE key rotates to the DE candidate, not the lower-RTT free FR node")
+	assert.False(t, out.Shared)
+
+	out, err = e.RotateClient(context.Background(), "X", &deKey)
+	require.NoError(t, err)
+	assert.Equal(t, "a", out.Node, "the rotation stays inside DE while lower-RTT non-DE nodes are free")
+}
+
+// TestPoolCandidateCacheDroppedOnUpdate pins the cache-drop rule: a wave that
+// adds a DE node lets the filtered client's next rotation reach it, which is
+// only possible when the Update dropped the per-selector candidate cache.
+func TestPoolCandidateCacheDroppedOnUpdate(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "d"))
+	require.Len(t, core.Calls(), 3)
+
+	start(t, e, "X") // slot 0 (a)
+
+	// The DE pool holds only X's own node: the rotation fails closed and
+	// leaves the DE pool on the record (design §4.6).
+	deKey := deAll()
+	_, err := e.RotateClient(context.Background(), "X", &deKey)
+	require.ErrorIs(t, err, ErrPoolEmpty)
+
+	// The wave adds the DE node c.
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "c", "d"))
+
+	// The filtered client's next rotation reaches the node the wave added.
+	out, err := e.RotateClient(context.Background(), "X", &deKey)
+	require.NoError(t, err)
+	assert.Equal(t, "c", out.Node, "the rotation reaches the node the wave added")
+}
+
+// TestRotateKeyPoolWithoutNodesFailsClosed pins the fail-closed rule for an
+// empty key pool: the default fixture has no clean node and no country, so the
+// clean/DE,NL pool is empty, the rotation returns ErrPoolEmpty and nothing is
+// taken from the engine's pool. The pool is recorded on the record by the call
+// exactly as a successful one records it (design §4.6: the pool stays with the
+// client).
+func TestRotateKeyPoolWithoutNodesFailsClosed(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP) // default fixture: no clean node, no countries
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	keySel := pool.Selector{Service: "clean", Countries: []string{"DE", "NL"}}
+	_, err := e.RotateClient(context.Background(), "Y", &keySel)
+	require.ErrorIs(t, err, ErrPoolEmpty, "an empty pool fails closed")
+
+	clients := map[string]ClientStatus{}
+	for _, c := range e.LiveClients() {
+		clients[c.Client] = c
+	}
+	assert.Equal(t, "b", clients["Y"].Node, "the failed rotation keeps the client's exit")
+	assert.Equal(t, "clean/DE,NL", clients["Y"].Pool, "the pool is recorded by the failed call too")
+
+	slots := liveSlotsByIndex(e.LiveSlots())
+	assert.Equal(t, "Y", slots[1].Owner, "Y keeps its slot")
+	assert.Equal(t, "b", slots[1].Tag)
 }
 
 // TestPerIPWaveChangeKeepsClientExitAndRepinsInsideItsPool pins the wave
