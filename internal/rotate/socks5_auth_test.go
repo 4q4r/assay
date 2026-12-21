@@ -8,6 +8,7 @@ package rotate
 
 import (
 	"bufio"
+	"encoding/base64"
 	"io"
 	"net"
 	"testing"
@@ -70,11 +71,20 @@ func TestSOCKS5AuthOfferedOnlyWithPair(t *testing.T) {
 	})
 
 	t.Run("a client offering only no-auth gets 0xff and a close", func(t *testing.T) {
-		conn, br := dialAuth(t, f)
+		// A fresh fixture: the sibling subtests above abandon their 0x02
+		// negotiations, and each abandoned negotiation is itself counted as
+		// one auth failure (protocol garbage), which would pollute the shared
+		// counter. The missing-credentials refusal must add nothing to a
+		// counter that observed only it.
+		onlyUp := &fakeUpstream{tcp: true}
+		onlyF := newAuthFixture(t, onlyUp, "proxy-user", "proxy-pass")
+		conn, br := dialAuth(t, onlyF)
 		socksOfferMethods(t, conn, socks5MethodNoAuth)
 		assert.Equal(t, []byte{socks5Version, socks5MethodNoAccept}, readMethodSelection(t, br))
 		_, err := br.ReadByte()
 		require.ErrorIs(t, err, io.EOF, "the connection closes after the refusal")
+		assert.Zero(t, onlyF.engine.Counters().AuthFailures,
+			"a client that never offers credentials is a challenge, not a failure")
 	})
 }
 
@@ -95,11 +105,22 @@ func assertSOCKS5WrongPairRefused(t *testing.T, user, pass string) {
 	require.ErrorIs(t, err, io.EOF, "the connection closes after the failure")
 	assert.Equal(t, uint64(1), f.engine.Counters().AuthFailures,
 		"one refused sub-negotiation counts one auth failure")
+	// Same battery as the HTTP helper: no form of the presented or the
+	// configured pair may reach the log, the wire form included.
+	presentedToken := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	configuredToken := base64.StdEncoding.EncodeToString([]byte("proxy-user:proxy-pass"))
 	logs := f.logs.String()
 	assert.Contains(t, logs, "event=rotation_auth_failed proto=socks5")
 	assert.NotContains(t, logs, user, "the presented username must never be logged")
 	assert.NotContains(t, logs, pass, "the presented password must never be logged")
+	assert.NotContains(t, logs, presentedToken, "the presented base64 token must never be logged")
+	assert.NotContains(t, logs, "Basic "+presentedToken,
+		"the presented wire form must never be logged")
+	assert.NotContains(t, logs, "proxy-user", "the configured username must never be logged")
 	assert.NotContains(t, logs, "proxy-pass", "the configured password must never be logged")
+	assert.NotContains(t, logs, configuredToken, "the configured base64 token must never be logged")
+	assert.NotContains(t, logs, "Basic "+configuredToken,
+		"the configured wire form must never be logged")
 	attempts, _, _ := up.counters()
 	assert.Zero(t, attempts, "refused credentials never dial upstream")
 }

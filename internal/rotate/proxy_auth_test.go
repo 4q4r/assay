@@ -123,6 +123,8 @@ func TestProxyAuthRequiredBeforeAnyDial(t *testing.T) {
 		sendGet(t, conn, "http://example.com/hello", "example.com")
 		requireChallenge(t, br)
 		readClosedAfterResponse(t, conn, br)
+		assert.Zero(t, f.engine.Counters().AuthFailures,
+			"a challenge without credentials is never counted as a failure")
 		attempts, _, _ := up.counters()
 		assert.Zero(t, attempts, "no upstream dial may run before the pair is presented")
 	})
@@ -137,6 +139,8 @@ func TestProxyAuthRequiredBeforeAnyDial(t *testing.T) {
 		require.NoError(t, err)
 		requireChallenge(t, br)
 		readClosedAfterResponse(t, conn, br)
+		assert.Zero(t, f.engine.Counters().AuthFailures,
+			"a challenge without credentials is never counted as a failure")
 		attempts, connects, _ := up.counters()
 		assert.Zero(t, attempts, "no upstream dial may run before the pair is presented")
 		assert.Zero(t, connects, "CONNECT must not tunnel before the pair is presented")
@@ -187,11 +191,25 @@ func assertWrongPairRefused(t *testing.T, user, pass string) {
 	readClosedAfterResponse(t, conn, br)
 	assert.Equal(t, uint64(1), f.engine.Counters().AuthFailures,
 		"one refused request with wrong credentials counts one auth failure")
+	// The log must never carry the credentials in any form: the decoded
+	// values of the presented and the configured pair (an access log must not
+	// reveal the real secret either), their standard-base64 tokens, and the
+	// wire form "Basic <token>" — a debug line printing the presented
+	// Proxy-Authorization value would otherwise pass every decoded check.
+	presentedToken := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	configuredToken := base64.StdEncoding.EncodeToString([]byte("proxy-user:proxy-pass"))
 	logs := f.logs.String()
 	assert.Contains(t, logs, "event=rotation_auth_failed proto=http")
 	assert.NotContains(t, logs, user, "the presented username must never be logged")
 	assert.NotContains(t, logs, pass, "the presented password must never be logged")
+	assert.NotContains(t, logs, presentedToken, "the presented base64 token must never be logged")
+	assert.NotContains(t, logs, "Basic "+presentedToken,
+		"the presented wire form must never be logged")
+	assert.NotContains(t, logs, "proxy-user", "the configured username must never be logged")
 	assert.NotContains(t, logs, "proxy-pass", "the configured password must never be logged")
+	assert.NotContains(t, logs, configuredToken, "the configured base64 token must never be logged")
+	assert.NotContains(t, logs, "Basic "+configuredToken,
+		"the configured wire form must never be logged")
 	attempts, _, _ := up.counters()
 	assert.Zero(t, attempts, "refused credentials never dial upstream")
 }
