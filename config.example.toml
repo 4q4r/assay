@@ -445,9 +445,11 @@ enabled = true
 #    that runs INSIDE `assay watch`. Disabled is the shipped default: a
 #    commented (or empty) listen address means no listener, no control
 #    socket, no engine — every other stage stays byte-identical to a build
-#    without rotation. A client that connects gets one exit and keeps it;
-#    the exit changes only on the client's own GET /rotate?key=... request
-#    or when the exit dies (mode-dependent — see README "Rotation proxy").
+#    without rotation. The mode decides how exits are handed out:
+#    common — one shared exit for every client; per-ip — every client
+#    address keeps its own exit; in both, the exit changes only on the
+#    client's own GET /rotate?key=... request or when the exit dies;
+#    per-hit — every hit takes the next exit. See README "Rotation proxy".
 #    The same listener sniffs SOCKS5 (0x05) and HTTP/CONNECT; SOCKS5 supports
 #    CONNECT and UDP ASSOCIATE (one upstream UDP ASSOCIATE per association,
 #    datagrams > 8192 bytes or fragmented datagrams dropped). With a
