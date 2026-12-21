@@ -160,6 +160,11 @@ type Engine struct {
 	clients map[ClientKey]*owner // per-ip client records
 	shared  *owner               // common-mode shared record
 
+	// pools carries the per-owner pool machinery: the retained wave inputs,
+	// the per-selector candidate cache and the previous per-pool tag lists
+	// behind Reconcile's short-circuit. Guarded by mu.
+	pools poolState
+
 	repinCh   chan repinRequest
 	hookMu    sync.RWMutex
 	repinHook func(slotIndex int)
@@ -283,7 +288,7 @@ func (e *Engine) callRepinHook(index int) {
 // Update rebuilds the ring from a selection and live core tags.
 func (e *Engine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string) {
 	candidates := pool.Match(sel, geo, e.cfg.Selector)
-	e.publish(intersectByTag(candidates, liveTags), false)
+	e.publish(intersectByTag(candidates, liveTags), false, sel, geo, liveTags)
 }
 
 // Reconcile intersects the current ring with live outbound tags.
@@ -295,19 +300,41 @@ func (e *Engine) Reconcile(liveTags []string) {
 	if snapshot == nil {
 		return
 	}
-	e.publish(intersectByTag(snapshot.Candidates, liveTags), true)
+	e.publish(intersectByTag(snapshot.Candidates, liveTags), true, nil, nil, liveTags)
 }
 
-func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
+// publish applies one wave's candidate list to the ring. The wave's inputs
+// (selection rows, geo map, live tags) are retained as private copies under
+// the engine mutex and the per-selector candidate cache is dropped with them:
+// both happen on every Update and Reconcile, inside the publication that
+// applies the wave. A nil selection keeps the rows of the last Update
+// (Reconcile carries none).
+func (e *Engine) publish(
+	candidates []pool.Candidate,
+	reconcileOnly bool,
+	sel *model.Selection,
+	geo map[string]*model.GeoRecord,
+	liveTags []string,
+) {
 	e.moveMu.Lock()
 	defer e.moveMu.Unlock()
 
 	e.mu.Lock()
+	e.pools.retainLocked(sel, geo, liveTags)
 	previous := e.snapshot.Load()
-	if reconcileOnly && previous != nil && sameCandidateTags(previous.Candidates, candidates) {
+	if reconcileOnly && previous != nil && sameCandidateTags(previous.Candidates, candidates) &&
+		e.poolTagsUnchangedLocked() {
 		e.mu.Unlock()
 		return
 	}
+
+	e.generation++
+	e.pinnedGen = 0
+	// The snapshot is stored before the keep loop: the per-slot judging below
+	// reads the current wave's engine list through candidatesLocked, and the
+	// whole section is under the engine mutex, so no reader sees the
+	// intermediate state.
+	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
 
 	used := make(map[string]struct{}, len(candidates))
 	kept := make([]slotRuntime, len(e.slots))
@@ -315,8 +342,12 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 		if slot.node.key == "" {
 			continue
 		}
-		if idx := candidateIndex(candidates, slot.node.key); idx >= 0 {
-			slot.node = candidateNode(candidates[idx])
+		// Every slot is judged against the candidate list of its own pool:
+		// the owner's pool for an owned slot, the engine's pool for a free
+		// slot (design §4.6).
+		poolCands := e.candidatesLocked(e.slotPoolLocked(i))
+		if idx := candidateIndex(poolCands, slot.node.key); idx >= 0 {
+			slot.node = candidateNode(poolCands[idx])
 			// Evicted and still waiting for a node no slot uses (design
 			// §4.4): a candidate set that adds no node is no cure. The slot
 			// stays unpinned on its old binding and is skipped by rotation;
@@ -327,6 +358,19 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 				slot.pinned = true
 				slot.pendingRepin = false
 			}
+			kept[i] = slot
+			used[slot.node.key] = struct{}{}
+			continue
+		}
+		if e.ownedByRecordLocked(i) {
+			// An owned slot whose node left its own pool keeps the node with
+			// the eviction marker (design §4.6): it is re-pinned inside its
+			// owner's pool by the worker, never inside the engine's pool.
+			// Its node stays in the used set, so no free slot picks it up
+			// meanwhile (call 32).
+			slot.pinned = false
+			slot.needsRepin = true
+			slot.pendingRepin = true
 			kept[i] = slot
 			used[slot.node.key] = struct{}{}
 			continue
@@ -345,9 +389,7 @@ func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
 		used[cand.Key] = struct{}{}
 	}
 	e.slots = kept
-	e.generation++
-	e.pinnedGen = 0
-	e.snapshot.Store(&Snapshot{Generation: e.generation, Candidates: candidates})
+	e.refreshPoolTagsLocked()
 	e.mu.Unlock()
 
 	e.applyPins(context.Background())
@@ -509,7 +551,6 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
-//nolint:cyclop // linear eviction reassignment branch
 func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	e.moveMu.Lock()
 	defer e.moveMu.Unlock()
@@ -534,18 +575,17 @@ func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	if slot.pendingRepin {
 		// Eviction (design §4.4): re-pin to a node no slot uses yet. The
 		// slot's own old node counts as used, so this path never re-applies
-		// the dead tag.
+		// the dead tag. The candidate list is the pool of the slot's owner,
+		// or the engine's pool for a free slot (design §4.6): an owned
+		// evicted slot is re-pinned inside its own pool, never inside the
+		// engine's pool.
 		used := make(map[string]struct{}, len(e.slots))
 		for _, other := range e.slots {
 			if other.node.key != "" {
 				used[other.node.key] = struct{}{}
 			}
 		}
-		var candidates []pool.Candidate
-		if snapshot := e.snapshot.Load(); snapshot != nil {
-			candidates = snapshot.Candidates
-		}
-		candidate, ok := nextUnusedCandidate(candidates, used)
+		candidate, ok := nextUnusedCandidate(e.candidatesLocked(e.slotPoolLocked(req.index)), used)
 		if !ok {
 			// No unused node exists: leave the slot unpinned and skipped by
 			// rotation until a later Update/Reconcile brings one. The

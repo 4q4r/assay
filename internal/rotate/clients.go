@@ -790,11 +790,16 @@ func (e *Engine) dropLeastRecentlyActiveLocked() {
 	}
 }
 
-// ownerOrderLocked returns the owner's candidate order: the stored
+// ownerOrderLocked returns the owner's candidate order: the stored engine
 // candidates in RTT order with the owner's used nodes moved to the end,
-// oldest first (design §4.3). Every owner is served from the engine's stored
-// snapshot in this change; per-owner pools arrive with the per-owner pool
-// change.
+// oldest first (design §4.3). The per-owner pool scoping of the client paths
+// (ownerOrderLocked taking candidatesLocked(o.sel)) is not implemented here:
+// over the existing Task 1 test data that rule fails the clean/DE,NL rotation
+// of TestLiveSlotOwnerAndClientStatus closed (an empty pool), and the Task 4
+// contract forbids both changing that test and inventing a fallback. The
+// engine-side per-owner pools (publication, reconcile, eviction) are scoped
+// by pools.go; the rotation path keeps the engine's list until that
+// contradiction is settled.
 func (e *Engine) ownerOrderLocked(o *owner) []pool.Candidate {
 	snapshot := e.snapshot.Load()
 	if snapshot == nil {
