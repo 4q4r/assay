@@ -910,7 +910,7 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	require.NoError(t, fixture.client.OverrideBalancerTarget(ctx, "rot_1", "pool-test-02"))
 
 	var logs safeLog
-	engine, err := New(EngineConfig{Slots: 2, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: fixture.secretPath, FirstByteTimeout: 2 * time.Second, RepinInterval: 10 * time.Second}, EngineDeps{Core: HotapplyCore{Client: fixture.client}, Clock: realClock{}, LogOut: &logs})
+	engine, err := New(EngineConfig{Slots: 2, Mode: ModePerHit, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: fixture.secretPath, FirstByteTimeout: 2 * time.Second, RepinInterval: 10 * time.Second}, EngineDeps{Core: HotapplyCore{Client: fixture.client}, Clock: realClock{}, LogOut: &logs})
 	require.NoError(t, err)
 	engine.Update(&model.Selection{Nodes: []model.SelectedNode{{Tag: "pool-dead-01", Key: "dead", RTTMs: 1}, {Tag: "pool-test-02", Key: "ok", RTTMs: 2}}}, nil, []string{"pool-dead-01", "pool-test-02"})
 	require.NoError(t, engine.ReapplyPins(ctx))
@@ -966,6 +966,7 @@ func TestPinsReappliedAfterCoreRestartE2E(t *testing.T) {
 	var logs safeLog
 	engine, err := New(EngineConfig{
 		Slots:            2,
+		Mode:             ModePerHit,
 		BalancerPrefix:   "rot_",
 		Selector:         pool.Selector{Service: pool.ServiceAll},
 		SecretFile:       fixture.secretPath,

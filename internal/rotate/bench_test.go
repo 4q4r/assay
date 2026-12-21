@@ -92,6 +92,7 @@ func benchEngine(b *testing.B, slots int) (*Engine, *fakeCore) {
 	secret := filepath.Join(b.TempDir(), "slot-secret")
 	engine, err := New(EngineConfig{
 		Slots:            slots,
+		Mode:             ModePerHit,
 		BalancerPrefix:   "rot_",
 		Selector:         pool.Selector{Service: pool.ServiceAll},
 		SecretFile:       secret,

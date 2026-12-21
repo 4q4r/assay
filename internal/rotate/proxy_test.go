@@ -809,6 +809,7 @@ func TestConnectHeadOnWireMatchesSlotBytes(t *testing.T) {
 	core := &fakeCore{}
 	engine, err := New(EngineConfig{
 		Slots:          1,
+		Mode:           ModePerHit,
 		BalancerPrefix: "rot_",
 		SecretFile:     secretPath,
 	}, EngineDeps{Core: core})
@@ -1738,7 +1739,7 @@ func TestFirstFlightBlackholeHitsFirstByteDeadline(t *testing.T) {
 	}}
 	// Use a very short first-byte timeout via engine config.
 	core := &fakeCore{}
-	engine, err := New(EngineConfig{Slots: 2, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", FirstByteTimeout: 50 * time.Millisecond, RepinInterval: 10 * time.Second}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
+	engine, err := New(EngineConfig{Slots: 2, Mode: ModePerHit, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", FirstByteTimeout: 50 * time.Millisecond, RepinInterval: 10 * time.Second}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
 	require.NoError(t, err)
 	engine.Update(&model.Selection{Nodes: testNodes(2)}, nil, []string{"pool-test-01", "pool-test-02"})
 	require.NoError(t, engine.ReapplyPins(context.Background()))
