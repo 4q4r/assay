@@ -88,7 +88,7 @@ func BenchmarkUDPRelay(b *testing.B) {
 			ctx, cancel := context.WithCancel(context.Background())
 			b.Cleanup(cancel)
 			go runUDPAssociation(ctx, serverUDP, controlServer, &Slot{User: "rot-0", Pass: "p"},
-				maxDatagram, 30*time.Second, time.Now, dial, nil)
+				maxDatagram, 30*time.Second, time.Now, dial, nil, udpClient{})
 
 			dst := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 443}
 			payload := make([]byte, size)

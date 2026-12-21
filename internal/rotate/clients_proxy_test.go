@@ -1,0 +1,270 @@
+package rotate
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The client-mode hit-path tests (plan Task 2): every test drives the real
+// mixed listener with per-client source addresses, the per-ip engine of the
+// harness, and reads the slot each hit used out of the upstream's recorded
+// Proxy-Authorization (rot-<i>).
+
+func TestPerIPStickyAcrossReconnects(t *testing.T) {
+	h := newClientHarness(t, ModePerIP, 4, &fakeUpstream{tcp: true})
+
+	conn, br := h.dial(t, 2)
+	sendGet(t, conn, "http://sticky.example/", "sticky.example")
+	_, status, body := readResponse(t, br)
+	require.Equal(t, 200, status)
+	assert.Equal(t, "ok", string(body))
+	_ = conn.Close()
+
+	// A reconnect from the same address within client_idle keeps the exit.
+	conn2, br2 := h.dial(t, 2)
+	sendGet(t, conn2, "http://sticky.example/", "sticky.example")
+	_, status2, body2 := readResponse(t, br2)
+	require.Equal(t, 200, status2)
+	assert.Equal(t, "ok", string(body2))
+
+	assert.Equal(t, []string{"rot-0", "rot-0"}, upstreamUsers(t, h.up),
+		"both connections of one client use its own exit")
+	assert.Equal(t, "127.0.0.2", h.engine.LiveSlots()[0].Owner)
+}
+
+func TestPerIPTwoClientsDifferentExitsThroughTheListener(t *testing.T) {
+	h := newClientHarness(t, ModePerIP, 4, &fakeUpstream{tcp: true})
+
+	connA, brA := h.dial(t, 2)
+	sendGet(t, connA, "http://a.example/", "a.example")
+	_, statusA, _ := readResponse(t, brA)
+	require.Equal(t, 200, statusA)
+
+	connB, brB := h.dial(t, 3)
+	sendGet(t, connB, "http://b.example/", "b.example")
+	_, statusB, _ := readResponse(t, brB)
+	require.Equal(t, 200, statusB)
+
+	assert.Equal(t, []string{"rot-0", "rot-1"}, upstreamUsers(t, h.up),
+		"two client addresses get two different exits while the pool has unused nodes")
+	slots := h.engine.LiveSlots()
+	assert.Equal(t, "127.0.0.2", slots[0].Owner)
+	assert.Equal(t, "127.0.0.3", slots[1].Owner)
+}
+
+func TestPerIPConnectAndSOCKS5UseTheClientExit(t *testing.T) {
+	up := &fakeUpstream{tcp: true, tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	h := newClientHarness(t, ModePerIP, 4, up)
+
+	// CONNECT from 127.0.0.2 opens on the client's exit.
+	conn, br := h.dial(t, 2)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, 200, status)
+	_, err = io.WriteString(conn, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(br, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo))
+	_ = conn.Close()
+
+	// SOCKS5 CONNECT from the same address uses the same exit.
+	sconn, sbr := h.dial(t, 2)
+	socksHandshake(t, sconn, sbr)
+	_, err = sconn.Write(socksConnectRequest("socks.example", 443))
+	require.NoError(t, err)
+	reply := make([]byte, 10)
+	_, err = io.ReadFull(sbr, reply)
+	require.NoError(t, err)
+	require.EqualValues(t, socks5ReplyOK, reply[1])
+	_, err = sconn.Write([]byte("s5pi"))
+	require.NoError(t, err)
+	echo2 := make([]byte, 4)
+	_, err = io.ReadFull(sbr, echo2)
+	require.NoError(t, err)
+	assert.Equal(t, "s5pi", string(echo2))
+
+	assert.Equal(t, []string{"rot-0", "rot-0"}, upstreamUsers(t, h.up),
+		"CONNECT and SOCKS5 CONNECT of one client use its slot")
+	assert.Equal(t, "127.0.0.2", h.engine.LiveSlots()[0].Owner)
+}
+
+func TestPerIPDeadExitFailoverRetriesOnTheCandidate(t *testing.T) {
+	// Attempt 0 (the client's own exit) closes before the first response
+	// byte; attempt 1 (the candidate) answers.
+	fu := newFailoverUpstream(map[int]bool{0: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, fu.dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	sendGet(t, conn, "http://dead.example/", "dead.example")
+	_, status, body := readResponse(t, br)
+	require.Equal(t, 200, status)
+	assert.Equal(t, "ok", string(body))
+	_ = conn.Close()
+
+	assert.Equal(t, []string{"rot-0", "rot-1"}, fu.Users(),
+		"the zero-byte close retries on the client's candidate")
+
+	// The candidate that delivered became the client's exit: the next
+	// request leaves through it without another failover.
+	conn2, br2 := h.dial(t, 2)
+	sendGet(t, conn2, "http://dead.example/", "dead.example")
+	_, status2, _ := readResponse(t, br2)
+	require.Equal(t, 200, status2)
+
+	assert.Equal(t, []string{"rot-0", "rot-1", "rot-1"}, fu.Users())
+	slots := h.engine.LiveSlots()
+	assert.Equal(t, "127.0.0.2", slots[1].Owner, "the promoted candidate is the client's exit")
+}
+
+func TestPerIPRotateDuringInFlightTunnel(t *testing.T) {
+	up := &fakeUpstream{tcp: true, tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		_, _ = io.Copy(conn, br)
+	}}
+	h := newClientHarness(t, ModePerIP, 4, up)
+
+	// An open CONNECT tunnel on the client's exit.
+	conn, br := h.dial(t, 2)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT inflight.example:443 HTTP/1.1\r\nHost: inflight.example:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, 200, status)
+
+	// The client rotates while the tunnel is in flight.
+	outcome, err := h.engine.RotateClient(t.Context(), "127.0.0.2", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "b", outcome.Node)
+
+	// The tunnel keeps its upstream: it still relays bytes on the original
+	// exit, and no new upstream dial ran for it.
+	_, err = io.WriteString(conn, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(br, echo)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(echo))
+	assert.Equal(t, []string{"rot-0"}, upstreamUsers(t, up))
+
+	// The client's record moved to the spare; the vacated slot is free.
+	slots := h.engine.LiveSlots()
+	assert.Equal(t, "127.0.0.2", slots[1].Owner)
+	assert.Empty(t, slots[0].Owner)
+	assert.Equal(t, []string{"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d"}, h.core.Calls(),
+		"the rotation pins nothing when a free slot already holds the node")
+
+	_ = conn.Close()
+
+	// The client's next hit leaves through the new exit (a CONNECT: the
+	// harness upstream's tunnel double answers tunnels, not plain GETs).
+	conn2, br2 := h.dial(t, 2)
+	_ = conn2.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(conn2, "CONNECT next.example:443 HTTP/1.1\r\nHost: next.example:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status2 := readResponseHeadOnly(t, br2)
+	require.Equal(t, 200, status2)
+	_, err = io.WriteString(conn2, "pong")
+	require.NoError(t, err)
+	echo2 := make([]byte, 4)
+	_, err = io.ReadFull(br2, echo2)
+	require.NoError(t, err)
+	assert.Equal(t, "pong", string(echo2))
+	assert.Equal(t, []string{"rot-0", "rot-1"}, upstreamUsers(t, up))
+}
+
+func TestPerIPFailoverClientGoneRestoresSpare(t *testing.T) {
+	// Engine state as in Task 1's restore test: four slots pinned over six
+	// nodes a..f, X owning d on slot 3, Y on slot 1, so the free slots hold
+	// only a (0) and c (2). Attempts: the client's exit d dies, the
+	// candidate e re-pins slot 0 and dies, the third attempt's dial blocks
+	// and the client closes its side.
+	fu := newFailoverUpstream(map[int]bool{0: true, 1: true}, map[int]bool{2: true})
+	h := newClientHarnessOn(t, ModePerIP, 4, 6, fu.dial, "127.0.0.1")
+
+	_, err := h.engine.RotateClient(t.Context(), "127.0.0.2", nil) // first exit: slot 0 (a)
+	require.NoError(t, err)
+	_, err = h.engine.RotateClient(t.Context(), "127.0.0.3", nil) // Y: slot 1 (b)
+	require.NoError(t, err)
+	_, err = h.engine.RotateClient(t.Context(), "127.0.0.2", nil) // X: a -> c (slot 2)
+	require.NoError(t, err)
+	_, err = h.engine.RotateClient(t.Context(), "127.0.0.2", nil) // X: c -> d (slot 3)
+	require.NoError(t, err)
+	require.Equal(t, []string{"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d"}, h.core.Calls())
+
+	conn, _ := h.dial(t, 2)
+	sendGet(t, conn, "http://gone.example/", "gone.example")
+	fu.waitStarted(t, 3) // the third attempt's dial has begun and blocks
+	_ = conn.Close()     // the client goes away mid-failover
+	fu.releaseBlocking()
+
+	// Once the handler returns, every borrowed spare is pinned back.
+	require.Eventually(t, func() bool { return len(h.core.Calls()) == 8 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{
+		"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d",
+		"rot_0->e", "rot_2->f", "rot_0->a", "rot_2->c",
+	}, h.core.Calls(),
+		"the failover borrows the free slots and the client-gone End restores both")
+	assert.Equal(t, []string{"rot-3", "rot-0", "rot-2"}, fu.Users())
+
+	slots := h.engine.LiveSlots()
+	assert.True(t, slots[0].Pinned, "the borrowed spare is pinned back")
+	assert.Equal(t, "a", slots[0].Tag, "the spare never stays on the failed candidate")
+	assert.True(t, slots[2].Pinned)
+	assert.Equal(t, "c", slots[2].Tag)
+	assert.Equal(t, "127.0.0.3", slots[1].Owner, "the other client is untouched")
+	assert.Equal(t, "127.0.0.2", slots[3].Owner, "the client record survives its connection")
+}
+
+func TestPerIPSessionWithoutAddressRefused(t *testing.T) {
+	h := newClientHarness(t, ModePerIP, 4, &fakeUpstream{tcp: true})
+
+	serverSide, clientSide := net.Pipe()
+	done := startProxyHandler(h.server, serverSide)
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+		joinProxyHandler(t, done)
+	})
+
+	// A session whose peer carries no IP cannot be identified as a client:
+	// it closes before anything is read, without an answer.
+	readClosedWithNothingWritten(t, clientSide)
+
+	attempts, _, _ := h.up.counters()
+	assert.Zero(t, attempts, "no upstream dial may run for a session without an address")
+	assert.Contains(t, h.logs.String(), "rotation_client_unknown",
+		"the refused session is logged")
+}
+
+func TestCommonSharedExitThroughTheListener(t *testing.T) {
+	h := newClientHarness(t, ModeCommon, 4, &fakeUpstream{tcp: true})
+
+	connA, brA := h.dial(t, 2)
+	sendGet(t, connA, "http://a.example/", "a.example")
+	_, statusA, _ := readResponse(t, brA)
+	require.Equal(t, 200, statusA)
+
+	connB, brB := h.dial(t, 3)
+	sendGet(t, connB, "http://b.example/", "b.example")
+	_, statusB, _ := readResponse(t, brB)
+	require.Equal(t, 200, statusB)
+
+	assert.Equal(t, []string{"rot-0", "rot-0"}, upstreamUsers(t, h.up),
+		"every client uses the one shared exit in common mode")
+	slots := h.engine.LiveSlots()
+	assert.Equal(t, "shared", slots[0].Owner)
+	assert.Empty(t, slots[1].Owner)
+	assert.Empty(t, slots[2].Owner)
+	assert.Empty(t, slots[3].Owner)
+}
