@@ -149,13 +149,15 @@ func rotateStatusReply() string {
 
 // rotatePerIPStatusReply is a per-ip control object: three slots covering the
 // owner column values (client address, shared, free) and two client records,
-// one active and one never active.
+// one active and one never active. Slot 3 carries the zero last_failure a
+// fresh slot marshals.
 func rotatePerIPStatusReply() string {
 	return `{"readiness":"ready","listener":"127.0.0.1:8080","mode":"per-ip","started_at":"2026-01-02T03:04:05Z",` +
 		`"slots":[` +
 		`{"index":0,"tag":"de-01","country":"DE","city":"Berlin","pinned":true,"owner":"192.168.1.5","hits":3,"failures":1,"repins":1,"last_failure":"2026-01-02T03:04:05Z"},` +
 		`{"index":1,"tag":"nl-01","country":"NL","city":"Amsterdam","pinned":true,"owner":"shared","hits":1,"failures":0,"repins":0,"last_failure":""},` +
-		`{"index":2,"tag":"fr-01","country":"FR","city":"Paris","pinned":false,"hits":0,"failures":0,"repins":0,"last_failure":""}],` +
+		`{"index":2,"tag":"fr-01","country":"FR","city":"Paris","pinned":false,"hits":0,"failures":0,"repins":0,"last_failure":""},` +
+		`{"index":3,"tag":"es-01","country":"ES","city":"Madrid","pinned":false,"hits":0,"failures":0,"repins":0,"last_failure":"0001-01-01T00:00:00Z"}],` +
 		`"clients":[` +
 		`{"client":"192.168.1.5","node":"de-01","country":"DE","city":"Berlin","pool":"all/DE","hits":7,"failures":2,"rotations":1,"last_active":"2026-01-02T03:04:06Z"},` +
 		`{"client":"192.168.1.9","node":"de-01","country":"DE","city":"Berlin","pool":"all","hits":1,"failures":0,"rotations":0,"last_active":"0001-01-01T00:00:00Z"}],` +
@@ -263,6 +265,9 @@ func TestStatusLiveShapeModes(t *testing.T) {
 	assert.Contains(t, out, "slot 0  node=de-01  country=DE  city=Berlin  owner=192.168.1.5  pinned=true  hits=3  failures=1  repins=1  last_failure=2026-01-02T03:04:05Z")
 	assert.Contains(t, out, "slot 1  node=nl-01  country=NL  city=Amsterdam  owner=shared  pinned=true  hits=1  failures=0  repins=0  last_failure=-")
 	assert.Contains(t, out, "slot 2  node=fr-01  country=FR  city=Paris  owner=-  pinned=false  hits=0  failures=0  repins=0  last_failure=-")
+	// A slot that never failed carries the zero time in the object and
+	// prints like an empty last_failure: a dash.
+	assert.Contains(t, out, "slot 3  node=es-01  country=ES  city=Madrid  owner=-  pinned=false  hits=0  failures=0  repins=0  last_failure=-")
 	assert.Contains(t, out, "client 192.168.1.5  node=de-01  country=DE  city=Berlin  pool=all/DE  hits=7  failures=2  rotations=1  last_active=2026-01-02T03:04:06Z")
 	assert.Contains(t, out, "client 192.168.1.9  node=de-01  country=DE  city=Berlin  pool=all  hits=1  failures=0  rotations=0  last_active=-")
 	assert.Contains(t, out, "counters: hits=4 retries=1 hits_failed=0 pins_applied=1 pin_failures=0 pool_empty=0 udp_associations=0 auth_failures=2\n")

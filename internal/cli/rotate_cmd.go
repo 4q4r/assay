@@ -250,7 +250,7 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	_, _ = fmt.Fprintln(w, ui.Chip("listener:", status.Listener, color))
 	for _, slot := range status.Slots {
 		lastFailure := slot.LastFailure
-		if lastFailure == "" {
+		if lastFailure == "" || lastFailure == rotateZeroTimeJSON {
 			lastFailure = "-"
 		}
 		owner := slot.Owner
