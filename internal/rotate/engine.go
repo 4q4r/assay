@@ -160,6 +160,14 @@ type Engine struct {
 	clients map[ClientKey]*owner // per-ip client records
 	shared  *owner               // common-mode shared record
 
+	// ownerOrderLocked's reused buffers: the candidate order is rebuilt on
+	// every call without allocation. Guarded by e.mu (every caller holds
+	// it); the returned order is consumed before the next call and never
+	// stored.
+	orderScratch   []pool.Candidate
+	orderSkip      []bool
+	orderPositions []int
+
 	// pools carries the per-owner pool machinery: the retained wave inputs,
 	// the per-selector candidate cache and the previous per-pool tag lists
 	// behind Reconcile's short-circuit. Guarded by mu.

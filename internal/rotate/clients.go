@@ -812,31 +812,48 @@ func (e *Engine) dropLeastRecentlyActiveLocked() {
 // oldest first (design §4.3, §4.6). A pool with no node in the current
 // selection is an empty pool: the owner's assignment, rotation and failover
 // fail closed, with no fallback to the engine's pool. The caller holds e.mu.
+//
+// The returned slice is the engine's scratch buffer, valid until the next
+// ownerOrderLocked call: every caller consumes the order while holding e.mu
+// and never stores it (the order is recomputed on demand instead). The used
+// positions are marked once and reused by both passes: no per-call map (the
+// rotation profile names the map's hashing as the top cost of the move path)
+// and no per-used-key rescan in the append pass.
 func (e *Engine) ownerOrderLocked(o *owner) []pool.Candidate {
-	return ownerOrder(e.candidatesLocked(o.sel), o.used)
-}
-
-// ownerOrder moves the used node keys to the end of the candidate list in
-// used order (oldest first); candidates still in the list keep RTT order.
-func ownerOrder(cands []pool.Candidate, used []string) []pool.Candidate {
+	cands := e.candidatesLocked(o.sel)
+	used := o.used
 	if len(used) == 0 {
 		return cands
 	}
-	usedSet := make(map[string]struct{}, len(used))
-	for _, k := range used {
-		usedSet[k] = struct{}{}
+	if cap(e.orderSkip) < len(cands) {
+		e.orderSkip = make([]bool, len(cands))
 	}
-	out := make([]pool.Candidate, 0, len(cands))
-	for _, c := range cands {
-		if _, ok := usedSet[c.Key]; !ok {
+	skip := e.orderSkip[:len(cands)]
+	for i := range skip {
+		skip[i] = false
+	}
+	if cap(e.orderPositions) < len(used) {
+		e.orderPositions = make([]int, len(used))
+	}
+	positions := e.orderPositions[:len(used)]
+	for j, k := range used {
+		i := candidateIndex(cands, k)
+		positions[j] = i
+		if i >= 0 {
+			skip[i] = true
+		}
+	}
+	if cap(e.orderScratch) < len(cands) {
+		e.orderScratch = make([]pool.Candidate, 0, len(cands))
+	}
+	out := e.orderScratch[:0]
+	for i, c := range cands {
+		if !skip[i] {
 			out = append(out, c)
 		}
 	}
-	for _, k := range used {
-		if _, ok := usedSet[k]; !ok {
-			continue
-		}
-		if i := candidateIndex(cands, k); i >= 0 {
+	for _, i := range positions {
+		if i >= 0 {
 			out = append(out, cands[i])
 		}
 	}
