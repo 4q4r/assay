@@ -418,6 +418,41 @@ func TestRotatePerHitMode409(t *testing.T) {
 	readClosedAfterEndpointResponse(t, conn, br)
 }
 
+// TestRotateKeyBeforeMode pins the answer order of /rotate (final review A
+// F-4): with keys configured, a missing or wrong key answers 403 before the
+// mode check — only a valid key reaches the per-hit 409.
+func TestRotateKeyBeforeMode(t *testing.T) {
+	h := newEndpointHarness(t, endpointOptions{
+		mode: ModePerHit,
+		keys: []RotateKey{{Key: "secret-1"}},
+	})
+
+	conn, br := dialFrom(t, h.addr)
+	sendGet(t, conn, "/rotate", h.addr)
+	_, status, payload := readJSONResponse(t, br)
+	require.Equal(t, http.StatusForbidden, status, "a missing key is refused before the mode check")
+	requireJSONError(t, payload, "forbidden")
+	readClosedAfterEndpointResponse(t, conn, br)
+
+	conn2, br2 := dialFrom(t, h.addr)
+	sendGet(t, conn2, "/rotate?key=wrong", h.addr)
+	_, status2, payload2 := readJSONResponse(t, br2)
+	require.Equal(t, http.StatusForbidden, status2, "a wrong key is refused before the mode check")
+	requireJSONError(t, payload2, "forbidden")
+	readClosedAfterEndpointResponse(t, conn2, br2)
+
+	conn3, br3 := dialFrom(t, h.addr)
+	sendGet(t, conn3, "/rotate?key=secret-1", h.addr)
+	_, status3, payload3 := readJSONResponse(t, br3)
+	require.Equal(t, http.StatusConflict, status3, "only the right key reaches the per-hit refusal")
+	requireJSONError(t, payload3, "per-hit mode rotates on every hit")
+	readClosedAfterEndpointResponse(t, conn3, br3)
+
+	assert.EqualValues(t, 2, h.engine.Counters().AuthFailures,
+		"each refused key attempt counts exactly one auth failure")
+	assert.Empty(t, h.engine.LiveClients(), "no refused request reached the engine")
+}
+
 // TestRotatePoolEmpty503 pins the empty-pool refusal (design §4.7): an empty
 // pool fails closed with 503 pool empty and Retry-After.
 func TestRotatePoolEmpty503(t *testing.T) {
