@@ -124,6 +124,20 @@ func newRotateStatusCommand(cfgPath *string) *cobra.Command {
 	return cmd
 }
 
+// rotateOfflineStatus is the offline JSON document. Its field order fixes the
+// JSON key order: source, mode, enabled, listen, slots, client_idle (per-ip
+// only), service, countries.
+type rotateOfflineStatus struct {
+	Source     string   `json:"source"`
+	Mode       string   `json:"mode"`
+	Enabled    bool     `json:"enabled"`
+	Listen     string   `json:"listen"`
+	Slots      int      `json:"slots"`
+	ClientIdle string   `json:"client_idle,omitempty"`
+	Service    string   `json:"service"`
+	Countries  []string `json:"countries"`
+}
+
 // runRotateStatusOffline reads config only. It never opens the control socket:
 // the command works with the daemon down.
 func runRotateStatusOffline(w io.Writer, cfg *config.Config, jsonOut, color bool) error {
@@ -132,13 +146,17 @@ func runRotateStatusOffline(w io.Writer, cfg *config.Config, jsonOut, color bool
 		if countries == nil {
 			countries = []string{}
 		}
-		payload := map[string]any{
-			"mode":      "offline",
-			"enabled":   cfg.RotateEnabled(),
-			"listen":    cfg.RotateListenAddress(),
-			"slots":     cfg.Rotate.Slots,
-			"service":   cfg.Rotate.Pool.Service,
-			"countries": countries,
+		payload := rotateOfflineStatus{
+			Source:    "offline",
+			Mode:      cfg.Rotate.Mode,
+			Enabled:   cfg.RotateEnabled(),
+			Listen:    cfg.RotateListenAddress(),
+			Slots:     cfg.Rotate.Slots,
+			Service:   cfg.Rotate.Pool.Service,
+			Countries: countries,
+		}
+		if cfg.Rotate.Mode == string(rotate.ModePerIP) {
+			payload.ClientIdle = rotateClientIdle(cfg).String()
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
@@ -156,15 +174,31 @@ func runRotateStatusOffline(w io.Writer, cfg *config.Config, jsonOut, color bool
 	if len(cfg.Rotate.Pool.Countries) > 0 {
 		countries = strings.Join(cfg.Rotate.Pool.Countries, ",")
 	}
-	_, _ = fmt.Fprintf(w, "rotation: listen %s, slots %d, pool service=%s countries=%s\n",
-		cfg.RotateListenAddress(), cfg.Rotate.Slots, cfg.Rotate.Pool.Service, countries)
+	idlePart := ""
+	if cfg.Rotate.Mode == string(rotate.ModePerIP) {
+		idlePart = fmt.Sprintf("clients idle after %s, ", rotateClientIdle(cfg))
+	}
+	_, _ = fmt.Fprintf(w, "rotation: listen %s, mode %s, slots %d, %spool service=%s countries=%s\n",
+		cfg.RotateListenAddress(), cfg.Rotate.Mode, cfg.Rotate.Slots,
+		idlePart, cfg.Rotate.Pool.Service, countries)
 	return nil
+}
+
+// rotateClientIdle reports the effective per-ip idle time: the configured
+// value, or the DefaultClientIdle the engine substitutes when the
+// configuration leaves it unset.
+func rotateClientIdle(cfg *config.Config) time.Duration {
+	if idle := cfg.Rotate.ClientIdle.Duration; idle > 0 {
+		return idle
+	}
+	return rotate.DefaultClientIdle
 }
 
 // liveStatus is the human-render subset of the control status object.
 type liveStatus struct {
 	Readiness string `json:"readiness"`
 	Listener  string `json:"listener"`
+	Mode      string `json:"mode"`
 	StartedAt string `json:"started_at"`
 	Slots     []struct {
 		Index       int    `json:"index"`
@@ -172,11 +206,23 @@ type liveStatus struct {
 		Country     string `json:"country"`
 		City        string `json:"city"`
 		Pinned      bool   `json:"pinned"`
+		Owner       string `json:"owner"`
 		Hits        uint64 `json:"hits"`
 		Failures    uint64 `json:"failures"`
 		Repins      uint64 `json:"repins"`
 		LastFailure string `json:"last_failure"`
 	} `json:"slots"`
+	Clients []struct {
+		Client     string `json:"client"`
+		Node       string `json:"node"`
+		Country    string `json:"country"`
+		City       string `json:"city"`
+		Pool       string `json:"pool"`
+		Hits       uint64 `json:"hits"`
+		Failures   uint64 `json:"failures"`
+		Rotations  uint64 `json:"rotations"`
+		LastActive string `json:"last_active"`
+	} `json:"clients"`
 	Counters struct {
 		Hits            uint64 `json:"hits"`
 		Retries         uint64 `json:"retries"`
@@ -184,9 +230,13 @@ type liveStatus struct {
 		PinsApplied     uint64 `json:"pins_applied"`
 		PinFailures     uint64 `json:"pin_failures"`
 		PoolEmpty       uint64 `json:"pool_empty"`
+		AuthFailures    uint64 `json:"auth_failures"`
 		UDPAssociations uint64 `json:"udp_associations"`
 	} `json:"counters"`
 }
+
+// rotateZeroTimeJSON is how encoding/json renders a zero time.Time.
+const rotateZeroTimeJSON = "0001-01-01T00:00:00Z"
 
 // printLiveStatus renders the live object for a terminal; --json prints the
 // raw object instead.
@@ -203,13 +253,29 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 		if lastFailure == "" {
 			lastFailure = "-"
 		}
+		owner := slot.Owner
+		if owner == "" {
+			owner = "-"
+		}
 		_, _ = fmt.Fprintf(w,
-			"slot %d  node=%s  country=%s  city=%s  pinned=%t  hits=%d  failures=%d  repins=%d  last_failure=%s\n",
-			slot.Index, slot.Tag, slot.Country, slot.City,
+			"slot %d  node=%s  country=%s  city=%s  owner=%s  pinned=%t  hits=%d  failures=%d  repins=%d  last_failure=%s\n",
+			slot.Index, slot.Tag, slot.Country, slot.City, owner,
 			slot.Pinned, slot.Hits, slot.Failures, slot.Repins, lastFailure)
 	}
+	if status.Mode == string(rotate.ModePerIP) {
+		for _, client := range status.Clients {
+			lastActive := client.LastActive
+			if lastActive == "" || lastActive == rotateZeroTimeJSON {
+				lastActive = "-"
+			}
+			_, _ = fmt.Fprintf(w,
+				"client %s  node=%s  country=%s  city=%s  pool=%s  hits=%d  failures=%d  rotations=%d  last_active=%s\n",
+				client.Client, client.Node, client.Country, client.City, client.Pool,
+				client.Hits, client.Failures, client.Rotations, lastActive)
+		}
+	}
 	_, _ = fmt.Fprintf(w,
-		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d udp_associations=%d\n",
+		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d udp_associations=%d auth_failures=%d\n",
 		status.Counters.Hits,
 		status.Counters.Retries,
 		status.Counters.HitsFailed,
@@ -217,6 +283,7 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 		status.Counters.PinFailures,
 		status.Counters.PoolEmpty,
 		status.Counters.UDPAssociations,
+		status.Counters.AuthFailures,
 	)
 	return nil
 }
