@@ -2,9 +2,11 @@ package rotate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +51,10 @@ type ServerOptions struct {
 	// without credentials.
 	AuthUser     string
 	AuthPassword string
+	// Keys is the closed /rotate?key=... authorization list (design §4.7).
+	// An empty list opens /rotate (possible on loopback listeners only); a
+	// key with a nil Pool selects the engine's pool.
+	Keys []RotateKey
 }
 
 // Server is the client-facing mixed rotation proxy.
@@ -65,6 +71,7 @@ type Server struct {
 	handshakeTimeout time.Duration
 	authUser         string
 	authPassword     string
+	keys             []RotateKey
 }
 
 // NewServer builds the client-facing rotation proxy.
@@ -92,6 +99,7 @@ func NewServer(engine *Engine, opts ServerOptions) *Server {
 		handshakeTimeout: opts.HandshakeTimeout,
 		authUser:         opts.AuthUser,
 		authPassword:     opts.AuthPassword,
+		keys:             append([]RotateKey(nil), opts.Keys...),
 	}
 }
 
@@ -401,11 +409,25 @@ func (s *Server) serveSession(
 		if !ok {
 			return
 		}
+		// The /rotate endpoint is dispatched before the proxy pair gate and
+		// before the CONNECT dispatch: the pair neither protects nor
+		// authorizes rotation (design §4.7, §4.8). A handled request was
+		// answered; keepAlive says whether the session loop goes on. The
+		// signature carries no context by plan; the rotate call bounds
+		// itself by dialTimeout, never by the session lifetime.
+		//nolint:contextcheck
+		if handled, keepAlive := s.rotateRequest(conn, head, method, target, version); handled {
+			if !keepAlive {
+				return
+			}
+			continue
+		}
 		// The proxy pair is checked after the request line and before the
 		// CONNECT dispatch: every request of a connection that is not
 		// authorized yet — plain or CONNECT — is answered 407 and the
-		// session closes before any dispatch (design §4.8). /rotate is an
-		// ordinary proxy request here; the endpoint arrives in Task 5.
+		// session closes before any dispatch (design §4.8). /rotate never
+		// reaches this gate: it is answered above without the pair and
+		// grants nothing.
 		if !s.authorizeRequest(conn, head, &authorized) {
 			return
 		}
@@ -484,6 +506,37 @@ func (s *Server) writeStatus(w io.Writer, status int, reason string, extra []Hea
 	}
 	_, _ = io.WriteString(w, "\r\n")
 	_, _ = io.WriteString(w, body)
+}
+
+// writeJSONStatus answers with one JSON line (design §4.7): the status line,
+// Content-Type: application/json, Content-Length, and Connection: close —
+// unless extra already carries a Connection field, which is how the /rotate
+// success passes its keep-alive decision. The body is the JSON encoding of
+// value followed by one newline; Content-Length counts both.
+func (s *Server) writeJSONStatus(w io.Writer, status int, reason string, extra []HeaderField, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "HTTP/1.1 %d %s\r\n", status, reason)
+	buf.WriteString("Content-Type: application/json\r\n")
+	fmt.Fprintf(&buf, "Content-Length: %d\r\n", len(payload))
+	connection := false
+	for _, field := range extra {
+		if strings.EqualFold(field.Name, "Connection") {
+			connection = true
+		}
+		buf.WriteString(field.Name + ": " + field.Value + "\r\n")
+	}
+	if !connection {
+		buf.WriteString("Connection: close\r\n")
+	}
+	buf.WriteString("\r\n")
+	buf.Write(payload)
+	_, err = w.Write(buf.Bytes())
+	return err
 }
 
 func (s *Server) readRequestLine(conn net.Conn, head *Head) (string, string, string, bool) {
