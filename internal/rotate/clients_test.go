@@ -773,6 +773,42 @@ func TestPerIPTakeoverOfLeastRecentlyActive(t *testing.T) {
 	assert.Equal(t, []string{"W", "Y", "Z"}, names)
 }
 
+// TestPerIPRotateNewcomerAtBoundTakesOverLeastRecentlyActive pins the
+// takeover of the rotate path (final review A F-2): a rotate request from a
+// new address arriving at the slots-1 bound drops the least recently active
+// client (call 23) and the newcomer is assigned by the normal rule over the
+// slots that are then free.
+func TestPerIPRotateNewcomerAtBoundTakesOverLeastRecentlyActive(t *testing.T) {
+	e, core, clock := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+	clock.Advance(time.Minute)
+	start(t, e, "Y") // slot 1 (b)
+	clock.Advance(time.Minute)
+	start(t, e, "Z") // slot 2 (c)
+	clock.Advance(time.Minute)
+
+	out, err := e.RotateClient(context.Background(), "W", nil) // newcomer at the bound
+	require.NoError(t, err)
+	assert.Equal(t, "a", out.Node, "the newcomer is assigned by the normal rule over the freed slots")
+	assert.EqualValues(t, 1, out.Rotations)
+	assert.False(t, out.Shared)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "W", slots[0].Owner, "the least recently active client's slot went to the newcomer")
+	assert.Equal(t, "a", slots[0].Tag)
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 3, "the bound is kept: the least recently active client is dropped")
+	names := make([]string, 0, 3)
+	for _, c := range clients {
+		names = append(names, c.Client)
+	}
+	assert.Equal(t, []string{"W", "Y", "Z"}, names)
+
+	assert.Len(t, core.Calls(), 4, "the assignment took the free slot already pinned to a: no override")
+}
+
 func TestPerIPReleasedClientHitFailsWithoutTouchingTheSlot(t *testing.T) {
 	core := &fakeCore{}
 	clock := newFakeClock()
