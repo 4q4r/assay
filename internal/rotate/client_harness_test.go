@@ -124,9 +124,12 @@ func newClientHarnessEngine(
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer drainCancel()
-		_ = server.Drain(drainCtx)
+		if err := server.Drain(drainCtx); err != nil {
+			active, _ := server.Sessions().Counts()
+			t.Fatalf("client harness drain: %v (active sessions=%d)", err, active)
+		}
 	})
 	return &clientHarness{
 		listener: listener,

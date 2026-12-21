@@ -194,7 +194,9 @@ func benchProxy(b *testing.B, up *benchUpstream, slots int) net.Addr {
 	b.Cleanup(func() {
 		cancel()
 		_ = listener.Close()
-		_ = server.Drain(context.Background())
+		if err := server.Drain(context.Background()); err != nil {
+			b.Errorf("drain: %v", err)
+		}
 		if err := <-serveDone; err != nil {
 			b.Errorf("serve: %v", err)
 		}

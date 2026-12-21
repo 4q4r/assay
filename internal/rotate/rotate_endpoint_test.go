@@ -113,9 +113,9 @@ func newEndpointHarness(t *testing.T, o endpointOptions) *endpointHarness {
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer drainCancel()
-		_ = server.Drain(drainCtx)
+		require.NoError(t, server.Drain(drainCtx))
 	})
 	return &endpointHarness{
 		listener: listener,

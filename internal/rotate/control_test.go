@@ -48,7 +48,10 @@ func newControlFixture(t *testing.T) *controlFixture {
 	control, err := NewControlServer(server, dir, "127.0.0.1:1080", nil, logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
-	t.Cleanup(func() { _ = control.Close(); _ = server.Drain(context.Background()) })
+	t.Cleanup(func() {
+		_ = control.Close()
+		require.NoError(t, server.Drain(context.Background()))
+	})
 	return &controlFixture{control: control, dataDir: dir}
 }
 
@@ -160,7 +163,10 @@ func TestStatusClientsWiredFromEngine(t *testing.T) {
 	control, err := NewControlServer(server, dir, "127.0.0.1:1080", nil, logs)
 	require.NoError(t, err)
 	require.NoError(t, control.Start(context.Background()))
-	t.Cleanup(func() { _ = control.Close(); _ = server.Drain(context.Background()) })
+	t.Cleanup(func() {
+		_ = control.Close()
+		require.NoError(t, server.Drain(context.Background()))
+	})
 	token, err := os.ReadFile(ControlTokenPath(dir))
 	require.NoError(t, err)
 	bearer := strings.TrimSpace(string(token))
