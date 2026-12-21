@@ -544,15 +544,20 @@ func (h *ClientHit) Touch() {
 	}
 }
 
-// End closes the hit. When it delivered nothing, every borrowed slot is
-// pinned back synchronously (call 26). The client record is NOT released:
-// it lives for client_idle regardless of connections (call 22).
+// End closes the hit. Every borrowed slot still recorded is pinned back
+// synchronously (call 26): a delivery normally leaves nothing borrowed —
+// promote restores the other borrows and drops the promoted slot — but a
+// promotion refused because the owner record was released mid-flight leaves
+// every borrow recorded, so End() restores them regardless of the delivery
+// (final review A F-3 / B M1): a free slot must never stay pinned to a
+// candidate indefinitely. The client record is NOT released: it lives for
+// client_idle regardless of connections (call 22).
 func (h *ClientHit) End() {
 	if h == nil || h.engine == nil || h.modeErr != nil || h.ended {
 		return
 	}
 	h.ended = true
-	if h.deliveredAt >= 0 {
+	if h.deliveredAt >= 0 && len(h.borrowed) == 0 {
 		return // restored at delivery
 	}
 	e := h.engine

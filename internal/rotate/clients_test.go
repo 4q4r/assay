@@ -572,6 +572,105 @@ func TestPerIPFailoverRestoresUnusedCandidateSlots(t *testing.T) {
 	assert.Equal(t, "f", slots[2].Tag)
 }
 
+// TestPerIPFailoverRestoresWhenOwnerReleasedMidFlight pins the restore
+// contract of a hit whose owner record is released while the hit runs
+// (final review A F-3 / B M1): the promotion of the delivered candidate is
+// refused (the owner is gone), the borrowed slots stay recorded, and End()
+// pins every one of them back regardless of the delivery.
+func TestPerIPFailoverRestoresWhenOwnerReleasedMidFlight(t *testing.T) {
+	t.Run("takeover drops the owner mid-flight", func(t *testing.T) {
+		core := &fakeCore{}
+		e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+		e.Update(sel("a", "b", "c", "d", "e"), nil, live("a", "b", "c", "d", "e"))
+		require.Len(t, core.Calls(), 4)
+
+		start(t, e, "X") // slot 0 (a)
+		start(t, e, "Y") // slot 1 (b)
+		start(t, e, "Z") // slot 2 (c)
+
+		h := e.StartClientHit(context.Background(), "X")
+		s0, err := h.NextSlot()
+		require.NoError(t, err)
+		require.Equal(t, 0, s0.Index)
+		h.Report(s0, AttemptZeroByte)
+
+		s1, err := h.NextSlot() // candidate d through free slot 3, no borrow
+		require.NoError(t, err)
+		require.Equal(t, 3, s1.Index)
+		require.Equal(t, "d", s1.Tag)
+		h.Report(s1, AttemptZeroByte)
+
+		s2, err := h.NextSlot() // candidate e re-pins the tried slot 3 (d -> e)
+		require.NoError(t, err)
+		require.Equal(t, 3, s2.Index)
+		require.Equal(t, "e", s2.Tag)
+
+		start(t, e, "W") // takeover at the slots-1 bound: X's record is dropped
+
+		h.Report(s2, AttemptDelivered) // the last candidate delivers
+		h.End()                        // the borrows must be restored here
+
+		assert.Equal(t, []string{
+			"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d",
+			"rot_3->e", "rot_3->d",
+		}, core.Calls(), "End() pins the borrowed slot back to the node it held")
+
+		slots := e.LiveSlots()
+		assert.Equal(t, "W", slots[0].Owner, "the newcomer took the released owner's slot")
+		assert.Equal(t, "a", slots[0].Tag)
+		assert.True(t, slots[3].Pinned, "the restore re-pinned the borrowed slot")
+		assert.Equal(t, "d", slots[3].Tag)
+		assert.Empty(t, slots[3].Owner, "the borrowed slot is a free spare on its old node again")
+	})
+
+	t.Run("idle release drops the owner mid-flight", func(t *testing.T) {
+		core := &fakeCore{}
+		clock := newFakeClock()
+		e := testEngineMode(t, core, 4, ModePerIP, clock)
+		e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+		require.Len(t, core.Calls(), 4)
+
+		start(t, e, "X") // slot 0 (a)
+		start(t, e, "Y") // slot 1 (b)
+
+		out, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+		require.NoError(t, err)
+		require.Equal(t, "c", out.Node)
+		out, err = e.RotateClient(context.Background(), "X", nil) // c -> d
+		require.NoError(t, err)
+		require.Equal(t, "d", out.Node)
+
+		h := e.StartClientHit(context.Background(), "X")
+		s0, err := h.NextSlot()
+		require.NoError(t, err)
+		require.Equal(t, 3, s0.Index)
+		h.Report(s0, AttemptZeroByte)
+
+		s1, err := h.NextSlot() // candidate e re-pins slot 0 (a -> e)
+		require.NoError(t, err)
+		require.Equal(t, 0, s1.Index)
+		require.Equal(t, "e", s1.Tag)
+
+		// The idle sweep releases the owner while the hit is in flight.
+		clock.Advance(DefaultClientIdle)
+		e.sweepIdleClients()
+		require.Empty(t, e.LiveClients(), "the idle sweep released the owner")
+
+		h.Report(s1, AttemptDelivered) // the last candidate delivers
+		h.End()
+
+		assert.Equal(t, []string{
+			"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d",
+			"rot_0->e", "rot_0->a",
+		}, core.Calls(), "End() pins the borrowed slot back to the node it held")
+
+		slots := e.LiveSlots()
+		assert.True(t, slots[0].Pinned, "the restore re-pinned the borrowed slot")
+		assert.Equal(t, "a", slots[0].Tag)
+		assert.Empty(t, slots[0].Owner, "the borrowed slot is a free spare on its old node again")
+	})
+}
+
 func TestPerIPCoreFailureKeepsExit(t *testing.T) {
 	e, core, _ := modeSetup(t, ModePerIP)
 
