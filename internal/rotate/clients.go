@@ -462,7 +462,9 @@ func (h *ClientHit) recordFailure(idx int) {
 // promote moves the owner onto the candidate that delivered its first byte
 // (design §4.4): the vacated slot gets the eviction marker of markDelivered,
 // its node joins the owner's used list, and every other borrowed slot is
-// pinned back synchronously.
+// pinned back synchronously. The move is refused when the delivered slot was
+// taken by another client record meanwhile (final review A F-1): two records
+// must never own one slot.
 func (h *ClientHit) promote(delivered int) {
 	e := h.engine
 	o := h.ownerPtr.Load()
@@ -476,7 +478,24 @@ func (h *ClientHit) promote(delivered int) {
 	e.mu.Lock()
 	if e.ownerRecordLocked(h.key) != o {
 		// The owner was released while the hit ran: never touch the slot's
-		// new owner (call 33).
+		// new owner (call 33). The borrows stay recorded; End() restores
+		// them.
+		e.mu.Unlock()
+		return
+	}
+	if other := e.ownerOfSlotLocked(newIdx); other != nil && other != o {
+		// The delivered slot was taken by another client record while the
+		// failover ran — a concurrent rotation or the other client's first
+		// assignment picked the slot this hit borrowed as free (final
+		// review A F-1): two records must never own one slot, so the
+		// promotion is refused. The owner keeps its old slot and exit, the
+		// old slot is not evicted, the owned slot's borrow is dropped (the
+		// slot is owned now), every other borrowed slot is restored, and
+		// the hit counts as a failure for its owner.
+		e.mu.Unlock()
+		h.restoreBorrowed(newIdx)
+		e.mu.Lock()
+		o.failures++
 		e.mu.Unlock()
 		return
 	}
@@ -912,6 +931,20 @@ func (e *Engine) ownedByRecordLocked(index int) bool {
 		}
 	}
 	return false
+}
+
+// ownerOfSlotLocked returns the client record that owns the slot, or nil.
+// The caller holds e.mu.
+func (e *Engine) ownerOfSlotLocked(index int) *owner {
+	if e.shared != nil && e.shared.slot == index {
+		return e.shared
+	}
+	for _, o := range e.clients {
+		if o.slot == index {
+			return o
+		}
+	}
+	return nil
 }
 
 // nextCandidateLocked walks the owner's order after the current node for the

@@ -1055,6 +1055,147 @@ func TestPerIPEvictedNodeIsNotGivenOut(t *testing.T) {
 	assert.Len(t, core.Calls(), 4)
 }
 
+// TestPerIPPromoteRefusesSlotTakenByAnotherClient pins the slot-ownership
+// invariant (final review A F-1): the pickers treat a slot a hit has
+// borrowed for a failover candidate as free, so another client can take it
+// while the attempt runs; when the attempt then delivers, the promotion is
+// refused — two client records must never own one slot.
+func TestPerIPPromoteRefusesSlotTakenByAnotherClient(t *testing.T) {
+	// assertOneOwnerPerSlot scans the engine's records: no slot index may
+	// appear in more than one owner record, and the named slot must carry
+	// exactly one record.
+	assertOneOwnerPerSlot := func(t *testing.T, e *Engine, slot int) {
+		t.Helper()
+		e.mu.Lock()
+		owners := make(map[int]int)
+		if e.shared != nil && e.shared.slot >= 0 {
+			owners[e.shared.slot]++
+		}
+		for _, o := range e.clients {
+			if o.slot >= 0 {
+				owners[o.slot]++
+			}
+		}
+		e.mu.Unlock()
+		for idx, count := range owners {
+			assert.LessOrEqual(t, count, 1, "slot %d is owned by %d records", idx, count)
+		}
+		assert.Equal(t, 1, owners[slot], "exactly one record owns slot %d", slot)
+	}
+
+	t.Run("a first assignment takes the borrowed slot", func(t *testing.T) {
+		core := &fakeCore{}
+		e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+		e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+		require.Len(t, core.Calls(), 4)
+
+		start(t, e, "X") // slot 0 (a)
+		start(t, e, "Y") // slot 1 (b)
+
+		out, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+		require.NoError(t, err)
+		require.Equal(t, "c", out.Node)
+		out, err = e.RotateClient(context.Background(), "X", nil) // c -> d
+		require.NoError(t, err)
+		require.Equal(t, "d", out.Node)
+
+		h := e.StartClientHit(context.Background(), "X")
+		s0, err := h.NextSlot()
+		require.NoError(t, err)
+		require.Equal(t, 3, s0.Index)
+		h.Report(s0, AttemptZeroByte)
+
+		s1, err := h.NextSlot() // candidate e re-pins X's old slot 0 (a -> e)
+		require.NoError(t, err)
+		require.Equal(t, 0, s1.Index)
+		require.Equal(t, "e", s1.Tag)
+
+		start(t, e, "W") // W's first assignment takes the borrowed slot 0
+
+		h.Report(s1, AttemptDelivered) // the hit delivers on the taken slot
+
+		assertOneOwnerPerSlot(t, e, 0)
+		slots := e.LiveSlots()
+		assert.Equal(t, "W", slots[0].Owner, "the second client owns the taken slot")
+		assert.Equal(t, "a", slots[0].Tag)
+		assert.Equal(t, "X", slots[3].Owner, "the first client keeps its old slot")
+		assert.Equal(t, "d", slots[3].Tag)
+		assert.True(t, slots[3].Pinned, "the old slot is not evicted")
+
+		sNext := start(t, e, "X")
+		assert.Equal(t, 3, sNext.Index, "the first client's next hit uses its old exit")
+		assert.Equal(t, "d", sNext.Tag)
+
+		clients := e.LiveClients()
+		require.Len(t, clients, 3)
+		for _, c := range clients {
+			if c.Client == "X" {
+				assert.EqualValues(t, 2, c.Failures,
+					"the refused promotion counts as a failure for its owner")
+			}
+		}
+
+		h.End() // the owned slot's borrow was dropped: the restore adds no call
+		assert.Equal(t, []string{
+			"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d",
+			"rot_0->e", "rot_0->a",
+		}, core.Calls(), "the refusal pins nothing: the borrowed slot is owned now")
+	})
+
+	t.Run("a rotation takes the borrowed slot", func(t *testing.T) {
+		core := &fakeCore{}
+		e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+		e.Update(sel("a", "b"), nil, live("a", "b"))
+		require.Len(t, core.Calls(), 2)
+
+		start(t, e, "X") // slot 0 (a)
+		start(t, e, "Y") // slot 1 (b)
+
+		h := e.StartClientHit(context.Background(), "X")
+		s0, err := h.NextSlot()
+		require.NoError(t, err)
+		require.Equal(t, 0, s0.Index)
+		h.Report(s0, AttemptZeroByte)
+
+		s1, err := h.NextSlot() // sharing candidate b borrows free slot 2
+		require.NoError(t, err)
+		require.Equal(t, 2, s1.Index)
+		require.Equal(t, "b", s1.Tag)
+
+		out, err := e.RotateClient(context.Background(), "Y", nil) // Y rotates onto slot 2
+		require.NoError(t, err)
+		require.True(t, out.Shared)
+
+		h.Report(s1, AttemptDelivered) // the hit delivers on the taken slot
+
+		assertOneOwnerPerSlot(t, e, 2)
+		slots := e.LiveSlots()
+		assert.Equal(t, "Y", slots[2].Owner, "the second client owns the taken slot")
+		assert.Equal(t, "a", slots[2].Tag)
+		assert.Equal(t, "X", slots[0].Owner, "the first client keeps its old slot")
+		assert.Equal(t, "a", slots[0].Tag)
+		assert.True(t, slots[0].Pinned, "the old slot is not evicted")
+
+		sNext := start(t, e, "X")
+		assert.Equal(t, 0, sNext.Index, "the first client's next hit uses its old exit")
+		assert.Equal(t, "a", sNext.Tag)
+
+		clients := e.LiveClients()
+		require.Len(t, clients, 2)
+		for _, c := range clients {
+			if c.Client == "X" {
+				assert.EqualValues(t, 2, c.Failures,
+					"the refused promotion counts as a failure for its owner")
+			}
+		}
+
+		h.End() // the owned slot's borrow was dropped: the restore adds no call
+		assert.Equal(t, []string{
+			"rot_0->a", "rot_1->b", "rot_2->b", "rot_2->a",
+		}, core.Calls(), "the refusal pins nothing: the borrowed slot is owned now")
+	})
+}
+
 func TestCommonOneSharedExit(t *testing.T) {
 	e, _, _ := modeSetup(t, ModeCommon)
 
