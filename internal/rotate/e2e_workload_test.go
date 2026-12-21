@@ -38,6 +38,7 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	var logs safeLog
 	engine, err := New(EngineConfig{
 		Slots:            2,
+		Mode:             ModePerHit,
 		BalancerPrefix:   "rot_",
 		Selector:         pool.Selector{Service: pool.ServiceAll},
 		SecretFile:       fixture.secretPath,

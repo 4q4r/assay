@@ -25,8 +25,18 @@ type fakeClock struct {
 func newFakeClock() *fakeClock      { return &fakeClock{now: time.Unix(0, 0), ch: make(chan time.Time, 16)} }
 func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
 func (c *fakeClock) NewTimer(_ time.Duration) Timer { //nolint:ireturn // test seam
-	return fakeTimer{ch: make(chan time.Time)}
+	return fakeTimer{ch: c.ch}
 }
+
+// Advance moves the clock forward by d.
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// Tick fires every timer waiting on the clock's shared channel once.
+func (c *fakeClock) Tick() { c.ch <- c.Now() }
 
 type fakeTimer struct{ ch chan time.Time }
 
@@ -70,7 +80,7 @@ func (c *fakeCore) Calls() []string {
 
 func testEngine(t *testing.T, core CoreAPI, slots int) *Engine {
 	t.Helper()
-	e, err := New(EngineConfig{Slots: slots, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", FirstByteTimeout: 5 * time.Second, RepinInterval: 10 * time.Second}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
+	e, err := New(EngineConfig{Slots: slots, Mode: ModePerHit, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", FirstByteTimeout: 5 * time.Second, RepinInterval: 10 * time.Second}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
 	require.NoError(t, err)
 	return e
 }
@@ -222,7 +232,7 @@ func TestNoOverrideExecPerHit(t *testing.T) {
 func TestRepinRateLimited(t *testing.T) {
 	core := &fakeCore{}
 	clock := newFakeClock()
-	e, err := New(EngineConfig{Slots: 2, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", RepinInterval: 10 * time.Second, FirstByteTimeout: 5 * time.Second}, EngineDeps{Core: core, Clock: clock, LogOut: io.Discard})
+	e, err := New(EngineConfig{Slots: 2, Mode: ModePerHit, BalancerPrefix: "rot_", Selector: pool.Selector{Service: pool.ServiceAll}, SecretFile: t.TempDir() + "/slot-secret", RepinInterval: 10 * time.Second, FirstByteTimeout: 5 * time.Second}, EngineDeps{Core: core, Clock: clock, LogOut: io.Discard})
 	require.NoError(t, err)
 	e.Update(sel("n1", "n2"), nil, live("n1", "n2"))
 	require.NoError(t, e.ReapplyPins(context.Background()))
@@ -511,20 +521,20 @@ func TestRotationKeyNormalization(t *testing.T) {
 
 func TestValidateEngineConfigAcceptsAbsoluteSecretPath(t *testing.T) {
 	abs := t.TempDir() + "/slot-secret"
-	cfg := EngineConfig{Slots: 1, SecretFile: abs}
+	cfg := EngineConfig{Slots: 1, Mode: ModePerHit, SecretFile: abs}
 	err := validateEngineConfig(&cfg)
 	require.NoError(t, err)
 }
 
 func TestValidateEngineConfigRejectsRelativeSecretPath(t *testing.T) {
-	cfg := EngineConfig{Slots: 1, SecretFile: "relative/slot-secret"}
+	cfg := EngineConfig{Slots: 1, Mode: ModePerHit, SecretFile: "relative/slot-secret"}
 	err := validateEngineConfig(&cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must be an absolute path")
 }
 
 func TestValidateEngineConfigAcceptsWindowsAbsoluteSecretPath(t *testing.T) {
-	cfg := EngineConfig{Slots: 1, SecretFile: `C:\Users\runneradmin\.assay\slot-secret`}
+	cfg := EngineConfig{Slots: 1, Mode: ModePerHit, SecretFile: `C:\Users\runneradmin\.assay\slot-secret`}
 	err := validateEngineConfig(&cfg)
 	if filepath.IsAbs(cfg.SecretFile) {
 		require.NoError(t, err)

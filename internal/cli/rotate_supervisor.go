@@ -215,6 +215,7 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 	cfg := s.cfg
 	engine, err := rotate.New(rotate.EngineConfig{
 		Slots:          cfg.Rotate.Slots,
+		Mode:           rotate.ModePerHit, // Task 3 replaces this with the configured mode.
 		BalancerPrefix: rotateBalancerPrefix,
 		Selector:       rotateSelector(cfg.Rotate.Pool),
 		SecretFile:     rotate.SlotSecretFile(cfg.DataDir),

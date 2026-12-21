@@ -1,0 +1,814 @@
+package rotate
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"assay/internal/pool"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// testEngineMode builds an engine with an explicit rotation mode and clock.
+func testEngineMode(t *testing.T, core CoreAPI, slots int, mode Mode, clock Clock) *Engine {
+	t.Helper()
+	e, err := New(EngineConfig{
+		Slots:            slots,
+		Mode:             mode,
+		BalancerPrefix:   "rot_",
+		Selector:         pool.Selector{Service: pool.ServiceAll},
+		SecretFile:       t.TempDir() + "/slot-secret",
+		FirstByteTimeout: 5 * time.Second,
+		RepinInterval:    10 * time.Second,
+	}, EngineDeps{Core: core, Clock: clock, LogOut: io.Discard})
+	require.NoError(t, err)
+	return e
+}
+
+// modeSetup is the default client-mode setup: 4 slots over nodes a..d at
+// 10..40 ms, published so slots 0..3 are pinned to a,b,c,d (four core calls).
+func modeSetup(t *testing.T, mode Mode) (*Engine, *fakeCore, *fakeClock) {
+	t.Helper()
+	core := &fakeCore{}
+	clock := newFakeClock()
+	e := testEngineMode(t, core, 4, mode, clock)
+	e.Update(sel("a", "b", "c", "d"), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 4)
+	return e, core, clock
+}
+
+// start assigns the client its first slot.
+func start(t *testing.T, e *Engine, key ClientKey) *Slot {
+	t.Helper()
+	h := e.StartClientHit(context.Background(), key)
+	s, err := h.NextSlot()
+	require.NoError(t, err)
+	return s
+}
+
+// hit opens a client hit and consumes its first slot.
+func hit(t *testing.T, e *Engine, key ClientKey) *ClientHit {
+	t.Helper()
+	h := e.StartClientHit(context.Background(), key)
+	_, err := h.NextSlot()
+	require.NoError(t, err)
+	return h
+}
+
+// stringAddr is a net.Addr that carries only a string: no IP is derivable.
+type stringAddr struct{ s string }
+
+func (a stringAddr) Network() string { return "tcp" }
+func (a stringAddr) String() string  { return a.s }
+
+func TestEngineModeValidation(t *testing.T) {
+	abs := t.TempDir() + "/slot-secret"
+
+	cfg := EngineConfig{Slots: 2, SecretFile: abs}
+	err := validateEngineConfig(&cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Mode")
+
+	cfg = EngineConfig{Slots: 2, Mode: "weekly", SecretFile: abs}
+	err = validateEngineConfig(&cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Mode")
+
+	cfg = EngineConfig{Slots: 1, Mode: ModePerIP, SecretFile: abs}
+	err = validateEngineConfig(&cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at least 2")
+
+	cfg = EngineConfig{Slots: 4, Mode: ModePerIP, SecretFile: abs}
+	require.NoError(t, validateEngineConfig(&cfg))
+	assert.Equal(t, DefaultClientIdle, cfg.ClientIdle)
+}
+
+func TestClientIdentityNormalization(t *testing.T) {
+	key, ok := NormalizeClientAddr(&net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.7"), Zone: "eth0"})
+	require.True(t, ok)
+	assert.Equal(t, ClientKey("192.0.2.7"), key)
+
+	key, ok = NormalizeClientAddr(&net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Zone: "eth0"})
+	require.True(t, ok)
+	assert.Equal(t, ClientKey("2001:db8::1"), key)
+
+	_, ok = NormalizeClientAddr(&net.TCPAddr{})
+	assert.False(t, ok)
+
+	_, ok = NormalizeClientAddr(stringAddr{s: "192.0.2.7:1"})
+	assert.False(t, ok)
+}
+
+func TestRotateInPerHitModeRefused(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerHit)
+
+	_, err := e.RotateClient(context.Background(), "X", nil)
+	require.ErrorIs(t, err, ErrModeNotAllowed)
+
+	h := e.StartClientHit(context.Background(), "X")
+	_, err = h.NextSlot()
+	require.ErrorIs(t, err, ErrModeNotAllowed)
+}
+
+func TestPerIPUnknownClientRefused(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	_, err := e.RotateClient(context.Background(), "", nil)
+	require.ErrorIs(t, err, ErrUnknownClient)
+
+	h := e.StartClientHit(context.Background(), "")
+	_, err = h.NextSlot()
+	require.ErrorIs(t, err, ErrUnknownClient)
+}
+
+func TestPerIPFirstConnectionAssigns(t *testing.T) {
+	e, core, _ := modeSetup(t, ModePerIP)
+
+	s := start(t, e, "X")
+	require.Equal(t, 0, s.Index)
+	assert.Equal(t, "a", s.Tag)
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 4)
+	assert.Equal(t, "X", slots[0].Owner)
+
+	s2 := start(t, e, "X")
+	assert.Equal(t, 0, s2.Index, "a second hit of the same client keeps its slot")
+
+	start(t, e, "Y")
+	assert.Len(t, core.Calls(), 4, "assignment must not exec a balancer override here")
+}
+
+func TestPerIPNoOverrideExecOnAssignment(t *testing.T) {
+	e, core, _ := modeSetup(t, ModePerIP)
+	require.Len(t, core.Calls(), 4)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	assert.Len(t, core.Calls(), 4, "assignment never execs an override when a free slot holds the candidate")
+}
+
+func TestPerIPTwoClientsDifferentExits(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	sx := start(t, e, "X")
+	sy := start(t, e, "Y")
+	require.Equal(t, 0, sx.Index)
+	require.Equal(t, 1, sy.Index)
+	assert.Equal(t, "a", sx.Tag)
+	assert.Equal(t, "b", sy.Tag)
+}
+
+func TestPerIPStickyAcrossHitsAndDestinations(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	out, err := e.RotateClient(context.Background(), "Y", nil)
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node, "Y rotates to the next free candidate")
+
+	s2 := start(t, e, "X")
+	assert.Equal(t, 0, s2.Index, "X's hits keep slot 0 while Y rotates")
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[0].Owner)
+	assert.Equal(t, "Y", slots[2].Owner)
+}
+
+func TestPerIPRotateOnlyTheRequester(t *testing.T) {
+	e, core, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.Equal(t, ClientKey("X"), out.Client)
+	assert.Equal(t, "c", out.Node)
+	assert.False(t, out.Shared)
+	assert.EqualValues(t, 1, out.Rotations)
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 4)
+	assert.Equal(t, "X", slots[2].Owner)
+	assert.Equal(t, "c", slots[2].Tag)
+	assert.Equal(t, "Y", slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag)
+
+	assert.Len(t, core.Calls(), 4, "a rotation through a free slot holding the node execs no override")
+}
+
+func TestPerIPRotationOrderLowestRTTThenEndOfOrder(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	out, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // c -> d
+	require.NoError(t, err)
+	require.Equal(t, "d", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // d -> a (oldest used)
+	require.NoError(t, err)
+	require.Equal(t, "a", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // a -> c, never b
+	require.NoError(t, err)
+	assert.Equal(t, "c", out.Node)
+}
+
+func TestPerIPRotatePinsWhenNoFreeSlotHoldsTheNode(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "d"), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 3)
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	out, err := e.RotateClient(context.Background(), "X", nil) // a -> c on slot 2
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node)
+	require.Len(t, core.Calls(), 3, "the first rotation needs no override")
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // c -> d, one call
+	require.NoError(t, err)
+	require.Equal(t, "d", out.Node)
+
+	calls := core.Calls()
+	require.Len(t, calls, 4)
+	assert.Equal(t, []string{"rot_0->a", "rot_1->b", "rot_2->c", "rot_0->d"}, calls)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "d", slots[0].Tag)
+	assert.Equal(t, "X", slots[0].Owner)
+}
+
+func TestPerIPRotatePinFailureKeepsExit(t *testing.T) {
+	core := &fakeCore{fail: map[string]error{"rot_0->d": errors.New("core down")}}
+	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "d"), nil, live("a", "b", "c", "d"))
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	_, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+	require.NoError(t, err)
+
+	_, err = e.RotateClient(context.Background(), "X", nil) // c -> d, pin fails
+	require.ErrorIs(t, err, ErrNotReady)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[2].Owner, "a failed move leaves the owner on its old slot")
+	assert.Equal(t, "c", slots[2].Tag)
+
+	e.mu.Lock()
+	slot0 := e.slots[0]
+	e.mu.Unlock()
+	assert.False(t, slot0.pinned)
+	assert.True(t, slot0.needsRepin)
+	assert.Equal(t, "a", slot0.node.tag, "the slot returns to its previous node")
+}
+
+func TestPerIPSharingOnlyWhenPoolExhausted(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b"), nil, live("a", "b"))
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.True(t, out.Shared)
+	assert.Equal(t, "b", out.Node)
+
+	calls := core.Calls()
+	require.Len(t, calls, 3, "two setup calls plus the one rotation pin")
+	assert.Equal(t, "rot_2->b", calls[len(calls)-1])
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "b", slots[1].Tag)
+	assert.Equal(t, "b", slots[2].Tag)
+
+	out, err = e.RotateClient(context.Background(), "Y", nil)
+	require.NoError(t, err)
+	assert.False(t, out.Shared)
+	assert.Equal(t, "a", out.Node)
+	assert.Len(t, core.Calls(), 3, "Y's rotation moves through the free slot holding a")
+}
+
+func TestPerIPDeadExitFailoverFirstAnsweringBecomesCurrent(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	assert.Equal(t, "b", s1.Tag)
+
+	h.Report(s1, AttemptDelivered)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag)
+	assert.False(t, slots[0].Pinned, "the dead exit's slot is evicted")
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 1)
+	assert.EqualValues(t, 0, clients[0].Rotations, "failover is not a rotation")
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "c", out.Node, "the next rotation is c, not a")
+}
+
+func TestPerIPFailoverAllDeadKeepsExit(t *testing.T) {
+	core := &fakeCore{fail: map[string]error{"rot_2->d": errors.New("core down")}}
+	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "d", "e"), nil, live("a", "b", "c", "d", "e"))
+	require.Len(t, core.Calls(), 3)
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+
+	s1, err := h.NextSlot() // candidate c on slot 2
+	require.NoError(t, err)
+	require.Equal(t, 2, s1.Index)
+	require.Equal(t, "c", s1.Tag)
+
+	h.Report(s1, AttemptZeroByte)
+
+	s2, err := h.NextSlot() // candidate d re-pins slot 2
+	require.NoError(t, err)
+	require.Equal(t, 2, s2.Index)
+	require.Equal(t, "d", s2.Tag)
+
+	h.Report(s2, AttemptZeroByte)
+
+	_, err = h.NextSlot()
+	require.ErrorIs(t, err, ErrPoolEmpty, "maxAttempts slots handed out")
+
+	h.End() // the spare is pinned back synchronously
+
+	calls := core.Calls()
+	require.Len(t, calls, 5)
+	assert.Equal(t, []string{"rot_0->a", "rot_1->b", "rot_2->c", "rot_2->d", "rot_2->c"}, calls)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[0].Owner)
+	assert.Equal(t, "a", slots[0].Tag)
+	assert.Equal(t, "Y", slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag)
+	assert.Equal(t, "c", slots[2].Tag)
+	assert.True(t, slots[2].Pinned, "the restore pinned the spare back to c")
+}
+
+func TestPerIPFailoverRestoresUnusedCandidateSlots(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+	require.Len(t, core.Calls(), 4) // 4 slots over a..d; e and f are unheld
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	out, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // c -> d (slot 3)
+	require.NoError(t, err)
+	require.Equal(t, "d", out.Node)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 3, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+
+	s1, err := h.NextSlot() // candidate e re-pins slot 0
+	require.NoError(t, err)
+	require.Equal(t, 0, s1.Index)
+	require.Equal(t, "e", s1.Tag)
+
+	h.Report(s1, AttemptZeroByte)
+
+	s2, err := h.NextSlot() // candidate f re-pins slot 2
+	require.NoError(t, err)
+	require.Equal(t, 2, s2.Index)
+	require.Equal(t, "f", s2.Tag)
+
+	h.Report(s2, AttemptDelivered)
+
+	assert.Equal(t, []string{
+		"rot_0->a", "rot_1->b", "rot_2->c", "rot_3->d",
+		"rot_0->e", "rot_2->f", "rot_0->a",
+	}, core.Calls(), "the delivery restores the unused re-pinned slot")
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[2].Owner)
+	assert.Equal(t, "f", slots[2].Tag)
+}
+
+func TestPerIPCoreFailureKeepsExit(t *testing.T) {
+	e, core, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	h := e.StartClientHit(context.Background(), "X")
+	before := len(core.Calls())
+
+	s, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s.Index)
+
+	h.Report(s, AttemptConnectFailed)
+	s, err = h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s.Index, "a loopback-core failure retries the same slot")
+	assert.Equal(t, "a", s.Tag)
+
+	h.Report(s, AttemptConnectFailed)
+	s, err = h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s.Index)
+
+	h.Report(s, AttemptConnectFailed)
+	_, err = h.NextSlot()
+	require.ErrorIs(t, err, ErrPoolEmpty, "maxAttempts slots handed out")
+
+	assert.Len(t, core.Calls(), before, "a core failure execs no override")
+
+	e.mu.Lock()
+	used := append([]string(nil), e.clients["X"].used...)
+	e.mu.Unlock()
+	assert.Empty(t, used, "a loopback-core failure is not evidence against the exit")
+}
+
+func TestPerIPIdleRelease(t *testing.T) {
+	e, _, clock := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go e.Run(ctx)
+
+	clock.Advance(DefaultClientIdle)
+	clock.Tick()
+
+	require.Eventually(t, func() bool {
+		return len(e.LiveClients()) == 0
+	}, 2*time.Second, 5*time.Millisecond, "the idle client is released")
+
+	slots := e.LiveSlots()
+	require.NotEmpty(t, slots)
+	assert.Empty(t, slots[0].Owner, "the released slot is free")
+}
+
+func TestClientTouchRefreshesActivity(t *testing.T) {
+	e, _, clock := modeSetup(t, ModePerIP)
+
+	h := hit(t, e, "X")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go e.Run(ctx)
+
+	clock.Advance(DefaultClientIdle - time.Minute)
+	h.Touch()
+	clock.Advance(time.Minute)
+	clock.Tick()
+
+	// The touch at +29m keeps the client through the sweep at +30m.
+	require.Never(t, func() bool {
+		return len(e.LiveClients()) == 0
+	}, 150*time.Millisecond, 10*time.Millisecond, "the touch keeps the client active")
+}
+
+func TestPerIPTakeoverOfLeastRecentlyActive(t *testing.T) {
+	e, _, clock := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0
+	clock.Advance(time.Minute)
+	start(t, e, "Y") // slot 1
+	clock.Advance(time.Minute)
+	start(t, e, "Z") // slot 2
+	clock.Advance(time.Minute)
+
+	start(t, e, "W") // takeover at the slots-1 bound: X is the oldest
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "W", slots[0].Owner)
+	assert.Equal(t, "a", slots[0].Tag)
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 3)
+	names := make([]string, 0, 3)
+	for _, c := range clients {
+		names = append(names, c.Client)
+	}
+	assert.Equal(t, []string{"W", "Y", "Z"}, names)
+}
+
+func TestPerIPReleasedClientHitFailsWithoutTouchingTheSlot(t *testing.T) {
+	core := &fakeCore{}
+	clock := newFakeClock()
+	e := testEngineMode(t, core, 3, ModePerIP, clock)
+	e.Update(sel("a", "b", "c"), nil, live("a", "b", "c"))
+
+	hx := hit(t, e, "X") // slot 0 (a)
+	sx := hx.slots[0]
+
+	clock.Advance(time.Minute)
+	start(t, e, "Y") // slot 1 (b)
+	clock.Advance(time.Minute)
+	start(t, e, "W") // takeover at the slots-1 bound: X's record is dropped, W owns slot 0
+
+	hx.Report(sx, AttemptZeroByte)
+	_, err := hx.NextSlot()
+	require.ErrorIs(t, err, ErrPoolEmpty, "the released client's hit fails on failover")
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "W", slots[0].Owner)
+	assert.Equal(t, "a", slots[0].Tag)
+	assert.True(t, slots[0].Pinned, "the slot stays pinned for its new owner")
+}
+
+// gatedCore blocks OverrideBalancerTarget until the test releases it.
+type gatedCore struct {
+	core    CoreAPI
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (c *gatedCore) OverrideBalancerTarget(ctx context.Context, balancer, target string) error {
+	select {
+	case c.entered <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	<-c.gate
+	return c.core.OverrideBalancerTarget(ctx, balancer, target)
+}
+
+func (c *gatedCore) ListOutbounds(ctx context.Context) ([]string, error) {
+	return c.core.ListOutbounds(ctx)
+}
+
+func TestPerIPConcurrentFirstHitsAssignOnce(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "e"), nil, live("a", "b", "c", "e"))
+	// A later wave adds d without moving the slot layout: slot 3 keeps e, so
+	// d stays a candidate that no slot holds.
+	e.Update(sel("a", "b", "c", "d", "e"), nil, live("a", "b", "c", "d", "e"))
+	require.Len(t, core.Calls(), 4)
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	out, err := e.RotateClient(context.Background(), "Y", nil) // b -> c on slot 2
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // a -> b on slot 1
+	require.NoError(t, err)
+	require.Equal(t, "b", out.Node)
+
+	// Evict the free slot 0 (still holding a) so the next assignment needs a
+	// pin: node a is not given out while evicted (call 32), so the newcomer
+	// takes d on the evicted slot itself.
+	e.mu.Lock()
+	e.slots[0].pendingRepin = true
+	e.slots[0].pinned = false
+	e.mu.Unlock()
+
+	gated := &gatedCore{core: core, entered: make(chan struct{}, 2), gate: make(chan struct{})}
+	e.core = gated
+
+	const concurrent = 2
+	results := make([]*Slot, concurrent)
+	errs := make([]error, concurrent)
+	var wg sync.WaitGroup
+	for i := range concurrent {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			h := e.StartClientHit(context.Background(), "Z")
+			s, err := h.NextSlot()
+			results[i], errs[i] = s, err
+		}(i)
+	}
+	<-gated.entered
+	close(gated.gate)
+	wg.Wait()
+
+	for i := range concurrent {
+		require.NoError(t, errs[i])
+		require.NotNil(t, results[i])
+		assert.Equal(t, 0, results[i].Index, "both first hits get the pinned slot")
+	}
+
+	count := 0
+	for _, c := range core.Calls() {
+		if c == "rot_0->d" {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count, "exactly one override pin for the concurrent assignment")
+
+	zCount := 0
+	for _, c := range e.LiveClients() {
+		if c.Client == "Z" {
+			zCount++
+		}
+	}
+	assert.Equal(t, 1, zCount, "exactly one record for Z")
+}
+
+func TestPerIPEvictedNodeIsNotGivenOut(t *testing.T) {
+	e, core, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+	s1, err := h.NextSlot() // candidate b on slot 1
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	h.Report(s1, AttemptDelivered)
+
+	e.mu.Lock()
+	require.True(t, e.slots[0].pendingRepin, "the dead exit's slot is evicted")
+	e.mu.Unlock()
+
+	start(t, e, "W") // newcomer
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "W", slots[2].Owner)
+	assert.Equal(t, "c", slots[2].Tag, "the newcomer gets c, never the evicted a")
+	assert.Len(t, core.Calls(), 4)
+}
+
+func TestCommonOneSharedExit(t *testing.T) {
+	e, _, _ := modeSetup(t, ModeCommon)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 4)
+	assert.Equal(t, "shared", slots[0].Owner)
+	assert.Equal(t, "a", slots[0].Tag)
+	assert.Empty(t, slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag)
+}
+
+func TestCommonRotateChangesItForAll(t *testing.T) {
+	e, _, _ := modeSetup(t, ModeCommon)
+
+	start(t, e, "X")
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.Equal(t, ClientKey(""), out.Client, "the outcome carries no client in common mode")
+	assert.Equal(t, "b", out.Node)
+	assert.False(t, out.Shared)
+
+	start(t, e, "Y") // also lands on the new shared exit
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "shared", slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag)
+}
+
+func TestCommonRotateMovesToFreeSlot(t *testing.T) {
+	e, core, _ := modeSetup(t, ModeCommon)
+
+	start(t, e, "X") // slot 0 (a)
+
+	out, err := e.RotateClient(context.Background(), "X", nil) // a -> b
+	require.NoError(t, err)
+	require.Equal(t, "b", out.Node)
+
+	out, err = e.RotateClient(context.Background(), "X", nil) // b -> c
+	require.NoError(t, err)
+	require.Equal(t, "c", out.Node)
+
+	assert.Len(t, core.Calls(), 4, "moves through free slots exec no override")
+}
+
+func TestCommonSingleSlotRepinsInPlace(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 1, ModeCommon, newFakeClock())
+	e.Update(sel("a", "b"), nil, live("a", "b"))
+	require.Len(t, core.Calls(), 1)
+
+	start(t, e, "X") // slot 0 (a)
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "b", out.Node)
+
+	calls := core.Calls()
+	require.Len(t, calls, 2)
+	assert.Equal(t, "rot_0->b", calls[1])
+
+	slots := e.LiveSlots()
+	require.Len(t, slots, 1)
+	assert.Equal(t, 0, slots[0].Index)
+	assert.Equal(t, "b", slots[0].Tag)
+	assert.Equal(t, "shared", slots[0].Owner)
+}
+
+func TestCommonDeadExitFailover(t *testing.T) {
+	e, core, _ := modeSetup(t, ModeCommon)
+
+	start(t, e, "X") // slot 0 (a)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+	s1, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	assert.Equal(t, "b", s1.Tag)
+
+	h.Report(s1, AttemptDelivered)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "shared", slots[1].Owner)
+	assert.False(t, slots[0].Pinned)
+	assert.Len(t, core.Calls(), 4)
+}
+
+func TestLiveSlotOwnerAndClientStatus(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X")
+	start(t, e, "Y")
+
+	keySel := pool.Selector{Service: "clean", Countries: []string{"DE", "NL"}}
+	_, err := e.RotateClient(context.Background(), "Y", &keySel)
+	require.NoError(t, err)
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 2)
+	assert.Equal(t, "X", clients[0].Client, "the client table is sorted")
+	assert.Equal(t, "Y", clients[1].Client)
+	assert.Equal(t, "all", clients[0].Pool)
+	assert.Equal(t, "clean/DE,NL", clients[1].Pool)
+	assert.Equal(t, "a", clients[0].Node)
+	assert.Equal(t, "c", clients[1].Node)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[0].Owner)
+	assert.Equal(t, "Y", slots[2].Owner)
+	assert.Empty(t, slots[1].Owner)
+	assert.Empty(t, slots[3].Owner)
+
+	// Common mode returns an empty client list.
+	ec, _, _ := modeSetup(t, ModeCommon)
+	start(t, ec, "X")
+	assert.Empty(t, ec.LiveClients())
+}

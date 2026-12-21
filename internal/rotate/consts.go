@@ -16,6 +16,10 @@ const (
 	handshakeTimeout = 10 * time.Second
 	idleTimeout      = 2 * time.Minute
 
+	// DefaultClientIdle releases a per-ip client after this idle time
+	// (design §4.5).
+	DefaultClientIdle = 30 * time.Minute
+
 	maxConns = 1024
 	// InternalHTTPPort is the local HTTP/CONNECT front for rotation.
 	InternalHTTPPort = 10812

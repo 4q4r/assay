@@ -35,11 +35,15 @@ type Timer interface {
 // EngineConfig is the engine constructor input.
 type EngineConfig struct {
 	Slots            int
+	Mode             Mode
 	BalancerPrefix   string
 	Selector         pool.Selector
 	SecretFile       string
 	FirstByteTimeout time.Duration
 	RepinInterval    time.Duration
+	// ClientIdle releases a per-ip client after this idle time; an unset
+	// value becomes DefaultClientIdle (per-ip only).
+	ClientIdle time.Duration
 }
 
 // EngineDeps are injected seams.
@@ -92,6 +96,7 @@ type LiveSlot struct {
 	Country     string    `json:"country"`
 	City        string    `json:"city"`
 	Pinned      bool      `json:"pinned"`
+	Owner       string    `json:"owner"`
 	Hits        uint64    `json:"hits"`
 	Failures    uint64    `json:"failures"`
 	Repins      uint64    `json:"repins"`
@@ -133,6 +138,12 @@ type Engine struct {
 	clock Clock
 	logs  io.Writer
 
+	// moveMu serializes every change of a slot's node or pin state:
+	// publication, the worker's re-pins and the request-path moves (call
+	// 27), so one balancer override is in flight at a time. Lock order is
+	// moveMu before mu, never the reverse.
+	moveMu sync.Mutex
+
 	mu          sync.Mutex
 	snapshot    atomic.Pointer[Snapshot]
 	defs        []slotDef
@@ -144,6 +155,10 @@ type Engine struct {
 	generation  uint64
 	pinnedGen   uint64
 	counters    counterTotals
+
+	mode    Mode
+	clients map[ClientKey]*owner // per-ip client records
+	shared  *owner               // common-mode shared record
 
 	repinCh   chan repinRequest
 	hookMu    sync.RWMutex
@@ -165,6 +180,14 @@ func (t realTimer) C() <-chan time.Time { return t.timer.C }
 func (t realTimer) Stop() bool          { return t.timer.Stop() }
 
 func validateEngineConfig(cfg *EngineConfig) error {
+	switch cfg.Mode {
+	case ModeCommon, ModePerIP, ModePerHit:
+	default:
+		return fmt.Errorf("rotate: EngineConfig.Mode must be one of common, per-ip or per-hit, got %q", cfg.Mode)
+	}
+	if cfg.Mode == ModePerIP && cfg.Slots < 2 {
+		return fmt.Errorf("rotate: per-ip mode requires at least 2 Slots (one slot stays free), got %d", cfg.Slots)
+	}
 	if cfg.Slots < 1 || cfg.Slots > 64 {
 		return fmt.Errorf("rotate: Slots = %d is outside 1..64", cfg.Slots)
 	}
@@ -182,6 +205,9 @@ func validateEngineConfig(cfg *EngineConfig) error {
 	}
 	if cfg.RepinInterval <= 0 {
 		cfg.RepinInterval = DefaultRepinInterval
+	}
+	if cfg.Mode == ModePerIP && cfg.ClientIdle <= 0 {
+		cfg.ClientIdle = DefaultClientIdle
 	}
 	return nil
 }
@@ -210,7 +236,7 @@ func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
 	for i := range defs {
 		defs[i] = slotDef{user: slotUser(i), pass: deriveSlotPassword(secret, i), balancer: slotBalancer(cfg.BalancerPrefix, i)} //nolint:lll // compact table
 	}
-	return &Engine{
+	engine := &Engine{
 		cfg:       cfg,
 		core:      deps.Core,
 		clock:     clock,
@@ -218,8 +244,17 @@ func New(cfg EngineConfig, deps EngineDeps) (*Engine, error) {
 		defs:      defs,
 		slots:     make([]slotRuntime, cfg.Slots),
 		cursorByK: make(map[string]int),
+		mode:      cfg.Mode,
+		clients:   make(map[ClientKey]*owner),
 		repinCh:   make(chan repinRequest, cfg.Slots*4),
-	}, nil
+	}
+	if cfg.Mode == ModeCommon {
+		// The shared exit owns the first slot (design §4.1, call 14).
+		shared := &owner{slot: 0, sel: cfg.Selector}
+		shared.lastActive.Store(clock.Now().UnixNano())
+		engine.shared = shared
+	}
+	return engine, nil
 }
 
 func (e *Engine) logf(format string, args ...any) {
@@ -264,6 +299,9 @@ func (e *Engine) Reconcile(liveTags []string) {
 }
 
 func (e *Engine) publish(candidates []pool.Candidate, reconcileOnly bool) {
+	e.moveMu.Lock()
+	defer e.moveMu.Unlock()
+
 	e.mu.Lock()
 	previous := e.snapshot.Load()
 	if reconcileOnly && previous != nil && sameCandidateTags(previous.Candidates, candidates) {
@@ -397,6 +435,9 @@ func (e *Engine) pinsAllAppliedLocked() bool {
 
 // ReapplyPins re-execs every pinned slot.
 func (e *Engine) ReapplyPins(ctx context.Context) error {
+	e.moveMu.Lock()
+	defer e.moveMu.Unlock()
+
 	e.mu.Lock()
 	type pin struct {
 		index    int
@@ -461,6 +502,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case req := <-e.repinCh:
 			e.tryRepin(ctx, req)
 		case <-ticker.C():
+			e.sweepIdleClients()
 			e.tryRepinDue(ctx)
 			ticker = e.clock.NewTimer(e.cfg.RepinInterval)
 		}
@@ -469,6 +511,9 @@ func (e *Engine) Run(ctx context.Context) {
 
 //nolint:cyclop // linear eviction reassignment branch
 func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
+	e.moveMu.Lock()
+	defer e.moveMu.Unlock()
+
 	e.mu.Lock()
 	if req.index < 0 || req.index >= len(e.slots) {
 		e.mu.Unlock()
@@ -751,6 +796,7 @@ func (e *Engine) LiveSlots() []LiveSlot {
 			Country:     slot.node.country,
 			City:        slot.node.city,
 			Pinned:      slot.pinned,
+			Owner:       e.slotOwnerLocked(i),
 			Hits:        slot.hits,
 			Failures:    slot.failures,
 			Repins:      slot.repins,
@@ -758,6 +804,23 @@ func (e *Engine) LiveSlots() []LiveSlot {
 		})
 	}
 	return out
+}
+
+// slotOwnerLocked renders the slot's owner: the client address, "shared" in
+// common mode, or "" for a free slot.
+func (e *Engine) slotOwnerLocked(index int) string {
+	if e.mode == ModeCommon {
+		if e.shared != nil && e.shared.slot == index {
+			return "shared"
+		}
+		return ""
+	}
+	for key, o := range e.clients {
+		if o.slot == index {
+			return string(key)
+		}
+	}
+	return ""
 }
 
 // Counters returns a snapshot for control/status.
