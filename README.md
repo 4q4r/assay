@@ -217,32 +217,78 @@ Every command accepts optional `-c <path>`; without it the config resolution ord
 
 ## 🔁 Rotation proxy
 
-`[rotate]` turns assay into a client-facing **rotating mixed SOCKS5/HTTP proxy** that runs inside `assay watch`. A slot is pinned to one exact pool exit and stays pinned until its exit fails. The local application keeps one proxy address while the remote service sees a rotating client identity.
+`[rotate]` turns assay into a client-facing **rotating mixed SOCKS5/HTTP proxy** that runs inside `assay watch`. A slot is pinned to one exact pool exit and stays pinned. One configuration value decides how exits are handed out — `mode`, required whenever `listen` is set, with no default:
 
-- **Exact exit through the slot balancer.** `slots` (1..64) exits each hold one selected node. Traffic enters the loopback `in-rot` inbound through a fresh upstream CONNECT carrying the slot's credentials, and the renderer routes that slot's user to the slot's own `rot_<i>` leastLoad balancer — a balancer whose literal selector matches no rendered outbound, so it can only carry the runtime override and falls back to `block` when that override is unset. The exit is that slot's node.
-- **Rotation happens on every hit.** A destination is normalized to a stable rotation key (`host:port`, lower-cased host, explicit port) that keeps its own cursor, and each hit takes the next pinned slot in ring order; a new destination starts at the global round-robin position.
-- **Retries happen on first-flight failure.** A hit retries the same destination on another pinned exit for up to three attempts. First-flight failures (no upstream bytes yet, within the bounded first-flight window) evict the failed slot and retry; after upstream bytes commit, the hit fails without evicting the slot.
-- **UDP rides SOCKS5 UDP ASSOCIATE.** The same mixed listener accepts SOCKS5 UDP ASSOCIATE and relays datagrams through the loopback rotation UDP inbound; the association ends when the control connection closes or the idle timeout expires.
+- **`common` — one exit for everybody.** Every client uses the same exit, and a rotate request changes that one exit for all of them.
+- **`per-ip` — one exit per client address.** A client is the IP address that connects to the proxy (the peer address without the port; an IPv4-mapped IPv6 address counts as its IPv4 form). Every connecting address automatically gets its own exit and its own pool, and a rotate request changes the exit of the address that sent it and nobody else's. At most `slots - 1` clients are served at once — one slot always stays free as the rotation spare — and a new client that arrives at that bound takes the slot of the least recently active client. Two clients share an exit only when every node of the pool is already in use; the rotate reply reports it with `shared: true`.
+- **`per-hit` — the previous behaviour.** Every hit takes the next pinned exit for its destination (a per-destination cursor keeps the ring position). There is no client identity, and `GET /rotate` answers `409` in this mode.
 
-Disabled (`listen` empty, the default) the block changes nothing. The full four-key config is:
+In `common` and `per-ip` a client keeps its exit: the exit changes only when the client itself asks with `GET http://IP:port/rotate?key=...`, when the exit dies while a request is being served, or when a pool wave removes the exit's node from the client's pool. A request of a client that already owns its slot never pins anything, and an established tunnel is never moved, not even by a rotate.
+
+### Rotation configuration
 
 ```toml
 [rotate]
 listen = "127.0.0.1:18080"   # mixed SOCKS5 + HTTP proxy; omit = off
-slots = 8                    # 1..64 exits kept pinned
+mode = "per-ip"              # common | per-ip | per-hit; required when listen is set
+slots = 8                    # 1..64 exits kept pinned; per-ip keeps one free (at least 2 required)
+client_idle = "30m"          # per-ip only: a client's exit is released after this idle time
+username = "proxy-user"      # proxy access pair; required for a non-loopback listen
+password = "CHANGE-ME"       # with username — both or neither
 
 [rotate.pool]
 service = "all"              # all | clean | chatgpt | netflix | youtube
 countries = []               # ISO 3166-1 alpha-2 or "unknown"; [] = any
+
+[[rotate.keys]]              # keys for GET /rotate?key=...; at least one for a non-loopback listen
+key = "CHANGE-ME-1"
+service = "all"              # optional pool filter, set on the requester by its rotate request
+countries = ["DE"]
 ```
 
-Status is available offline and live:
+Validation fails loud and names the offending key. `mode` must be present and one of the three values whenever `listen` is set — a configuration of the previous shape (no `mode`) fails to load with an error naming `rotate.mode`. `client_idle` is valid in `per-ip` only and must be greater than zero; leave it unset and the engine applies a default of 30 minutes. `slots` must be at least 2 in `per-ip` (one slot stays free) and within 1..64 otherwise. `username` and `password` are set together or not at all, neither empty. Every `[[rotate.keys]]` entry needs a non-empty, unique `key`. A key's optional `service`/`countries` filter acts in `per-ip` only: a successful rotate with a filtered key sets the requester's pool until the client is released, while in `common` a key authorizes and nothing more.
+
+### Proxy access
+
+With a `username`/`password` pair configured:
+
+- **HTTP.** Every request of a connection that has not presented a valid `Proxy-Authorization: Basic` equal to the pair is answered `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="assay-rotate"`, and the connection closes before any upstream dial. The pair may be presented on the first request of the connection or any later one; once presented and valid, the connection stays authorized for the rest of its life.
+- **SOCKS5.** The server offers username/password authentication (method `0x02`) only; wrong credentials get the failure status `0x01` and the connection closes.
+
+Without a pair nothing is required — on a loopback listener that is an open proxy for local clients, as before. A `listen` on a non-loopback address is a configuration error unless the pair AND at least one `[[rotate.keys]]` entry exist.
+
+### The rotation endpoint
+
+A client rotates its own exit with one request to the proxy listener itself:
 
 ```bash
-assay rotate status           # config-only summary, daemon not required
+curl --noproxy '*' 'http://127.0.0.1:18080/rotate?key=CHANGE-ME-1'
+```
+
+`GET` only. The endpoint is answered by the proxy itself and never forwarded — an absolute-form target whose path is `/rotate` but whose authority is some other host is an ordinary proxy request and is forwarded like any other. The answers:
+
+| Answer | When |
+| :-- | :-- |
+| `200` | Rotated. One JSON line — `{"ok":true,"mode":"per-ip","client":"127.0.0.2","node":"pool-de-01","country":"DE","city":"Frankfurt","shared":false,"rotations":1}` — where `client` is the requester's address (empty in `common`), `shared` says the pool is exhausted and the exit is shared, and `rotations` counts the client's rotate calls. |
+| `403` | Keys are configured and the `key` query parameter is missing or matches none. |
+| `405` | The method is not `GET`. |
+| `409` | `per-hit` mode rotates on every hit. |
+| `503` + `Retry-After: 1` | The pins are not applied yet, or the pool is empty. |
+| `500` | An internal engine error. |
+
+The key travels only in the `key` query parameter. The proxy never logs the request target of `/rotate` or the key, and a refused authentication attempt is counted, never throttled. Rotation never grants proxy access: `/rotate` works without the pair, and a proxy request that follows on the same connection is still refused `407` until the pair is presented.
+
+### Rotation status
+
+```bash
+assay rotate status           # offline config summary, daemon not required
 assay rotate status --live    # live slot/counter snapshot from the control socket
 assay rotate status --json    # machine-readable JSON (offline or --live)
 ```
+
+The offline line shows the listen address, the mode, the slot count, the per-ip idle time and the pool selector (`rotation: disabled (no [rotate].listen)` when off). With `--live` the output shows one line per slot with an `owner` column (the client's address, `shared` in `common`, `-` for a free slot) and, in `per-ip`, one line per client — node, country, city, pool, hits, failures, rotations and last active. The counters line includes `auth_failures`, the refused credentials and keys. `--json` prints the same data as one JSON document; the live object adds the `mode`, the per-slot `owner` fields and the `clients` array.
+
+SOCKS5 `UDP ASSOCIATE` clients relay datagrams through the exit of their control connection's client. The relay binds the address through which the client reached the proxy, so clients on other machines reach it the same way they reach the proxy, and datagrams from any other source are dropped and counted. Every relayed datagram refreshes the client's activity, so a client whose only traffic is one long UDP association is never released as idle.
 
 ### Honest limits
 
@@ -250,7 +296,11 @@ assay rotate status --json    # machine-readable JSON (offline or --live)
 2. **Exit IP reputation, ASN and geo dominate.** Rotation changes them by design; no header or User-Agent makes a flagged IP clean.
 3. **Direct UDP bypasses an HTTP proxy.** A client that sends UDP straight to an origin does not traverse rotation; only SOCKS5 UDP ASSOCIATE clients use the rotation UDP path.
 4. **UDP datagrams are capped at 8192 bytes.** Oversized or fragmented SOCKS5 UDP datagrams are dropped; clients that need larger datagrams must fragment at the application layer.
-5. **With a single pinned slot, a first-flight failure evicts nothing.** The hit fails and the slot stays pinned; the pool wave is the only cure. With two or more slots, eviction is scoped to one hit: a slot is marked for re-pin only when a later slot in the same hit delivered a byte.
+5. **With a single pinned slot, a first-flight failure evicts nothing.** The hit fails and the slot stays pinned. In `per-hit` the pool wave is the only cure; in `common` a rotate request can also move the shared exit off the dead node (in place, since no free slot exists), and `per-ip` cannot have a single slot — validation requires at least 2. With two or more slots, eviction is scoped to one hit: a slot is marked for re-pin only when a later slot in the same hit delivered a byte.
+6. **Wrong credentials and wrong keys are counted, never throttled.** Each refused attempt adds one to `auth_failures`; nothing is rate-limited or locked, and nothing is logged together with the presented value.
+7. **Clients behind one address share one exit in `per-ip`.** A client is the peer IP of its connection, so one NAT or one forwarding proxy is one address — and therefore one exit — for everyone behind it.
+8. **The rotation key travels in the URL's query string.** It can appear in the client's own logs and shell history; the proxy itself never logs it.
+9. **A dead exit is replaced only while serving a request.** The failing request itself is retried on other exits (up to three attempts in one request), and the first exit that answers becomes the client's current exit; when no candidate answers, the request fails and the client keeps its exit. An established tunnel is never moved.
 
 ## 🖥 Cross-platform
 

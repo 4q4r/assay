@@ -442,17 +442,34 @@ enabled = true
 # check_interval = "30s"
 
 # ── Rotation proxy ([rotate]): the client-facing mixed SOCKS5/HTTP proxy
-#    that runs INSIDE `assay watch`. Disabled is the shipped default: an empty
-#    listen address means no listener, no control socket, no engine — every
-#    other stage stays byte-identical to a build without rotation.
+#    that runs INSIDE `assay watch`. Disabled is the shipped default: a
+#    commented (or empty) listen address means no listener, no control
+#    socket, no engine — every other stage stays byte-identical to a build
+#    without rotation. A client that connects gets one exit and keeps it;
+#    the exit changes only on the client's own GET /rotate?key=... request
+#    or when the exit dies (mode-dependent — see README "Rotation proxy").
 #    The same listener sniffs SOCKS5 (0x05) and HTTP/CONNECT; SOCKS5 supports
 #    CONNECT and UDP ASSOCIATE (one upstream UDP ASSOCIATE per association,
-#    datagrams > 8192 bytes or fragmented datagrams dropped). The control
-#    socket and bearer token are fixed under <data_dir>/rotate/.
+#    datagrams > 8192 bytes or fragmented datagrams dropped). With a
+#    username/password pair set, HTTP requests need Proxy-Authorization
+#    (407 otherwise) and SOCKS5 offers username/password auth; a non-loopback
+#    listen requires the pair AND at least one [[rotate.keys]] entry. The
+#    control socket and bearer token are fixed under <data_dir>/rotate/.
 [rotate]
-listen = "127.0.0.1:18080"   # mixed SOCKS5 + HTTP proxy; omit = off
-slots = 8                    # 1..64 exits kept pinned
+# listen = "127.0.0.1:18080"   # mixed SOCKS5 + HTTP proxy; uncomment to enable
+# mode = "per-ip"              # common | per-ip | per-hit; REQUIRED whenever listen is set
+# slots = 8                    # 1..64 exits kept pinned; per-ip keeps one free (at least 2)
+# client_idle = "30m"          # per-ip only: a client's exit is released after this idle time
+# username = "CHANGE-ME"       # proxy access pair; both keys or neither, neither empty
+# password = "CHANGE-ME"
 
 [rotate.pool]
 service = "all"              # all | clean | chatgpt | netflix | youtube
 countries = []               # ISO 3166-1 alpha-2 or "unknown"; [] = any
+
+# [[rotate.keys]]             # closed key list for GET /rotate?key=...; at least one
+#                             # entry is required for a non-loopback listen. A key's
+#                             # optional pool filter acts in per-ip mode only.
+# key = "CHANGE-ME-1"
+# service = "all"             # optional pool filter, set on the requester by its rotate request
+# countries = ["DE"]
