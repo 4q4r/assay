@@ -2,7 +2,9 @@ package rotate
 
 import (
 	"context"
+	"io"
 	"testing"
+	"time"
 
 	"assay/internal/model"
 	"assay/internal/pool"
@@ -424,4 +426,181 @@ func TestPoolWaveKeepsUnfilteredClientsOnTheEnginePool(t *testing.T) {
 	}
 	assert.Equal(t, "all/DE", clients["X"].Pool, "the filtered client carries its pool")
 	assert.Equal(t, "all", clients["Y"].Pool, "the unfiltered client carries the global pool")
+}
+
+// TestPerIPWaveEvictsOwnedSlotWhenNodeLeavesOwnerPool pins the per-slot pool
+// scoping of publication (design §4.6): a wave that keeps the owner's node in
+// the selection while it leaves the owner's pool evicts the owned slot. The
+// node stays a member of the engine's pool here, so only a judgment against
+// the owner's own pool can produce the eviction marker; a slot judged against
+// the engine's pool would be kept pinned.
+func TestPerIPWaveEvictsOwnedSlotWhenNodeLeavesOwnerPool(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10, clean: true},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 4)
+
+	start(t, e, "X") // slot 0 (a)
+	// X's pool is the clean family: a is its only member (a is clean and no
+	// other node is).
+	setOwnerPool(t, e, pool.Selector{Service: pool.ServiceClean})
+
+	// The wave keeps every node in the selection (the engine's pool keeps a)
+	// but marks a not clean: a leaves X's clean pool.
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "c", "d"))
+
+	slots := liveSlotsByIndex(e.LiveSlots())
+	require.Contains(t, slots, 0)
+	assert.Equal(t, "X", slots[0].Owner, "the owned slot keeps its owner")
+	assert.Equal(t, "a", slots[0].Tag, "the owned slot keeps its node")
+	assert.False(t, slots[0].Pinned, "the owned slot is unpinned: its node left the owner's pool")
+	e.mu.Lock()
+	require.True(t, e.slots[0].needsRepin, "the owned slot carries the eviction marker")
+	require.True(t, e.slots[0].pendingRepin, "the owned slot carries the eviction marker")
+	e.mu.Unlock()
+	require.Len(t, core.Calls(), 4, "publication must not pin the evicted owned slot")
+
+	// The worker finds no candidate in X's clean pool: the slot keeps
+	// waiting unpinned on its old binding and the engine's pool is never
+	// consulted for it.
+	before := len(core.Calls())
+	e.tryRepin(context.Background(), repinRequest{index: 0, key: "a-key"})
+
+	calls := core.Calls()
+	assert.Len(t, calls, before, "no candidate in the owner's pool: no override may be executed")
+	assert.NotContains(t, calls, "rot_0->b")
+	assert.NotContains(t, calls, "rot_0->d", "the worker never gives the owned slot a node of another pool")
+
+	slots = liveSlotsByIndex(e.LiveSlots())
+	assert.Equal(t, "a", slots[0].Tag, "the slot stays on its old binding")
+	assert.False(t, slots[0].Pinned, "the slot stays unpinned")
+	e.mu.Lock()
+	require.True(t, e.slots[0].pendingRepin, "the slot keeps waiting")
+	e.mu.Unlock()
+}
+
+// TestReconcilePublishesOnFilteredPoolChange pins the per-pool half of
+// Reconcile's short-circuit (design §4.6): a Reconcile that changes the tag
+// list of a filtered pool while the engine pool's tag list is unchanged must
+// publish. The engine selector itself is filtered here, so the owner's pool
+// holds a node outside the engine's list and only the pool's tag list moves.
+func TestReconcilePublishesOnFilteredPoolChange(t *testing.T) {
+	core := &fakeCore{}
+	e, err := New(EngineConfig{
+		Slots:            4,
+		Mode:             ModePerIP,
+		BalancerPrefix:   "rot_",
+		Selector:         pool.Selector{Service: pool.ServiceClean},
+		SecretFile:       t.TempDir() + "/slot-secret",
+		FirstByteTimeout: 5 * time.Second,
+		RepinInterval:    10 * time.Second,
+	}, EngineDeps{Core: core, Clock: newFakeClock(), LogOut: io.Discard})
+	require.NoError(t, err)
+
+	// The engine's clean pool holds a only; b is not clean. X's pool all/NL
+	// holds b, which is outside the engine's list.
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10, clean: true},
+		ccNode{tag: "b", country: "NL", rtt: 20},
+	), nil, live("a", "b"))
+	require.Len(t, core.Calls(), 1)
+
+	start(t, e, "X") // slot 0 (a)
+	nlAll := pool.Selector{Service: pool.ServiceAll, Countries: []string{"NL"}}
+	out, err := e.RotateClient(context.Background(), "X", &nlAll)
+	require.NoError(t, err)
+	assert.Equal(t, "b", out.Node, "the NL key moves the client to the node outside the engine's list")
+
+	slots := liveSlotsByIndex(e.LiveSlots())
+	require.Equal(t, "X", slots[1].Owner)
+	require.Equal(t, "b", slots[1].Tag)
+	require.True(t, slots[1].Pinned)
+
+	// The identical wave again: an Update never short-circuits, so it
+	// publishes and stores the all/NL pool's tag list [b].
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10, clean: true},
+		ccNode{tag: "b", country: "NL", rtt: 20},
+	), nil, live("a", "b"))
+	require.Len(t, core.Calls(), 2, "the identical wave re-pins nothing")
+
+	e.mu.Lock()
+	generation := e.generation
+	e.mu.Unlock()
+
+	// The cut drops b from the live tags: the all/NL pool's tag list changes
+	// [b] -> [] while the engine's list [a] stays the same. Publication must
+	// run.
+	e.Reconcile(live("a"))
+
+	e.mu.Lock()
+	assert.Equal(t, generation+1, e.generation, "a filtered-pool-only tag change publishes")
+	e.mu.Unlock()
+
+	slots = liveSlotsByIndex(e.LiveSlots())
+	require.Equal(t, "X", slots[1].Owner)
+	assert.Equal(t, "b", slots[1].Tag, "the owned slot keeps its node")
+	assert.False(t, slots[1].Pinned, "the owned slot is unpinned: its node left the pool's live tags")
+	e.mu.Lock()
+	require.True(t, e.slots[1].needsRepin, "the owned slot carries the eviction marker")
+	require.True(t, e.slots[1].pendingRepin, "the owned slot carries the eviction marker")
+	e.mu.Unlock()
+}
+
+// TestReconcileEvictsOwnedSlotOnFilteredPoolLiveCut pins the live-tag cut of
+// filtered pools (design §4.6, R20 semantics): a Reconcile that removes a
+// node of the owner's filtered pool from the live tags while it stays in the
+// selection evicts the owned slot on that node, and the owner's rotation
+// never hands the dead node out.
+func TestReconcileEvictsOwnedSlotOnFilteredPoolLiveCut(t *testing.T) {
+	core := &fakeCore{}
+	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 4)
+
+	start(t, e, "X") // slot 0 (a)
+	setOwnerPool(t, e, deAll())
+
+	// The cut drops a from the live tags; the selection keeps a (Reconcile
+	// carries none), so only the live-tag cut can remove a from X's DE pool.
+	e.Reconcile(live("b", "c", "d"))
+
+	slots := liveSlotsByIndex(e.LiveSlots())
+	require.Contains(t, slots, 0)
+	assert.Equal(t, "X", slots[0].Owner, "the owned slot keeps its owner")
+	assert.Equal(t, "a", slots[0].Tag, "the owned slot keeps its node")
+	assert.False(t, slots[0].Pinned, "the owned slot is unpinned: the live cut removed its node from the pool")
+	e.mu.Lock()
+	require.True(t, e.slots[0].needsRepin, "the owned slot carries the eviction marker")
+	require.True(t, e.slots[0].pendingRepin, "the owned slot carries the eviction marker")
+	e.mu.Unlock()
+	require.Len(t, core.Calls(), 4, "publication must not pin the evicted owned slot")
+
+	// The owner's rotation is scoped to the DE pool cut to the live tags:
+	// only the live DE node c remains, and the dead node a is never handed
+	// out again.
+	de := deAll()
+	out, err := e.RotateClient(context.Background(), "X", &de)
+	require.NoError(t, err)
+	assert.Equal(t, "c", out.Node, "the rotation is scoped to the pool cut to the live tags: the dead node is never handed out")
+
+	slots = liveSlotsByIndex(e.LiveSlots())
+	assert.Equal(t, "X", slots[2].Owner)
+	assert.Equal(t, "c", slots[2].Tag, "the rotation lands on the live DE node")
+	assert.True(t, slots[2].Pinned)
 }
