@@ -92,6 +92,17 @@ type borrowedSlot struct {
 	prev    slotNode
 }
 
+// attemptRecord is one handed-out slot's bookkeeping: the slot handed to the
+// proxy, the node key it carries, and the attempt kind and report state. One
+// record per attempt, at most maxAttempts per hit, so the slice is
+// preallocated once per hit and never grows.
+type attemptRecord struct {
+	slot     *Slot
+	nodeKey  string
+	isCand   bool
+	reported bool
+}
+
 // ClientHit is one client request/connection rotation sequence in common and
 // per-ip modes. The first slot is the client's own exit; later slots are
 // failover candidates. The hit carries no context on purpose: request-path
@@ -101,13 +112,10 @@ type ClientHit struct {
 	key         ClientKey
 	modeErr     error
 	ownerPtr    atomic.Pointer[owner]
-	slots       []*Slot
-	nodeKeys    []string
-	cands       []bool // parallel to slots: true for failover candidates
-	reported    []bool // parallel to slots: a slot can be reported once
+	records     []attemptRecord // capacity maxAttempts, allocated in StartClientHit
 	borrowed    []borrowedSlot
 	attempts    int
-	deliveredAt int // index into slots of the delivered attempt; -1 = none
+	deliveredAt int // index into records of the delivered attempt; -1 = none
 	retrySame   bool
 	ended       bool
 }
@@ -151,7 +159,14 @@ func clientKeyFromIP(ip net.IP) (ClientKey, bool) {
 // caller's cancellation. In per-hit mode the returned hit refuses every slot
 // request.
 func (e *Engine) StartClientHit(_ context.Context, key ClientKey) *ClientHit {
-	h := &ClientHit{engine: e, key: key, deliveredAt: -1}
+	h := &ClientHit{
+		engine:      e,
+		key:         key,
+		deliveredAt: -1,
+		// The slice is allocated once here: every hit holds at most
+		// maxAttempts records, so the measured loop never calls growslice.
+		records: make([]attemptRecord, 0, maxAttempts),
+	}
 	if e.mode == ModePerHit {
 		h.modeErr = ErrModeNotAllowed
 	}
@@ -194,7 +209,7 @@ func (h *ClientHit) handOut(index int, node slotNode, isCandidate bool) (*Slot, 
 	def := e.defs[index]
 	e.slotEpoch++
 	epoch := e.slotEpoch
-	first := len(h.slots) == 0
+	first := len(h.records) == 0
 	if o := h.ownerPtr.Load(); o != nil {
 		o.lastActive.Store(e.clock.Now().UnixNano())
 		if first {
@@ -205,10 +220,7 @@ func (h *ClientHit) handOut(index int, node slotNode, isCandidate bool) (*Slot, 
 	}
 	e.mu.Unlock()
 	slot := &Slot{Index: index, User: def.user, Pass: def.pass, Balancer: def.balancer, Tag: node.tag, epoch: epoch}
-	h.slots = append(h.slots, slot)
-	h.nodeKeys = append(h.nodeKeys, node.key)
-	h.cands = append(h.cands, isCandidate)
-	h.reported = append(h.reported, false)
+	h.records = append(h.records, attemptRecord{slot: slot, nodeKey: node.key, isCand: isCandidate})
 	h.attempts++
 	if first {
 		e.counters.Hits.Add(1)
@@ -234,13 +246,12 @@ func (h *ClientHit) NextSlot() (*Slot, error) {
 	if h.attempts >= maxAttempts {
 		return nil, ErrPoolEmpty
 	}
-	if h.retrySame && len(h.slots) > 0 {
+	if h.retrySame && len(h.records) > 0 {
 		// A loopback-core failure is not evidence against the exit: the
 		// same slot is handed out again (call 25).
 		h.retrySame = false
-		last := h.slots[len(h.slots)-1]
-		wasCandidate := h.cands[len(h.slots)-1]
-		return h.handOut(last.Index, h.engine.slotNodeAt(last.Index), wasCandidate)
+		last := h.records[len(h.records)-1]
+		return h.handOut(last.slot.Index, h.engine.slotNodeAt(last.slot.Index), last.isCand)
 	}
 	if h.ownerPtr.Load() == nil {
 		return h.firstSlot()
@@ -359,9 +370,9 @@ func (h *ClientHit) failoverSlot() (*Slot, error) {
 		e.mu.Unlock()
 		return nil, ErrPoolEmpty
 	}
-	triedKeys := make(map[string]struct{}, len(h.nodeKeys))
-	for _, k := range h.nodeKeys {
-		triedKeys[k] = struct{}{}
+	triedKeys := make(map[string]struct{}, len(h.records))
+	for _, r := range h.records {
+		triedKeys[r.nodeKey] = struct{}{}
 	}
 	curKey := ""
 	if o.slot >= 0 && o.slot < len(e.slots) {
@@ -393,9 +404,9 @@ func (h *ClientHit) failoverSlot() (*Slot, error) {
 
 // triedSlotIndexes collects the slots this hit already received.
 func (h *ClientHit) triedSlotIndexes() map[int]struct{} {
-	out := make(map[int]struct{}, len(h.slots))
-	for _, s := range h.slots {
-		out[s.Index] = struct{}{}
+	out := make(map[int]struct{}, len(h.records))
+	for _, r := range h.records {
+		out[r.slot.Index] = struct{}{}
 	}
 	return out
 }
@@ -408,20 +419,20 @@ func (h *ClientHit) Report(slot *Slot, result AttemptResult) {
 		return
 	}
 	idx := -1
-	for i, s := range h.slots {
-		if s.epoch == slot.epoch && s.Index == slot.Index {
+	for i, r := range h.records {
+		if r.slot.epoch == slot.epoch && r.slot.Index == slot.Index {
 			idx = i
 			break
 		}
 	}
-	if idx < 0 || h.reported[idx] {
+	if idx < 0 || h.records[idx].reported {
 		return
 	}
-	h.reported[idx] = true
+	h.records[idx].reported = true
 	switch result {
 	case AttemptDelivered:
 		h.deliveredAt = idx
-		if h.cands[idx] {
+		if h.records[idx].isCand {
 			h.promote(idx)
 		}
 	case AttemptZeroByte, AttemptTimeout:
@@ -441,8 +452,8 @@ func (h *ClientHit) recordFailure(idx int) {
 	e.mu.Lock()
 	if o != nil {
 		o.failures++
-		if h.cands[idx] {
-			o.addUsedKey(h.nodeKeys[idx])
+		if h.records[idx].isCand {
+			o.addUsedKey(h.records[idx].nodeKey)
 		}
 	}
 	e.mu.Unlock()
@@ -458,8 +469,8 @@ func (h *ClientHit) promote(delivered int) {
 	if o == nil {
 		return
 	}
-	newIdx := h.slots[delivered].Index
-	newKey := h.nodeKeys[delivered]
+	newIdx := h.records[delivered].slot.Index
+	newKey := h.records[delivered].nodeKey
 	e.moveMu.Lock()
 	defer e.moveMu.Unlock()
 	e.mu.Lock()
@@ -801,31 +812,48 @@ func (e *Engine) dropLeastRecentlyActiveLocked() {
 // oldest first (design §4.3, §4.6). A pool with no node in the current
 // selection is an empty pool: the owner's assignment, rotation and failover
 // fail closed, with no fallback to the engine's pool. The caller holds e.mu.
+//
+// The returned slice is the engine's scratch buffer, valid until the next
+// ownerOrderLocked call: every caller consumes the order while holding e.mu
+// and never stores it (the order is recomputed on demand instead). The used
+// positions are marked once and reused by both passes: no per-call map (the
+// rotation profile names the map's hashing as the top cost of the move path)
+// and no per-used-key rescan in the append pass.
 func (e *Engine) ownerOrderLocked(o *owner) []pool.Candidate {
-	return ownerOrder(e.candidatesLocked(o.sel), o.used)
-}
-
-// ownerOrder moves the used node keys to the end of the candidate list in
-// used order (oldest first); candidates still in the list keep RTT order.
-func ownerOrder(cands []pool.Candidate, used []string) []pool.Candidate {
+	cands := e.candidatesLocked(o.sel)
+	used := o.used
 	if len(used) == 0 {
 		return cands
 	}
-	usedSet := make(map[string]struct{}, len(used))
-	for _, k := range used {
-		usedSet[k] = struct{}{}
+	if cap(e.orderSkip) < len(cands) {
+		e.orderSkip = make([]bool, len(cands))
 	}
-	out := make([]pool.Candidate, 0, len(cands))
-	for _, c := range cands {
-		if _, ok := usedSet[c.Key]; !ok {
+	skip := e.orderSkip[:len(cands)]
+	for i := range skip {
+		skip[i] = false
+	}
+	if cap(e.orderPositions) < len(used) {
+		e.orderPositions = make([]int, len(used))
+	}
+	positions := e.orderPositions[:len(used)]
+	for j, k := range used {
+		i := candidateIndex(cands, k)
+		positions[j] = i
+		if i >= 0 {
+			skip[i] = true
+		}
+	}
+	if cap(e.orderScratch) < len(cands) {
+		e.orderScratch = make([]pool.Candidate, 0, len(cands))
+	}
+	out := e.orderScratch[:0]
+	for i, c := range cands {
+		if !skip[i] {
 			out = append(out, c)
 		}
 	}
-	for _, k := range used {
-		if _, ok := usedSet[k]; !ok {
-			continue
-		}
-		if i := candidateIndex(cands, k); i >= 0 {
+	for _, i := range positions {
+		if i >= 0 {
 			out = append(out, cands[i])
 		}
 	}

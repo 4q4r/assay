@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,13 +44,16 @@ const (
 // e2eExit is one fake HTTP exit: a minimal loopback HTTP proxy in front of a
 // distinct httptest upstream. The Xray `http` outbound speaks proxy protocol,
 // so the exit must accept absolute-form requests and answer from its own
-// upstream identity.
+// upstream identity. requests counts the payloads the upstream served: it is
+// the end-of-chain evidence the proxy-authentication E2E uses to prove that
+// nothing reached the exit.
 type e2eExit struct {
 	id       string
 	tag      string
 	port     int
 	upstream *httptest.Server
 	proxy    *httptest.Server
+	requests atomic.Int64
 }
 
 func (e *e2eExit) close() {
@@ -63,7 +67,9 @@ func (e *e2eExit) close() {
 
 // e2eFixture owns the temp dir, the real core process, the fake exits and the
 // hotapply client. Every resource is released by t.Cleanup; the process is
-// killed by exact PID.
+// killed by exact PID. The slot count, the HTTP exit count and the UDP exit
+// count are one parameter (e2eNewFixtureN): the rendered configuration lists
+// rot-0..rot-(n-1) and one exit pair per slot.
 type e2eFixture struct {
 	dir        string
 	cfgPath    string
@@ -72,8 +78,8 @@ type e2eFixture struct {
 	rotPort    int
 	udpPort    int
 	apiPort    int
-	exits      [2]*e2eExit
-	udpExits   [2]*e2eUDPExit
+	exits      []*e2eExit
+	udpExits   []*e2eUDPExit
 	echoAddr   *net.UDPAddr
 	echo       *net.UDPConn
 	client     *hotapply.Client
@@ -133,11 +139,14 @@ func e2eReservePort(t *testing.T) (int, net.Listener) {
 // the Xray http outbound's upstream proxy.
 func e2eNewExit(t *testing.T, id, tag string) *e2eExit {
 	t.Helper()
+	exit := &e2eExit{id: id, tag: tag}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		exit.requests.Add(1)
 		w.Header().Set("X-Exit", id)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, id)
 	}))
+	exit.upstream = upstream
 	t.Cleanup(upstream.Close)
 
 	target, err := url.Parse(upstream.URL)
@@ -150,6 +159,7 @@ func e2eNewExit(t *testing.T, id, tag string) *e2eExit {
 		}
 		reverseProxy.ServeHTTP(w, r)
 	}))
+	exit.proxy = proxyServer
 	t.Cleanup(proxyServer.Close)
 
 	proxyURL, err := url.Parse(proxyServer.URL)
@@ -159,7 +169,8 @@ func e2eNewExit(t *testing.T, id, tag string) *e2eExit {
 	require.False(t, port >= e2eReservedPortLow && port <= e2eReservedPortHigh,
 		"fake exit port %d is inside the reserved wave band", port)
 
-	return &e2eExit{id: id, tag: tag, port: port, upstream: upstream, proxy: proxyServer}
+	exit.port = port
+	return exit
 }
 
 // e2eTunnelConnect is the exit's CONNECT surface. The Xray http outbound may
@@ -203,9 +214,20 @@ func e2eTunnelConnect(w http.ResponseWriter, r *http.Request, upstreamHost strin
 }
 
 // e2eNewFixture checks the pinned core, creates an isolated temp tree, writes
-// the config, starts `xray run` and waits for the API to answer.
+// the config, starts `xray run` and waits for the API to answer. The default
+// shape is the historical two-slot fixture.
 func e2eNewFixture(t *testing.T) *e2eFixture {
 	t.Helper()
+	return e2eNewFixtureN(t, 2)
+}
+
+// e2eNewFixtureN boots the fixture with n slots: n HTTP exits and n UDP exits
+// (exit i and UDP exit i serve slot i), so the rendered configuration lists
+// rot-0..rot-(n-1) with one exit pair per slot. Every resource is released by
+// t.Cleanup.
+func e2eNewFixtureN(t *testing.T, slots int) *e2eFixture {
+	t.Helper()
+	require.Truef(t, slots >= 1 && slots <= 64, "fixture slots %d outside 1..64", slots)
 	e2eRequirePinnedCore(t)
 
 	// The test-owned temp dir lands wherever TMPDIR points; the machine test
@@ -225,13 +247,17 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 	require.NoError(t, err)
 	require.Len(t, fixture.secret, slotSecretBytes)
 
-	fixture.exits[0] = e2eNewExit(t, "exit-01", "pool-test-01")
-	fixture.exits[1] = e2eNewExit(t, "exit-02", "pool-test-02")
+	fixture.exits = make([]*e2eExit, slots)
+	fixture.udpExits = make([]*e2eUDPExit, slots)
+	for index := range slots {
+		fixture.exits[index] = e2eNewExit(t, fmt.Sprintf("exit-%02d", index+1), fmt.Sprintf("pool-test-%02d", index+1))
+	}
 	fixture.echo, fixture.echoAddr = e2eNewEcho(t)
-	// The two UDP exits bind distinct loopback source addresses, so the echo
+	// The UDP exits bind distinct loopback source addresses, so the echo
 	// observes which exit carried the flow (design §6).
-	fixture.udpExits[0] = e2eNewUDPExit(t, "udp-exit-01", "pool-udp-01", net.IPv4(127, 0, 0, 2), fixture.echoAddr)
-	fixture.udpExits[1] = e2eNewUDPExit(t, "udp-exit-02", "pool-udp-02", net.IPv4(127, 0, 0, 3), fixture.echoAddr)
+	for index := range slots {
+		fixture.udpExits[index] = e2eNewUDPExit(t, fmt.Sprintf("udp-exit-%02d", index+1), fmt.Sprintf("pool-udp-%02d", index+1), net.IPv4(127, 0, 0, byte(index+2)), fixture.echoAddr)
+	}
 
 	rotPort, rotListener := e2eReservePort(t)
 	udpPort, udpListener := e2eReservePort(t)
@@ -300,8 +326,9 @@ func e2eNewFixture(t *testing.T) *e2eFixture {
 // user-scoped slot rules covering both inbounds, the pool observatory (required
 // by leastLoad with fallbackTag) and the API inbound.
 func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
-	accounts := make([]any, 0, 2)
-	for index := range 2 {
+	slots := len(fixture.exits)
+	accounts := make([]any, 0, slots)
+	for index := range slots {
 		accounts = append(accounts, map[string]any{
 			"user": slotUser(index),
 			"pass": deriveSlotPassword(fixture.secret, index),
@@ -329,14 +356,14 @@ func e2eConfig(fixture *e2eFixture, rotPort, apiPort int) map[string]any {
 		})
 	}
 
-	balancers := make([]any, 0, 2)
-	rules := make([]any, 0, 3)
+	balancers := make([]any, 0, slots)
+	rules := make([]any, 0, slots+1)
 	rules = append(rules, map[string]any{
 		"type":        "field",
 		"inboundTag":  []any{"api-in"},
 		"outboundTag": "api",
 	})
-	for index := range 2 {
+	for index := range slots {
 		balancers = append(balancers, map[string]any{
 			"tag":         slotBalancer("rot_", index),
 			"selector":    []any{"rot-no-live-tag"},
@@ -826,6 +853,8 @@ func TestClosedPortExitFailsAfterHandshakeE2E(t *testing.T) {
 	// connect-stage/local failure or as a no-first-byte close depends on the
 	// pinned core's transport details; either way the proxy must not strand the
 	// hit when a healthy slot exists. Slot 1 is a healthy exit.
+	fixture.exits = make([]*e2eExit, 2)
+	fixture.udpExits = make([]*e2eUDPExit, 2)
 	closedTag, closedPort := e2eNewClosedPortExit(t, "pool-dead-01")
 	fixture.exits[0] = &e2eExit{id: "dead-01", tag: closedTag, port: closedPort}
 	fixture.exits[1] = e2eNewExit(t, "exit-02", "pool-test-02")
