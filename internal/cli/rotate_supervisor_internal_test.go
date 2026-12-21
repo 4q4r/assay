@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"assay/internal/config"
+	"assay/internal/model"
 	"assay/internal/plugins"
 	"assay/internal/rotate"
 
@@ -590,4 +591,81 @@ func TestRotationSupervisorProxyAuth(t *testing.T) {
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	_, readErr := conn.Read(buf)
 	require.ErrorIs(t, readErr, io.EOF, "the server closes the connection after the challenge")
+}
+
+// TestRotationSupervisorPassesKeys pins the key wiring of newProxy: a
+// supervisor built from a configuration with keys answers 403 forbidden
+// without a key, and rotates with one — the key's pool filter lands on the
+// requester's record in the supervisor's own engine.
+func TestRotationSupervisorPassesKeys(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	cfg.Rotate.Mode = "per-ip"
+	cfg.Rotate.Slots = 2
+	cfg.Rotate.Keys = []config.RotateKeyConfig{{
+		Key:       "sup-key",
+		Service:   "all",
+		Countries: []string{"DE"},
+	}}
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, &syncWriter{})
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// The readiness snapshot consults the pipeline sink: install a pinned
+	// fake engine so the poller admits connections to the proxy (the
+	// supervisor's own engine stays the real one behind the server).
+	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+
+	// Publish two nodes into the supervisor's real engine so a rotate has a
+	// pool to pick from; the fakeRotationCore accepts the balancer overrides.
+	nodes := []model.SelectedNode{
+		{Tag: "pool-de-01", Key: "de-01-key", Country: "DE", RTTMs: 10},
+		{Tag: "pool-fr-01", Key: "fr-01-key", Country: "FR", RTTMs: 20},
+	}
+	sup.engine.Update(&model.Selection{Nodes: nodes}, nil, []string{"pool-de-01", "pool-fr-01"})
+	require.True(t, sup.engine.PinsApplied(), "the published generation is pinned")
+
+	listenAddr := sup.listener.Addr().String()
+
+	// Without a key the endpoint refuses with 403 forbidden.
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", listenAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, "GET /rotate HTTP/1.1\r\nHost: "+listenAddr+"\r\n\r\n")
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.JSONEq(t, `{"ok":false,"error":"forbidden"}`, string(body),
+		"the supervisor's endpoint refuses a missing key")
+	_ = conn.Close()
+
+	// With the key the rotation runs on the supervisor's own engine.
+	conn2, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", listenAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn2.Close() })
+	require.NoError(t, conn2.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn2, "GET /rotate?key=sup-key HTTP/1.1\r\nHost: "+listenAddr+"\r\n\r\n")
+	require.NoError(t, err)
+	resp2, err := http.ReadResponse(bufio.NewReader(conn2), &http.Request{Method: http.MethodGet})
+	require.NoError(t, err)
+	body2, err := io.ReadAll(resp2.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp2.Body.Close())
+	assert.Equal(t, http.StatusOK, resp2.StatusCode)
+	assert.JSONEq(t,
+		`{"ok":true,"mode":"per-ip","client":"127.0.0.1","node":"pool-de-01","country":"DE","city":"","shared":false,"rotations":1}`,
+		string(body2),
+		"the supervisor's endpoint rotates with the key")
+
+	clients := sup.engine.LiveClients()
+	require.Len(t, clients, 1, "the requester's record carries the key's filter")
+	assert.Equal(t, "all/DE", clients[0].Pool)
+	assert.Equal(t, "pool-de-01", clients[0].Node)
+	assert.EqualValues(t, 1, clients[0].Rotations)
 }

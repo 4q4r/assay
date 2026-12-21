@@ -266,12 +266,15 @@ func (s *rotationSupervisor) seedInitialPool() {
 // newProxy builds the client-facing server. The proxy pair flows straight
 // from the validated configuration (design §4.8): validation guarantees both
 // keys are set together and neither is empty, so an empty AuthUser here
-// means the configuration deliberately carries no pair.
+// means the configuration deliberately carries no pair. The /rotate keys
+// flow through rotateKeys: validation guarantees non-empty unique keys, and
+// a key whose filter is no filter maps to a nil pool.
 func (s *rotationSupervisor) newProxy(engine *rotate.Engine) *rotate.Server {
 	return rotate.NewServer(engine, rotate.ServerOptions{
 		LogOut:       s.logWriter(),
 		AuthUser:     s.cfg.Rotate.Username,
 		AuthPassword: s.cfg.Rotate.Password,
+		Keys:         rotateKeys(s.cfg.Rotate.Keys),
 	})
 }
 
@@ -502,6 +505,25 @@ func rotateSelector(cfg config.RotatePoolConfig) pool.Selector {
 		Service:   pool.Service(cfg.Service),
 		Countries: append([]string(nil), cfg.Countries...),
 	}
+}
+
+// rotateKeys maps [[rotate.keys]] onto the proxy's key list (design §4.6):
+// a key whose filter is no filter — service all (or unset, which the pool
+// package also reads as no constraint) and no countries — maps to a nil
+// pool, the engine's global pool.
+func rotateKeys(cfg []config.RotateKeyConfig) []rotate.RotateKey {
+	keys := make([]rotate.RotateKey, 0, len(cfg))
+	for _, entry := range cfg {
+		var sel *pool.Selector
+		if (entry.Service != "" && entry.Service != string(pool.ServiceAll)) || len(entry.Countries) > 0 {
+			sel = &pool.Selector{
+				Service:   pool.Service(entry.Service),
+				Countries: append([]string(nil), entry.Countries...),
+			}
+		}
+		keys = append(keys, rotate.RotateKey{Key: entry.Key, Pool: sel})
+	}
+	return keys
 }
 
 // readinessListener is the client-facing listener's readiness gate. The core
