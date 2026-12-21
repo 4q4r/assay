@@ -473,8 +473,9 @@ func TestRotateResponseShape(t *testing.T) {
 }
 
 // TestRotateTargetAndKeyNeverLogged pins the log rule (design §4.7, call 17):
-// on success, 403, 405 and 409 the log carries neither the key in any form
-// nor the /rotate target.
+// on success, 403, 405, 409 and the internal 500 the log carries neither the
+// key in any form nor the /rotate target, while the internal outcome still
+// logs the engine's error text (review m1).
 func TestRotateTargetAndKeyNeverLogged(t *testing.T) {
 	const (
 		endpointKey       = "pl@in-key"
@@ -508,7 +509,30 @@ func TestRotateTargetAndKeyNeverLogged(t *testing.T) {
 	_, status4, _ := readResponse(t, br4)
 	require.Equal(t, http.StatusConflict, status4)
 
-	for _, log := range []string{h.logs.String(), perHit.logs.String()} {
+	// The internal outcome (review m1): a pin the core refuses answers 500,
+	// reached on the third rotate of TestRotateEngineError500's setup — the
+	// requester owns a slot and the move needs a pin no free slot holds.
+	engineError := newEndpointHarness(t, endpointOptions{
+		slots: 2,
+		keys:  []RotateKey{{Key: endpointKey}},
+		coreFail: map[string]error{
+			"rot_0->pool-fr-01": errors.New("core: refused"),
+		},
+	})
+	conn5, br5 := dialFrom(t, engineError.addr)
+	sendGet(t, conn5, "/rotate?key="+endpointKey, engineError.addr)
+	_, status5, _ := readResponse(t, br5)
+	require.Equal(t, http.StatusOK, status5)
+	sendGet(t, conn5, "/rotate?key="+endpointKey, engineError.addr)
+	_, status6, _ := readResponse(t, br5)
+	require.Equal(t, http.StatusOK, status6)
+	sendGet(t, conn5, "/rotate?key="+endpointKey, engineError.addr)
+	_, status7, _ := readResponse(t, br5)
+	require.Equal(t, http.StatusInternalServerError, status7)
+
+	assert.Contains(t, engineError.logs.String(), "rotate: exit is not ready",
+		"the internal outcome logs the engine's error text")
+	for _, log := range []string{h.logs.String(), perHit.logs.String(), engineError.logs.String()} {
 		assert.NotContains(t, log, endpointKey, "the raw key never reaches the log")
 		assert.NotContains(t, log, endpointKeyEscape, "the escaped key never reaches the log")
 		assert.NotContains(t, log, "/rotate", "the request target never reaches the log")

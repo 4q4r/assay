@@ -130,8 +130,14 @@ func (s *Server) rotateRequest(conn net.Conn, head *Head, method, target, versio
 			return true, s.answerRotateStatus(conn, http.StatusServiceUnavailable, "Service Unavailable",
 				[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, rotateError{Error: "pool empty"}, "pool_empty")
 		}
-		return true, s.answerRotateStatus(conn, http.StatusInternalServerError, "Internal Server Error",
-			nil, rotateError{Error: "internal"}, "internal")
+		// The internal outcome logs the engine's error text (review m1):
+		// every error RotateClient returns is one of the four static
+		// sentinels, none carrying the key or the target, so call 17 holds
+		// on this path too.
+		_ = s.writeJSONStatus(conn, http.StatusInternalServerError, "Internal Server Error",
+			nil, rotateError{Error: "internal"})
+		s.logf("event=rotation_rotate mode=%s outcome=internal err=%v\n", s.mode(), err)
+		return true, false
 	}
 
 	// Success follows the client's keep-alive only when the request head
