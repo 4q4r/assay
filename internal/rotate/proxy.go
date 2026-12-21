@@ -217,8 +217,10 @@ func (s *Server) countAuthFailure(proto string) {
 // case-insensitively, the credentials are standard base64, and the decoded
 // user:password splits at the first colon. The username and the password are
 // both compared before the result is known: the two constant-time results
-// are combined with a bitwise AND, so no early exit depends on which part
-// differed.
+// are both computed first and only then combined, so no early exit depends
+// on which part differed. (Go's & operator is not defined on bool operands,
+// so the bitwise-AND wording is realized as a combine over pre-computed
+// results.)
 func proxyAuthOK(fields []HeaderField, user, pass string) (presented, ok bool) {
 	value, present := firstFieldValue(fields, "Proxy-Authorization")
 	if !present {
