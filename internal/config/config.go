@@ -1166,7 +1166,7 @@ func loadFile(path string) (*Config, []string, error) {
 	// [core] validation sees the re-homed values.
 	warnings := applyRetiredFindings(cfg, coreTable, findings)
 	syncResourceConfig(cfg)
-	if err := validate(cfg); err != nil {
+	if err := validate(cfg, rotateRaw); err != nil {
 		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	return cfg, warnings, nil
@@ -1187,8 +1187,9 @@ func formatStrictKeys(strict *toml.StrictMissingError) string {
 }
 
 // rotateRemovedTopLevelKeys is the Appendix A removed-key set for [rotate].
-// Unknown keys outside this set (and outside the four-key shape) still go
-// through the strict decoder so "never existed" keys keep their strict error.
+// Unknown keys outside this set still go through the strict decoder so
+// "never existed" keys keep their strict error. username and password left
+// the set in Task 3: they are the proxy access pair again (design §5).
 var rotateRemovedTopLevelKeys = map[string]bool{
 	"enabled":              true,
 	"bind":                 true,
@@ -1213,8 +1214,6 @@ var rotateRemovedTopLevelKeys = map[string]bool{
 	"intercept_ports":      true,
 	"intercept_bypass":     true,
 	"allow_non_loopback":   true,
-	"username":             true,
-	"password":             true,
 	"probe_max_parallel":   true,
 	"state_file":           true,
 	"mimicry":              true,
@@ -1237,14 +1236,15 @@ var rotateRemovedPoolKeys = map[string]bool{
 	"max_rtt_ms":        true,
 }
 
-const rotateMigrationHelp = "the rotation config was reduced to four keys:\n" +
+const rotateMigrationHelp = "the rotation config now requires rotate.mode when rotate.listen is set:\n" +
 	"  [rotate]\n" +
 	"  listen = \"127.0.0.1:18080\"\n" +
+	"  mode = \"per-hit\"\n" +
 	"  slots = 8\n" +
 	"  [rotate.pool]\n" +
 	"  service = \"all\"\n" +
 	"  countries = []\n" +
-	"allowed keys: listen, slots, pool.service, pool.countries\n" +
+	"allowed keys: listen, mode, slots, client_idle, username, password, pool.service, pool.countries, keys\n" +
 	"see README \"Rotation proxy\""
 
 // checkRemovedRotateKeys fails LOUD on removed [rotate] keys (Appendix A of
@@ -1309,7 +1309,7 @@ func isRemovedRotatePath(prefix, key string) bool {
 }
 
 func isAllowedRotateContainer(prefix, key string) bool {
-	return prefix == "rotate" && key == "pool"
+	return prefix == "rotate" && (key == "pool" || key == "keys")
 }
 
 // removedRotateLeafPaths reports a removed key path. For removed tables/arrays,
@@ -1950,7 +1950,7 @@ func (r ResourceConfig) UsableRAMMB() int {
 	return max(usable, 1)
 }
 
-func validate(c *Config) error {
+func validate(c *Config, rotateRaw map[string]any) error {
 	if err := validateBasics(c); err != nil {
 		return err
 	}
@@ -1990,7 +1990,7 @@ func validate(c *Config) error {
 	if err := validateProbe(c.Probe); err != nil {
 		return err
 	}
-	if err := validateRotate(c); err != nil {
+	if err := validateRotate(c, rotateRaw); err != nil {
 		return err
 	}
 	return validateNonNegative("probe.skip_fresh_within", c.Probe.SkipFreshWithin.Duration)
@@ -2352,6 +2352,17 @@ const (
 // Rotation enum spellings.
 const rotatePoolAll = "all"
 
+// rotateModePerIP is the mode the client_idle and slots-spare rules bind to.
+const rotateModePerIP = "per-ip"
+
+// rotateModes is the closed rotation-mode set (design §4.1). The lookup is
+// case-sensitive, like the pool-service vocabulary.
+var rotateModes = map[string]bool{
+	"common":  true,
+	"per-ip":  true,
+	"per-hit": true,
+}
+
 // rotatePoolServices is the closed pool-service set.
 var rotatePoolServices = map[string]bool{
 	rotatePoolAll: true,
@@ -2363,11 +2374,28 @@ var rotatePoolServices = map[string]bool{
 
 // RotateConfig is the [rotate] table: the mixed SOCKS5/HTTP rotation
 // listener that runs inside `assay watch`. Enabled state is derived from
-// Listen: an empty listen address means rotation is off.
+// Listen: an empty listen address means rotation is off. Mode is required
+// whenever Listen is set and has no default (design §4.1); ClientIdle is a
+// per-ip knob whose zero value means absent. Username/Password are the proxy
+// access pair (both or neither); Keys is the closed /rotate key list.
 type RotateConfig struct {
-	Listen string           `toml:"listen"`
-	Slots  int              `toml:"slots"`
-	Pool   RotatePoolConfig `toml:"pool"`
+	Listen     string            `toml:"listen"`
+	Mode       string            `toml:"mode"`
+	Slots      int               `toml:"slots"`
+	ClientIdle Duration          `toml:"client_idle"`
+	Username   string            `toml:"username"`
+	Password   string            `toml:"password"`
+	Pool       RotatePoolConfig  `toml:"pool"`
+	Keys       []RotateKeyConfig `toml:"keys"`
+}
+
+// RotateKeyConfig is one [[rotate.keys]] entry: a /rotate?key=... name with
+// an optional pool filter that the key's rotate request sets on the
+// requester (design §4.6).
+type RotateKeyConfig struct {
+	Key       string   `toml:"key"`
+	Service   string   `toml:"service"`
+	Countries []string `toml:"countries"`
 }
 
 // RotateEnabled reports whether the mixed rotation listener is configured.
@@ -2390,7 +2418,8 @@ type RotatePoolConfig struct {
 // applyRotateDefaults materializes the documented [rotate] defaults. raw is
 // the decoded [rotate] table: a key the document sets is never overwritten.
 // A nil raw — the configless path or a document without [rotate] — seeds
-// every key blind.
+// every key blind. mode and client_idle get NO default (design §4.1): mode
+// is required with the listener, and a zero client_idle means absent.
 func applyRotateDefaults(c *Config, raw map[string]any) {
 	r := &c.Rotate
 	if !rotateHas(raw, "slots") {
@@ -2399,6 +2428,19 @@ func applyRotateDefaults(c *Config, raw map[string]any) {
 	rawPool := rotateSubTable(raw, "pool")
 	if !rotateHas(rawPool, "service") {
 		r.Pool.Service = rotatePoolAll
+	}
+	// [[rotate.keys]] is a table array, not a table: the presence check runs
+	// against each element's own table, in the same order the strict decoder
+	// filled r.Keys.
+	rawKeys, _ := raw["keys"].([]any)
+	for i := range r.Keys {
+		if i >= len(rawKeys) {
+			break
+		}
+		elem, _ := rawKeys[i].(map[string]any)
+		if !rotateHas(elem, "service") {
+			r.Keys[i].Service = rotatePoolAll
+		}
 	}
 }
 
@@ -2531,9 +2573,12 @@ func rotateSubTable(raw map[string]any, key string) map[string]any {
 }
 
 // validateRotate enforces every rotation rule as a hard error naming the TOML
-// key. Listener checks run only for an active listener (an empty listen turns
+// key. raw is the document's folded [rotate] table (nil off the file path):
+// the proxy pair's both-or-neither rule reads the raw presence because an
+// empty value is indistinguishable from an absent key after the decode.
+// Listener checks run only for an active listener (an empty listen turns
 // the proxy off, design §4.1); every other rule always applies.
-func validateRotate(c *Config) error {
+func validateRotate(c *Config, raw map[string]any) error {
 	r := &c.Rotate
 	if r.Slots < 1 || r.Slots > rotateMaxSlots {
 		return fmt.Errorf("rotate.slots must be within 1..%d", rotateMaxSlots)
@@ -2544,10 +2589,77 @@ func validateRotate(c *Config) error {
 	if err := validateRotateCountries("rotate.pool.countries", r.Pool.Countries); err != nil {
 		return err
 	}
+	if err := validateRotateModeAndIdle(c); err != nil {
+		return err
+	}
+	if err := validateRotateAccess(r, raw); err != nil {
+		return err
+	}
 	if !c.RotateEnabled() {
 		return nil
 	}
 	return validateRotateListen(c)
+}
+
+// validateRotateModeAndIdle enforces the mode and client_idle rules in the
+// plan's order. Only the mode-required rule is listener-gated — its own text
+// demands a mode when rotate.listen is set; the remaining checks validate the
+// block's values wherever they appear, like the slots and pool checks above.
+// client_idle zero means absent (the engine applies its own per-ip default),
+// a negative value errors in per-ip, and a non-zero value outside per-ip is
+// meaningless and rejected.
+func validateRotateModeAndIdle(c *Config) error {
+	r := &c.Rotate
+	if c.RotateEnabled() && r.Mode == "" {
+		return errors.New("rotate.mode is required when rotate.listen is set: common, per-ip or per-hit")
+	}
+	if r.Mode != "" && !rotateModes[r.Mode] {
+		return errors.New("rotate.mode must be one of common, per-ip, per-hit")
+	}
+	if r.ClientIdle.Duration != 0 && r.Mode != rotateModePerIP {
+		return errors.New("rotate.client_idle is valid in per-ip mode only")
+	}
+	if r.Mode == rotateModePerIP && r.ClientIdle.Duration < 0 {
+		return errors.New("rotate.client_idle must be greater than zero")
+	}
+	if r.Mode == rotateModePerIP && r.Slots < 2 {
+		return errors.New("rotate.slots must be at least 2 in per-ip mode (one slot stays free)")
+	}
+	return nil
+}
+
+// validateRotateAccess enforces the proxy pair and the rotation key rules.
+// The pair is checked on the raw document presence (both keys or neither)
+// and, once both are present, on the decoded values (neither empty). Key
+// names must be non-empty and unique; each key's optional pool filter goes
+// through the same validators as [rotate.pool].
+func validateRotateAccess(r *RotateConfig, raw map[string]any) error {
+	uPresent := rotateHas(raw, "username")
+	pPresent := rotateHas(raw, "password")
+	if uPresent != pPresent {
+		return errors.New("rotate.username and rotate.password must be set together")
+	}
+	if uPresent && (r.Username == "" || r.Password == "") {
+		return errors.New("rotate.username and rotate.password must not be empty")
+	}
+	seen := make(map[string]int, len(r.Keys))
+	for i := range r.Keys {
+		k := &r.Keys[i]
+		if k.Key == "" {
+			return fmt.Errorf("rotate.keys[%d].key must not be empty", i)
+		}
+		if first, ok := seen[k.Key]; ok {
+			return fmt.Errorf("rotate.keys[%d].key duplicates rotate.keys[%d].key", i, first)
+		}
+		seen[k.Key] = i
+		if !rotatePoolServices[k.Service] {
+			return fmt.Errorf("rotate.keys[%d].service must be one of all, clean, chatgpt, netflix, youtube", i)
+		}
+		if err := validateRotateCountries(fmt.Sprintf("rotate.keys[%d].countries", i), k.Countries); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateRotateListen(c *Config) error {
@@ -2557,14 +2669,24 @@ func validateRotateListen(c *Config) error {
 	}
 	host, portString, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("rotate.listen must be a loopback host:port: %w", err)
+		return fmt.Errorf("rotate.listen must be a host:port: %w", err)
 	}
 	port, err := strconv.Atoi(portString)
 	if err != nil || port < rotatePortMin || port > rotatePortMax {
 		return fmt.Errorf("rotate.listen port must be within %d..%d", rotatePortMin, rotatePortMax)
 	}
+	// O11: a non-loopback bind is accepted only behind the proxy pair AND at
+	// least one rotation key. On a loopback bind both stay optional: a
+	// loopback configuration without a pair is an open proxy for local
+	// clients, as before. The pair itself is validated by validateRotateAccess
+	// (both-or-neither, neither empty), which runs before this check.
 	if !rotateIsLoopbackBind(host) {
-		return errors.New("rotate.listen must bind to a loopback address (127.0.0.1, ::1, or localhost)")
+		if c.Rotate.Username == "" || c.Rotate.Password == "" {
+			return errors.New("rotate.listen on a non-loopback address requires rotate.username and rotate.password")
+		}
+		if len(c.Rotate.Keys) == 0 {
+			return errors.New("rotate.listen on a non-loopback address requires at least one [[rotate.keys]] entry")
+		}
 	}
 	if err := validateRotateCoreCollision(port, "rotate.listen", c.Core); err != nil {
 		return err

@@ -132,6 +132,7 @@ func rotateTestConfig(t *testing.T) *config.Config {
 		DataDir: dir,
 		Rotate: config.RotateConfig{
 			Listen: "127.0.0.1:0",
+			Mode:   "per-hit",
 			Slots:  2,
 			Pool:   config.RotatePoolConfig{Service: "all"},
 		},
@@ -469,7 +470,7 @@ func TestRotateGuardRemoved(t *testing.T) {
 			HTTPPort:  corePort + 1,
 			Loglevel:  "warning",
 		},
-		Rotate: config.RotateConfig{Listen: "127.0.0.1:0"},
+		Rotate: config.RotateConfig{Listen: "127.0.0.1:0", Mode: "per-hit"},
 	}
 	done := make(chan error, 1)
 	go func() { done <- runWatch(out, cfg, dep) }()
@@ -505,6 +506,7 @@ func TestOwnRenderKnobsPopulatesRotationRender(t *testing.T) {
 		DataDir: dir,
 		Rotate: config.RotateConfig{
 			Listen: "127.0.0.1:18080",
+			Mode:   "per-hit",
 			Slots:  3,
 		},
 	}
@@ -524,4 +526,68 @@ func TestOwnRenderKnobsPopulatesRotationRender(t *testing.T) {
 	knobs2, err := ownRenderKnobs(cfg)
 	require.NoError(t, err)
 	assert.Equal(t, knobs1.Rotation.Accounts, knobs2.Rotation.Accounts)
+}
+
+// TestRotationSupervisorWiresClientIdle pins the idle wiring of newEngine
+// (part A review Minor 1): a per-ip configuration carrying client_idle
+// reaches the engine as its client-idle duration, not the engine's
+// DefaultClientIdle fallback.
+func TestRotationSupervisorWiresClientIdle(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	cfg.Rotate.Mode = "per-ip"
+	cfg.Rotate.Slots = 2
+	cfg.Rotate.ClientIdle = config.Duration{Duration: 17 * time.Minute}
+	gate := &fakeRotationGate{}
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, &syncWriter{})
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+
+	require.NotNil(t, sup.engine, "the supervisor owns a real engine")
+	assert.Equal(t, 17*time.Minute, sup.engine.ClientIdle(),
+		"the configured client_idle reaches the engine")
+}
+
+// TestRotationSupervisorProxyAuth pins the proxy pair wiring of newProxy:
+// a supervisor built from a configuration with a pair answers 407 Proxy
+// Authentication Required with the challenge field to a plain request that
+// carries no credentials.
+func TestRotationSupervisorProxyAuth(t *testing.T) {
+	cfg := rotateTestConfig(t)
+	cfg.Rotate.Username = "proxy-user"
+	cfg.Rotate.Password = "proxy-pass"
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, &syncWriter{})
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	// The readiness snapshot consults the pipeline sink: install a pinned
+	// fake engine so the poller admits connections to the proxy (the
+	// supervisor's own engine stays the real one behind the server).
+	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
+
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, "GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
+	assert.Equal(t, `Basic realm="assay-rotate"`, resp.Header.Get("Proxy-Authenticate"),
+		"the 407 carries the challenge realm")
+	require.True(t, resp.Close, "the challenge closes the connection")
+
+	// The challenge's Connection: close is consumed by net/http's response
+	// parsing, so the close is asserted on the wire: the body is drained
+	// through the response reader first, then the next raw read reports the
+	// server's FIN.
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	buf := make([]byte, 64)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, readErr := conn.Read(buf)
+	require.ErrorIs(t, readErr, io.EOF, "the server closes the connection after the challenge")
 }

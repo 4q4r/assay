@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,19 +16,23 @@ import (
 )
 
 const (
-	socks5Version         = 0x05
-	socks5MethodNoAuth    = 0x00
-	socks5MethodNoAccept  = 0xff
-	socks5CmdConnect      = 0x01
-	socks5CmdBind         = 0x02
-	socks5CmdAssociate    = 0x03
-	socks5AtypIPv4        = 0x01
-	socks5AtypDomain      = 0x03
-	socks5AtypIPv6        = 0x04
-	socks5ReplyOK         = 0x00
-	socks5ReplyFail       = 0x01
-	socks5ReplyCmdNotSup  = 0x07
-	socks5ReplyAddrNotSup = 0x08
+	socks5Version           = 0x05
+	socks5MethodNoAuth      = 0x00
+	socks5MethodUserPass    = 0x02
+	socks5MethodNoAccept    = 0xff
+	socks5AuthVersion       = 0x01
+	socks5AuthStatusSuccess = 0x00
+	socks5AuthStatusFailure = 0x01
+	socks5CmdConnect        = 0x01
+	socks5CmdBind           = 0x02
+	socks5CmdAssociate      = 0x03
+	socks5AtypIPv4          = 0x01
+	socks5AtypDomain        = 0x03
+	socks5AtypIPv6          = 0x04
+	socks5ReplyOK           = 0x00
+	socks5ReplyFail         = 0x01
+	socks5ReplyCmdNotSup    = 0x07
+	socks5ReplyAddrNotSup   = 0x08
 )
 
 func (s *Server) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.Reader) {
@@ -66,12 +71,70 @@ func (s *Server) socks5Handshake(conn net.Conn, br *bufio.Reader) error {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return err
 	}
+	if s.authConfigured() {
+		// With a pair the server offers the RFC 1929 username/password
+		// method only (design §4.8); a client whose method list lacks it is
+		// refused with 0xff as today.
+		if !slices.Contains(methods, socks5MethodUserPass) {
+			_, _ = conn.Write([]byte{socks5Version, socks5MethodNoAccept})
+			return errors.New("socks5: no acceptable auth method")
+		}
+		if _, err := conn.Write([]byte{socks5Version, socks5MethodUserPass}); err != nil {
+			return err
+		}
+		if !socks5UserPassAuth(conn, br, s.authUser, s.authPassword) {
+			s.countAuthFailure("socks5")
+			return errors.New("socks5: username/password authentication failed")
+		}
+		return nil
+	}
 	if slices.Contains(methods, socks5MethodNoAuth) {
 		_, err := conn.Write([]byte{socks5Version, socks5MethodNoAuth})
 		return err
 	}
 	_, _ = conn.Write([]byte{socks5Version, socks5MethodNoAccept})
 	return errors.New("socks5: no acceptable auth method")
+}
+
+// socks5UserPassAuth runs the RFC 1929 username/password sub-negotiation for
+// the just-selected 0x02 method: version 0x01, one-byte lengths, then the
+// username and the password. The reply is 0x01 0x00 on success; on wrong
+// credentials it is 0x01 0x01 and the caller closes the connection. Both
+// parts are always compared before the result is known: the two
+// constant-time results are both computed first and only then combined, so
+// no early exit depends on which part differed. Protocol garbage — a wrong
+// version or a truncated message — answers nothing and reports a failure.
+//
+//nolint:nonamedreturns // the plan pins this exact signature: (ok bool)
+func socks5UserPassAuth(conn net.Conn, br *bufio.Reader, user, pass string) (ok bool) {
+	ver, err := br.ReadByte()
+	if err != nil || ver != socks5AuthVersion {
+		return false
+	}
+	ulen, err := br.ReadByte()
+	if err != nil {
+		return false
+	}
+	uname := make([]byte, ulen)
+	if _, err := io.ReadFull(br, uname); err != nil {
+		return false
+	}
+	plen, err := br.ReadByte()
+	if err != nil {
+		return false
+	}
+	passwd := make([]byte, plen)
+	if _, err := io.ReadFull(br, passwd); err != nil {
+		return false
+	}
+	userMatch := subtle.ConstantTimeCompare(uname, []byte(user)) == 1
+	passMatch := subtle.ConstantTimeCompare(passwd, []byte(pass)) == 1
+	if userMatch && passMatch {
+		_, err := conn.Write([]byte{socks5AuthVersion, socks5AuthStatusSuccess})
+		return err == nil
+	}
+	_, _ = conn.Write([]byte{socks5AuthVersion, socks5AuthStatusFailure})
+	return false
 }
 
 func (s *Server) readSOCKS5Request(br *bufio.Reader) (byte, string, error) {

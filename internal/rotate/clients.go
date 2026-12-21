@@ -161,6 +161,12 @@ func (e *Engine) StartClientHit(_ context.Context, key ClientKey) *ClientHit {
 // Mode returns the configured rotation mode.
 func (e *Engine) Mode() Mode { return e.mode }
 
+// ClientIdle returns the configured per-ip idle timeout: the value the
+// configuration carried, or the DefaultClientIdle the engine substituted for
+// an unset value (validateEngineConfig). It is the engine-side echo the
+// supervisor wiring is tested against.
+func (e *Engine) ClientIdle() time.Duration { return e.cfg.ClientIdle }
+
 // ownerRecordLocked returns the owner record for the key: the shared record
 // in common mode, the per-ip record otherwise.
 func (e *Engine) ownerRecordLocked(key ClientKey) *owner {
