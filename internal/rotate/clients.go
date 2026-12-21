@@ -508,7 +508,10 @@ func (h *ClientHit) promote(delivered int) {
 	}
 	e.mu.Unlock()
 	if newIdx != oldIdx {
-		e.markDelivered(oldIdx)
+		// promote holds moveMu here (e.mu was released above): the inner
+		// variant applies the marker under the move lock without retaking
+		// it.
+		e.markDeliveredLocked(oldIdx)
 	}
 	h.restoreBorrowed(newIdx)
 }

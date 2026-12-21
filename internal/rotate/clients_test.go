@@ -1063,6 +1063,101 @@ func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
 	})
 }
 
+// TestMarkDeliveredNotClearedByRepinInFlight pins the move-lock discipline
+// of markDelivered (final review B m1): the eviction marker a delivery sets
+// must survive a worker re-pin that is in flight for the same slot, and a
+// later tick must re-pin the slot to an unused node. The gated fake core
+// holds the worker inside its core call while markDelivered is called, so
+// the final state — not timing — discriminates the orderings.
+func TestMarkDeliveredNotClearedByRepinInFlight(t *testing.T) {
+	core := &fakeCore{fail: map[string]error{"rot_0->n1": errors.New("core down")}}
+	clock := newFakeClock()
+	e := testEngineMode(t, core, 2, ModePerHit, clock)
+	e.Update(sel("n1", "n2", "n3"), nil, live("n1", "n2", "n3"))
+	// The failed publication pin leaves slot 0 unpinned with needsRepin and
+	// no eviction marker; n3 is the pool's unused node.
+	e.mu.Lock()
+	require.False(t, e.slots[0].pinned)
+	require.True(t, e.slots[0].needsRepin)
+	require.False(t, e.slots[0].pendingRepin)
+	e.mu.Unlock()
+
+	// The worker's re-pin of slot 0 must SUCCEED: only the success branch of
+	// the worker's post-core section clears the eviction marker, so the
+	// interleaving under test needs a completing re-pin.
+	core.mu.Lock()
+	delete(core.fail, "rot_0->n1")
+	core.mu.Unlock()
+
+	gated := &gatedCore{core: core, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	e.core = gated
+
+	waitDone := func(t *testing.T, done <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(gatedWaitBound):
+			t.Fatalf("%s did not return within %s", what, gatedWaitBound)
+		}
+	}
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		e.tryRepin(context.Background(), repinRequest{index: 0, key: "n1-key"})
+	}()
+	gateEntered(t, gated) // the worker has read the slot's state and is inside its core call
+
+	mdDone := make(chan struct{})
+	go func() {
+		defer close(mdDone)
+		e.markDelivered(0) // the public entry, as Hit.Report calls it
+	}()
+
+	// Give the call its chance to run while the worker is gated: without the
+	// fix it applies inside the worker's core-call window and returns; with
+	// the fix it waits for the move lock the worker holds and cannot finish.
+	// The gate opens afterwards either way; every assertion below reads the
+	// final state, not the timing of this window.
+	select {
+	case <-mdDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(gated.gate) // the worker's core call returns
+	waitDone(t, workerDone, "the worker's re-pin")
+	waitDone(t, mdDone, "the markDelivered call")
+
+	// The eviction marker must have survived the worker's completed re-pin.
+	e.mu.Lock()
+	st := e.slots[0]
+	queued := len(e.repinCh)
+	e.mu.Unlock()
+	assert.False(t, st.pinned, "the delivery's marker unpins the slot again")
+	assert.True(t, st.needsRepin, "the slot still carries the re-pin need")
+	assert.True(t, st.pendingRepin, "the eviction marker survives the in-flight re-pin")
+	assert.Equal(t, 1, queued, "the marker enqueued exactly one re-pin request")
+
+	// A later tick re-pins the evicted slot to the unused node: the worker's
+	// own re-pin set lastRepin, so the tick must fall outside the worker's
+	// re-pin rate limit.
+	clock.Advance(e.cfg.RepinInterval)
+	e.tryRepinDue(context.Background())
+	calls := core.Calls()
+	require.NotEmpty(t, calls)
+	assert.Equal(t, "rot_0->n3", calls[len(calls)-1], "the tick re-pins the slot to the unused node")
+	e.mu.Lock()
+	st = e.slots[0]
+	e.mu.Unlock()
+	assert.True(t, st.pinned)
+	assert.False(t, st.pendingRepin)
+	slots := e.LiveSlots()
+	byIndex := map[int]LiveSlot{}
+	for _, s := range slots {
+		byIndex[s.Index] = s
+	}
+	assert.Equal(t, "n3", byIndex[0].Tag, "the slot is pinned to the unused node")
+}
+
 func TestPerIPEvictedNodeIsNotGivenOut(t *testing.T) {
 	e, core, _ := modeSetup(t, ModePerIP)
 
