@@ -719,6 +719,54 @@ func (c *gatedCore) ListOutbounds(ctx context.Context) ([]string, error) {
 	return c.core.ListOutbounds(ctx)
 }
 
+// gatedWaitBound is the fail-fast bound of the gated-core tests: a gate that
+// never fires (a regression that stops the core call or the waiting hit)
+// must produce a loud failure within seconds, not the package timeout.
+const gatedWaitBound = 5 * time.Second
+
+// gateEntered waits for the gated core's call to start, failing within
+// gatedWaitBound when the gate never fires.
+func gateEntered(t *testing.T, c *gatedCore) {
+	t.Helper()
+	select {
+	case <-c.entered:
+	case <-time.After(gatedWaitBound):
+		t.Fatalf("the gated core call never started within %s", gatedWaitBound)
+	}
+}
+
+// recvWithin receives one value from ch into dst, failing within bound when
+// the producer never returns. The bound keeps every wait on a gated fake
+// core loud: the failure names the missing result instead of hanging the
+// package.
+func recvWithin[T any](t *testing.T, ch <-chan T, bound time.Duration, dst *T, what string) {
+	t.Helper()
+	select {
+	case value := <-ch:
+		*dst = value
+		return
+	case <-time.After(bound):
+	}
+	t.Fatalf("%s did not return within %s", what, bound)
+}
+
+// waitGroupWithin waits for wg, failing within bound when a member goroutine
+// never returns.
+func waitGroupWithin(t *testing.T, wg *sync.WaitGroup, bound time.Duration, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(bound):
+	}
+	t.Fatalf("%s did not finish within %s", what, bound)
+}
+
 func TestPerIPConcurrentFirstHitsAssignOnce(t *testing.T) {
 	core := &fakeCore{}
 	e := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
@@ -763,9 +811,9 @@ func TestPerIPConcurrentFirstHitsAssignOnce(t *testing.T) {
 			results[i], errs[i] = s, err
 		}(i)
 	}
-	<-gated.entered
+	gateEntered(t, gated)
 	close(gated.gate)
-	wg.Wait()
+	waitGroupWithin(t, &wg, gatedWaitBound, "the concurrent first hits")
 
 	for i := range concurrent {
 		require.NoError(t, errs[i])
@@ -809,7 +857,7 @@ func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
 			out, err := e.RotateClient(context.Background(), "", nil)
 			rotCh <- rotateResult{out, err}
 		}()
-		<-gated.entered // the rot_0->b pin is in flight: slot 0 is unpinned
+		gateEntered(t, gated) // the rot_0->b pin is in flight: slot 0 is unpinned
 
 		type hitResult struct {
 			slot *Slot
@@ -829,11 +877,13 @@ func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
 		}
 
 		close(gated.gate)
-		rot := <-rotCh
+		var rot rotateResult
+		recvWithin(t, rotCh, gatedWaitBound, &rot, "the rotate call")
 		require.NoError(t, rot.err)
 		assert.Equal(t, "b", rot.out.Node)
 
-		hr := <-hitCh
+		var hr hitResult
+		recvWithin(t, hitCh, gatedWaitBound, &hr, "the waiting hit")
 		require.NoError(t, hr.err)
 		require.NotNil(t, hr.slot)
 		assert.Equal(t, 0, hr.slot.Index)
@@ -853,7 +903,7 @@ func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
 			_, err := e.RotateClient(context.Background(), "", nil)
 			rotErr <- err
 		}()
-		<-gated.entered // the rot_0->b pin is in flight: slot 0 is unpinned
+		gateEntered(t, gated) // the rot_0->b pin is in flight: slot 0 is unpinned
 
 		hitErr := make(chan error, 1)
 		go func() {
@@ -869,8 +919,12 @@ func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
 		}
 
 		close(gated.gate)
-		require.ErrorIs(t, <-rotErr, ErrNotReady)
-		require.ErrorIs(t, <-hitErr, ErrNotReady)
+		var rotErrValue error
+		var hitErrValue error
+		recvWithin(t, rotErr, gatedWaitBound, &rotErrValue, "the rotate call")
+		recvWithin(t, hitErr, gatedWaitBound, &hitErrValue, "the waiting hit")
+		require.ErrorIs(t, rotErrValue, ErrNotReady)
+		require.ErrorIs(t, hitErrValue, ErrNotReady)
 	})
 }
 

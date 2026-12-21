@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,6 +32,37 @@ import (
 // the other fixture tests, keeps every hop on loopback, and doubles as the
 // pprof workload for the Task 7 profiling pass.
 func TestMixedListenerWorkloadE2E(t *testing.T) {
+	runModesWorkload(t, ModePerHit, 0)
+}
+
+// TestModesWorkloadE2E drives the same workload in every rotation mode, one
+// subtest per mode (plan Task 7): per-hit keeps the strict rotation-order
+// assertions, common and per-ip assert the mode's own shape — one shared exit
+// in common, one sticky client exit in per-ip — without the rotation-order
+// contract. The rounds knob (ASSAY_ROTATE_WORKLOAD_ROUNDS) keeps working in
+// every mode.
+func TestModesWorkloadE2E(t *testing.T) {
+	for _, mode := range []Mode{ModePerHit, ModeCommon, ModePerIP} {
+		t.Run(string(mode), func(t *testing.T) {
+			// per-ip identifies the client by its source address; the other
+			// modes need no identity, so the workload dials unbound.
+			source := byte(0)
+			if mode == ModePerIP {
+				source = 2
+			}
+			runModesWorkload(t, mode, source)
+		})
+	}
+}
+
+// runModesWorkload boots the two-slot fixture and drives the workload in the
+// given mode. source != 0 binds every client connection to 127.0.0.source
+// (the per-ip client identity); 0 dials without an explicit source.
+func runModesWorkload(t *testing.T, mode Mode, source byte) {
+	t.Helper()
+	if source != 0 && runtime.GOOS != "linux" {
+		t.Skip("client source addresses need Linux loopback semantics")
+	}
 	fixture := e2eNewFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
@@ -38,7 +70,7 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	var logs safeLog
 	engine, err := New(EngineConfig{
 		Slots:            2,
-		Mode:             ModePerHit,
+		Mode:             mode,
 		BalancerPrefix:   "rot_",
 		Selector:         pool.Selector{Service: pool.ServiceAll},
 		SecretFile:       fixture.secretPath,
@@ -86,8 +118,9 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	rounds := workloadRounds(t)
 
 	// Phase 1: plain-HTTP hits through the mixed listener. Every fresh
-	// connection is one hit, and consecutive hits must walk the pinned exit
-	// set in rotation order.
+	// connection is one hit. In per-hit mode consecutive hits must walk the
+	// pinned exit set in rotation order; in common and per-ip the single
+	// client (or the shared exit) keeps one exit for every hit.
 	const httpHits = 200
 	// Phase 2: CONNECT hits tunnel through the same pinned exits. The tunnel
 	// payload is a plain GET the fixture exit's upstream answers, so the
@@ -95,8 +128,12 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	const connectHits = 200
 	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
-		Timeout:   10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+			DialContext:       sourceDialContext(source),
+		},
+		Timeout: 10 * time.Second,
 	}
 	t.Cleanup(client.CloseIdleConnections)
 	totalHits := 0
@@ -119,13 +156,13 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 			}
 			httpExits = append(httpExits, resp.Header.Get("X-Exit"))
 		}
-		assertRotationOrder(t, httpExits, "plain_http", fixture.stderr.tail())
+		assertWorkloadExits(t, mode, httpExits, "plain_http", fixture.stderr.tail())
 
 		connectExits := make([]string, 0, connectHits)
 		for i := range connectHits {
-			connectExits = append(connectExits, connectWorkloadHit(ctx, t, ln.Addr().String(), i, fixture))
+			connectExits = append(connectExits, connectWorkloadHit(ctx, t, ln.Addr().String(), i, fixture, source))
 		}
-		assertRotationOrder(t, connectExits, "connect", fixture.stderr.tail())
+		assertWorkloadExits(t, mode, connectExits, "connect", fixture.stderr.tail())
 		totalHits += httpHits + connectHits
 	}
 
@@ -135,15 +172,24 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_0", "pool-udp-01"), "core log:\n%s", fixture.stderr.tail())
 	require.NoErrorf(t, fixture.client.OverrideBalancerTarget(ctx, "rot_1", "pool-udp-02"), "core log:\n%s", fixture.stderr.tail())
 
-	payload, source := udpAssociateWorkloadRoundTrip(ctx, t, ln.Addr().String(), fixture)
-	assert.Equal(t, fixture.echoAddr.String(), source.String(),
+	payload, replySource := udpAssociateWorkloadRoundTrip(ctx, t, ln.Addr().String(), fixture, source)
+	assert.Equal(t, fixture.echoAddr.String(), replySource.String(),
 		"the reply must carry the origin's (echo's) address")
 	assert.Contains(t, string(payload), "echo=ping-workload",
 		"the echo must return the original payload")
 	exitPayload := string(payload)
-	assert.True(t,
-		strings.Contains(exitPayload, "exit=127.0.0.2") || strings.Contains(exitPayload, "exit=127.0.0.3"),
-		"the datagram must leave through one of the pinned UDP exits; payload %q", exitPayload)
+	if mode == ModePerHit {
+		// The cursor hands the association any pinned slot; the datagram
+		// leaves through one of the two pinned UDP exits.
+		assert.True(t,
+			strings.Contains(exitPayload, "exit=127.0.0.2") || strings.Contains(exitPayload, "exit=127.0.0.3"),
+			"the datagram must leave through one of the pinned UDP exits; payload %q", exitPayload)
+	} else {
+		// Common and per-ip own slot 0: the association's datagram leaves
+		// through udp-exit-01 bound to 127.0.0.2.
+		assert.Contains(t, exitPayload, "exit=127.0.0.2",
+			"the datagram must leave through slot 0's UDP exit; payload %q", exitPayload)
+	}
 
 	counters := engine.Counters()
 	assert.GreaterOrEqual(t, counters.Hits, uint64(totalHits),
@@ -151,6 +197,37 @@ func TestMixedListenerWorkloadE2E(t *testing.T) {
 	assert.EqualValues(t, 0, counters.Retries, "a healthy workload must not retry")
 	assert.EqualValues(t, 0, counters.HitsFailed, "a healthy workload must not fail hits")
 	assert.EqualValues(t, 1, counters.UDPAssociations, "exactly one association")
+}
+
+// sourceDialContext returns a DialContext that binds client connections to
+// 127.0.0.source when source != 0, and the default dialer otherwise.
+func sourceDialContext(source byte) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		var d net.Dialer
+		if source != 0 {
+			d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, source)}
+		}
+		return d.DialContext(ctx, network, address)
+	}
+}
+
+// assertWorkloadExits checks one phase's exit sequence. per-hit keeps the
+// strict rotation-order assertion; common and per-ip assert the mode's
+// stability instead: every hit of the single client (or shared exit) lands on
+// the same exit.
+func assertWorkloadExits(t *testing.T, mode Mode, exits []string, phase, coreLog string) {
+	t.Helper()
+	if mode == ModePerHit {
+		assertRotationOrder(t, exits, phase, coreLog)
+		return
+	}
+	unique := make(map[string]struct{}, 2)
+	for i, exit := range exits {
+		require.NotEmptyf(t, exit, "%s hit %d carried no exit; core log:\n%s", phase, i, coreLog)
+		unique[exit] = struct{}{}
+	}
+	require.Lenf(t, unique, 1, "%s hits must keep one exit in %s mode, got %v; core log:\n%s",
+		phase, mode, unique, coreLog)
 }
 
 // workloadRounds reads the profiling repetition knob documented at the call
@@ -188,11 +265,15 @@ func assertRotationOrder(t *testing.T, exits []string, phase, coreLog string) {
 }
 
 // connectWorkloadHit drives one client CONNECT through the mixed listener and
-// returns the X-Exit the tunneled response carries. The fixture's core log is
-// a 64 KiB copy, so it is formatted only on failure paths.
-func connectWorkloadHit(ctx context.Context, t *testing.T, addr string, index int, fixture *e2eFixture) string {
+// returns the X-Exit the tunneled response carries. source != 0 binds the
+// client connection to 127.0.0.source. The fixture's core log is a 64 KiB
+// copy, so it is formatted only on failure paths.
+func connectWorkloadHit(ctx context.Context, t *testing.T, addr string, index int, fixture *e2eFixture, source byte) string {
 	t.Helper()
 	var d net.Dialer
+	if source != 0 {
+		d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, source)}
+	}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		require.Failf(t, "connect dial failed", "connect hit %d; core log:\n%s", index, fixture.stderr.tail())
@@ -237,10 +318,18 @@ func connectWorkloadHit(ctx context.Context, t *testing.T, addr string, index in
 
 // udpAssociateWorkloadRoundTrip opens one SOCKS5 UDP ASSOCIATE through the
 // mixed listener, sends one datagram to the shared echo and returns the reply
-// payload with its source address.
-func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr string, fixture *e2eFixture) ([]byte, *net.UDPAddr) {
+// payload with its source address. source != 0 binds the control connection
+// and the client's UDP socket to 127.0.0.source (the per-ip client identity
+// whose datagrams the association accepts).
+func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr string, fixture *e2eFixture, source byte) ([]byte, *net.UDPAddr) {
 	t.Helper()
+	if source != 0 && runtime.GOOS != "linux" {
+		t.Skip("client source addresses need Linux loopback semantics")
+	}
 	var d net.Dialer
+	if source != 0 {
+		d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, source)}
+	}
 	control, err := d.DialContext(ctx, "tcp", addr)
 	require.NoErrorf(t, err, "associate dial failed; core log:\n%s", fixture.stderr.tail())
 	defer func() { _ = control.Close() }()
@@ -272,7 +361,14 @@ func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr strin
 		Port: int(binary.BigEndian.Uint16(portBuf)),
 	}
 
-	clientUDP := mustUDPListener(t)
+	var clientUDP *net.UDPConn
+	if source != 0 {
+		clientUDP, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, source), Port: 0})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = clientUDP.Close() })
+	} else {
+		clientUDP = mustUDPListener(t)
+	}
 	frame := encodeSOCKS5UDPDatagram(fixture.echoAddr, []byte("ping-workload"))
 	_, err = clientUDP.WriteToUDP(frame, relayAddr)
 	require.NoError(t, err)
@@ -280,9 +376,9 @@ func udpAssociateWorkloadRoundTrip(ctx context.Context, t *testing.T, addr strin
 	buf := make([]byte, 4096)
 	n, _, err := clientUDP.ReadFromUDP(buf)
 	require.NoErrorf(t, err, "no UDP reply; core log:\n%s", fixture.stderr.tail())
-	payload, source, frag, ok := decodeSOCKS5UDPDatagram(ctx, buf[:n])
+	payload, replySource, frag, ok := decodeSOCKS5UDPDatagram(ctx, buf[:n])
 	require.True(t, ok, "reply datagram not decodable")
 	require.EqualValues(t, 0, frag, "reply must not be fragmented")
-	require.NotNil(t, source)
-	return payload, source
+	require.NotNil(t, replySource)
+	return payload, replySource
 }
