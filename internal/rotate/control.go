@@ -253,6 +253,7 @@ type controlCounterStatus struct {
 	PinsApplied     uint64 `json:"pins_applied"`
 	PinFailures     uint64 `json:"pin_failures"`
 	PoolEmpty       uint64 `json:"pool_empty"`
+	AuthFailures    uint64 `json:"auth_failures"`
 	UDPAssociations uint64 `json:"udp_associations"`
 }
 

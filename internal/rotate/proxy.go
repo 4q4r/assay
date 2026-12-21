@@ -3,6 +3,7 @@ package rotate
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -24,6 +25,9 @@ const (
 	proxyByteCeiling       = 1 << 30
 	proxyStartLineHTTP11   = "HTTP/1.1"
 	proxyUpgradeRelayGrace = time.Second
+	// proxyAuthRealm is the challenge realm of the client-facing proxy pair
+	// (design §4.8).
+	proxyAuthRealm = "assay-rotate"
 )
 
 var (
@@ -40,6 +44,11 @@ type ServerOptions struct {
 	Dial             func(ctx context.Context, network, address string) (net.Conn, error)
 	IdleTimeout      time.Duration
 	HandshakeTimeout time.Duration
+	// AuthUser and AuthPassword are the client-facing proxy pair (design
+	// §4.8). An empty AuthUser configures no pair: every request is proxied
+	// without credentials.
+	AuthUser     string
+	AuthPassword string
 }
 
 // Server is the client-facing mixed rotation proxy.
@@ -54,6 +63,8 @@ type Server struct {
 	activeConns      atomic.Int64
 	idleTimeout      time.Duration
 	handshakeTimeout time.Duration
+	authUser         string
+	authPassword     string
 }
 
 // NewServer builds the client-facing rotation proxy.
@@ -79,6 +90,8 @@ func NewServer(engine *Engine, opts ServerOptions) *Server {
 		startedAt:        opts.Clock.Now(),
 		idleTimeout:      opts.IdleTimeout,
 		handshakeTimeout: opts.HandshakeTimeout,
+		authUser:         opts.AuthUser,
+		authPassword:     opts.AuthPassword,
 	}
 }
 
@@ -179,6 +192,77 @@ func (s *Server) clientFacingIP(conn net.Conn) net.IP {
 		return v4
 	}
 	return addr.IP
+}
+
+// authConfigured reports whether a client-facing proxy pair is configured
+// (design §4.8): an empty user means no pair.
+func (s *Server) authConfigured() bool {
+	return s.authUser != ""
+}
+
+// countAuthFailure counts one refused authentication attempt and logs the
+// event name and the protocol only: the presented value never reaches the
+// log (design §4.8 — counted, never throttled, never logged with the value).
+func (s *Server) countAuthFailure(proto string) {
+	if s.engine != nil {
+		s.engine.counters.AuthFailures.Add(1)
+	}
+	s.logf("event=rotation_auth_failed proto=%s", proto)
+}
+
+// proxyAuthOK evaluates a presented Proxy-Authorization field against the
+// configured pair. presented reports whether the request carried the field
+// at all (a missing field is a first challenge, not a failure); ok reports
+// whether the presented Basic credentials match. The scheme is matched
+// case-insensitively, the credentials are standard base64, and the decoded
+// user:password splits at the first colon. The username and the password are
+// both compared before the result is known: the two constant-time results
+// are combined with a bitwise AND, so no early exit depends on which part
+// differed.
+func proxyAuthOK(fields []HeaderField, user, pass string) (presented, ok bool) {
+	value, present := firstFieldValue(fields, "Proxy-Authorization")
+	if !present {
+		return false, false
+	}
+	scheme, credentials, found := strings.Cut(value, " ")
+	if !found || !strings.EqualFold(scheme, "Basic") {
+		return true, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(credentials))
+	if err != nil {
+		return true, false
+	}
+	name, secret, hasColon := strings.Cut(string(decoded), ":")
+	if !hasColon {
+		return true, false
+	}
+	userMatch := subtle.ConstantTimeCompare([]byte(name), []byte(user)) == 1
+	passMatch := subtle.ConstantTimeCompare([]byte(secret), []byte(pass)) == 1
+	return true, userMatch && passMatch
+}
+
+// authorizeRequest enforces the proxy pair on one request of a connection
+// that is not authorized yet (design §4.8). A connection of a server
+// without a pair is never refused. A valid Basic field authorizes the
+// connection for the rest of its life (*authorized is set). A refused
+// request is answered 407 with the challenge field; the session then
+// returns, which closes the connection before any upstream dial.
+func (s *Server) authorizeRequest(conn net.Conn, head *Head, authorized *bool) bool {
+	if *authorized || !s.authConfigured() {
+		return true
+	}
+	presented, ok := proxyAuthOK(head.Fields, s.authUser, s.authPassword)
+	if ok {
+		*authorized = true
+		return true
+	}
+	if presented {
+		s.countAuthFailure("http")
+	}
+	s.writeStatus(conn, http.StatusProxyAuthRequired, "Proxy Authentication Required",
+		[]HeaderField{{Name: "Proxy-Authenticate", Value: "Basic realm=\"" + proxyAuthRealm + "\""}},
+		"proxy authentication required\n")
+	return false
 }
 
 // Serve accepts client connections up to maxConns and hands each to a session
@@ -300,6 +384,7 @@ func (s *Server) serveSession(
 	}
 
 	first := true
+	authorized := false
 	for {
 		head, ok := s.acceptHead(conn, clientBR, first)
 		if !ok {
@@ -308,6 +393,14 @@ func (s *Server) serveSession(
 		first = false
 		method, target, version, ok := s.readRequestLine(conn, head)
 		if !ok {
+			return
+		}
+		// The proxy pair is checked after the request line and before the
+		// CONNECT dispatch: every request of a connection that is not
+		// authorized yet — plain or CONNECT — is answered 407 and the
+		// session closes before any dispatch (design §4.8). /rotate is an
+		// ordinary proxy request here; the endpoint arrives in Task 5.
+		if !s.authorizeRequest(conn, head, &authorized) {
 			return
 		}
 		if strings.EqualFold(method, "CONNECT") {
