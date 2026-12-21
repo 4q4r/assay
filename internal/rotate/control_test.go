@@ -104,3 +104,44 @@ func TestStatusShape(t *testing.T) {
 		assert.Contains(t, counters, k)
 	}
 }
+
+// TestStatusShapeModes pins the mode-aware status shape: the object carries
+// the rotation mode and the client table, every slot carries its owner and
+// the counters carry auth_failures; the verb status is still the only one.
+func TestStatusShapeModes(t *testing.T) {
+	fx := newControlFixture(t)
+	token, err := os.ReadFile(ControlTokenPath(fx.dataDir))
+	require.NoError(t, err)
+	bearer := strings.TrimSpace(string(token))
+
+	resp, err := controlCallRaw(t, fx.control.SocketPath(), bearer, "status")
+	require.NoError(t, err)
+	require.NotContains(t, resp, "error")
+
+	// mode keeps one meaning in the offline and the live object: the
+	// rotation mode (call 28). The fixture engine runs per-hit.
+	assert.Equal(t, string(ModePerHit), resp["mode"])
+
+	// clients is always an array: empty in per-hit, never null.
+	clients, ok := resp["clients"].([]any)
+	require.True(t, ok, "clients must be a JSON array, got %T", resp["clients"])
+	assert.Empty(t, clients)
+
+	// Every slot carries the owner column.
+	slots, ok := resp["slots"].([]any)
+	require.True(t, ok)
+	require.NotEmpty(t, slots)
+	slot0, ok := slots[0].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, slot0, "owner")
+
+	// The counters carry auth_failures.
+	counters, ok := resp["counters"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, counters, "auth_failures")
+
+	// The verb status is still the only one.
+	resp, err = controlCallRaw(t, fx.control.SocketPath(), bearer, "rotate")
+	require.NoError(t, err)
+	assert.Equal(t, "unknown_verb", resp["error"])
+}

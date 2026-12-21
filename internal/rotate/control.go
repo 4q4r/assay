@@ -241,8 +241,10 @@ func readControlBody(conn io.Reader) ([]byte, error) {
 type controlStatus struct {
 	Readiness string               `json:"readiness"`
 	Listener  string               `json:"listener"`
+	Mode      Mode                 `json:"mode"`
 	StartedAt time.Time            `json:"started_at"`
 	Slots     []LiveSlot           `json:"slots"`
+	Clients   []ClientStatus       `json:"clients"`
 	Counters  controlCounterStatus `json:"counters"`
 }
 
@@ -258,16 +260,26 @@ type controlCounterStatus struct {
 }
 
 func (c *ControlServer) status() controlStatus {
-	status := controlStatus{Readiness: controlReadyState, Listener: c.listen, Slots: []LiveSlot{}}
+	status := controlStatus{
+		Readiness: controlReadyState,
+		Listener:  c.listen,
+		Slots:     []LiveSlot{},
+		Clients:   []ClientStatus{},
+	}
 	if c.draining.Load() {
 		status.Readiness = controlDrainState
 	}
 	if c.server != nil {
 		status.StartedAt = c.server.startedAt
 		if c.server.engine != nil {
+			status.Mode = c.server.engine.Mode()
 			status.Slots = c.server.engine.LiveSlots()
+			status.Clients = c.server.engine.LiveClients()
 			status.Counters = controlCounterStatusFrom(c.server.engine.Counters())
 		}
+	}
+	if status.Clients == nil {
+		status.Clients = []ClientStatus{}
 	}
 	return status
 }
