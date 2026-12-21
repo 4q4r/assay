@@ -134,10 +134,14 @@ func (s *Server) rotateRequest(conn net.Conn, head *Head, method, target, versio
 			nil, rotateError{Error: "internal"}, "internal")
 	}
 
-	// Success alone follows the client's keep-alive (call 31); the keep-alive
-	// decision inputs are the request head and the version, checked against a
+	// Success follows the client's keep-alive only when the request head
+	// advertises no body (review M1): the endpoint never reads the body, so
+	// a body-carrying request is answered with Connection: close and the
+	// session ends after the answer — the unread body can never be parsed
+	// as the next request on the connection. The keep-alive decision inputs
+	// are otherwise the request head and the version, checked against a
 	// response head that carries no close token.
-	keepAlive = s.clientKeepAlive(head, rotateKeepAliveReply(), version)
+	keepAlive = s.clientKeepAlive(head, rotateKeepAliveReply(), version) && !headAdvertisesBody(head)
 	connection := "close"
 	if keepAlive {
 		connection = "keep-alive"
@@ -180,6 +184,18 @@ func (s *Server) answerRotateStatus(
 // response head that carries no close token.
 func rotateKeepAliveReply() *Head {
 	return &Head{Fields: []HeaderField{{Name: "Connection", Value: "keep-alive"}}}
+}
+
+// headAdvertisesBody reports whether the request head advertises a body
+// (review M1): a Content-Length field with a value above zero, or any
+// Transfer-Encoding field. The decision uses the request head alone — the
+// endpoint never reads the body. The only framing failure that survives the
+// head parser is conflicting duplicate Content-Length values, and an
+// ambiguous framing cannot be trusted to be bodyless, so it counts as a
+// body: the answer closes the connection either way.
+func headAdvertisesBody(head *Head) bool {
+	framing, err := requestFraming(head)
+	return err != nil || framing.mode != framingNone
 }
 
 // splitTargetPath classifies one request target (RFC 9112 §3.2): an

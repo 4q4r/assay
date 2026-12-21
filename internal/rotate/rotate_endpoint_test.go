@@ -15,7 +15,9 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -165,6 +167,24 @@ func readClosedAfterEndpointResponse(t *testing.T, conn net.Conn, br *bufio.Read
 	assert.Zero(t, n, "the server must close the connection without further bytes")
 	require.Error(t, err, "the server must close the connection")
 	assert.ErrorIs(t, err, io.EOF, "the close must be a FIN")
+}
+
+// readClosedAfterUnreadBody asserts the server ended the connection without
+// answering anything for a request body the endpoint never read: the next
+// read reports the end and no bytes. A close that leaves receive data unread
+// is signalled to the peer as a reset on Linux, so both a FIN (io.EOF) and a
+// reset count as the end; a timeout is neither and fails, because it would
+// mean the session survived and is still parsing the body.
+func readClosedAfterUnreadBody(t *testing.T, conn net.Conn, br *bufio.Reader) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 64)
+	n, err := br.Read(buf)
+	assert.Zero(t, n, "nothing is answered for the leftover body")
+	require.Error(t, err, "the connection must end after the answer")
+	assert.True(t, errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET),
+		"the end must be a FIN or a reset, never a timeout")
+	t.Logf("connection end signal: %v", err)
 }
 
 // requireJSONError asserts one refusal's JSON error body.
@@ -517,6 +537,68 @@ func TestRotateSuccessKeepsTheConnection(t *testing.T) {
 	clients := h.engine.LiveClients()
 	require.Len(t, clients, 1)
 	assert.EqualValues(t, 2, clients[0].Rotations, "both rotates were engine calls")
+}
+
+// TestRotateRequestWithBodyClosesTheConnection pins the body rule (review
+// M1): a /rotate whose head advertises a body is still rotated and answered
+// 200 — the rotation itself is valid — but the answer carries
+// Connection: close and the session ends after it, so the body the endpoint
+// never reads can never be parsed as the next request on the connection.
+func TestRotateRequestWithBodyClosesTheConnection(t *testing.T) {
+	h := newEndpointHarness(t, endpointOptions{})
+
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "content length body",
+			raw:  "GET /rotate HTTP/1.1\r\nHost: " + h.addr + "\r\nContent-Length: 5\r\n\r\nhello",
+		},
+		{
+			name: "chunked body",
+			raw:  "GET /rotate HTTP/1.1\r\nHost: " + h.addr + "\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, br := dialFrom(t, h.addr)
+			sendRaw(t, conn, tt.raw)
+			head, status, payload := readJSONResponse(t, br)
+			require.Equal(t, http.StatusOK, status, "the answer is the normal 200 line")
+			assert.Equal(t, true, payload["ok"])
+			connection, ok := headFieldValue(head.Fields, "Connection")
+			require.True(t, ok, "the answer carries an explicit Connection field")
+			assert.Equal(t, "close", connection, "a body-carrying request is answered with Connection: close")
+			readClosedAfterUnreadBody(t, conn, br)
+
+			attempts, _, _ := h.up.counters()
+			assert.Zero(t, attempts, "no upstream dial happens for a local rotate with a body")
+		})
+	}
+}
+
+// TestRotateBodyShapedAsRequestIsNotExecuted pins the smuggle half of the
+// body rule (review M1): a request body that is itself a complete request is
+// never executed — the endpoint answers once and ends the connection, and
+// the body's own request line never reaches the upstream.
+func TestRotateBodyShapedAsRequestIsNotExecuted(t *testing.T) {
+	h := newEndpointHarness(t, endpointOptions{})
+
+	smuggled := "GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n"
+	conn, br := dialFrom(t, h.addr)
+	sendRaw(t, conn, "GET /rotate HTTP/1.1\r\nHost: "+h.addr+"\r\nContent-Length: "+
+		strconv.Itoa(len(smuggled))+"\r\n\r\n"+smuggled)
+	head, status, payload := readJSONResponse(t, br)
+	require.Equal(t, http.StatusOK, status, "exactly one status line is answered: the rotate's own 200")
+	assert.Equal(t, true, payload["ok"])
+	connection, ok := headFieldValue(head.Fields, "Connection")
+	require.True(t, ok)
+	assert.Equal(t, "close", connection)
+	readClosedAfterUnreadBody(t, conn, br)
+
+	attempts, _, _ := h.up.counters()
+	assert.Zero(t, attempts, "the body is never executed as a second proxied request")
 }
 
 // TestProxyAuthRotateDoesNotGrantProxyAccess pins the access separation
