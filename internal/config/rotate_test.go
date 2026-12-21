@@ -528,15 +528,34 @@ func TestRotateMigrationHelpNamesMode(t *testing.T) {
 	assert.Contains(t, msg, "see README \"Rotation proxy\"")
 }
 
-func TestRotateNonLoopbackStillRejectedInPartA(t *testing.T) {
-	// Task 3 part B turns the hard loopback rejection into the pair-and-key
-	// rule; in part A the rejection stays unconditional even with the pair
-	// and keys configured. Part B replaces this test.
-	doc := "data_dir = \"d\"\n\n[rotate]\nlisten = \"192.168.1.5:18080\"\nmode = \"per-ip\"\nslots = 8\n" +
-		"username = \"u\"\npassword = \"p\"\n[[rotate.keys]]\nkey = \"k1\"\n"
-	_, err := config.Load(writeCfg(t, doc))
-	require.Error(t, err)
-	assertRotateValidationError(t, err,
-		"rotate.listen must bind to a loopback address (127.0.0.1, ::1, or localhost)",
-		"listen = \"192.168.1.5:18080\"")
+func TestRotateNonLoopbackRequiresPairAndKey(t *testing.T) {
+	// O11: a non-loopback listen is a configuration error unless the proxy
+	// pair is configured AND at least one rotation key exists. On a loopback
+	// bind both stay optional.
+	t.Run("no pair", func(t *testing.T) {
+		doc := "data_dir = \"d\"\n\n[rotate]\nlisten = \"192.168.1.5:18080\"\nmode = \"per-ip\"\nslots = 8\n" +
+			"[[rotate.keys]]\nkey = \"k1\"\n"
+		_, err := config.Load(writeCfg(t, doc))
+		require.Error(t, err)
+		assertRotateValidationError(t, err,
+			"rotate.listen on a non-loopback address requires rotate.username and rotate.password",
+			"listen = \"192.168.1.5:18080\"")
+	})
+	t.Run("no key", func(t *testing.T) {
+		doc := "data_dir = \"d\"\n\n[rotate]\nlisten = \"192.168.1.5:18080\"\nmode = \"per-ip\"\nslots = 8\n" +
+			"username = \"u\"\npassword = \"p\"\n"
+		_, err := config.Load(writeCfg(t, doc))
+		require.Error(t, err)
+		assertRotateValidationError(t, err,
+			"rotate.listen on a non-loopback address requires at least one [[rotate.keys]] entry",
+			"listen = \"192.168.1.5:18080\"")
+	})
+	t.Run("both present", func(t *testing.T) {
+		doc := "data_dir = \"d\"\n\n[rotate]\nlisten = \"192.168.1.5:18080\"\nmode = \"per-ip\"\nslots = 8\n" +
+			"username = \"u\"\npassword = \"p\"\n[[rotate.keys]]\nkey = \"k1\"\n"
+		cfg := load(t, doc)
+		assert.Equal(t, "u", cfg.Rotate.Username)
+		assert.Equal(t, "p", cfg.Rotate.Password)
+		require.Len(t, cfg.Rotate.Keys, 1)
+	})
 }

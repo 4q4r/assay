@@ -2669,14 +2669,24 @@ func validateRotateListen(c *Config) error {
 	}
 	host, portString, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("rotate.listen must be a loopback host:port: %w", err)
+		return fmt.Errorf("rotate.listen must be a host:port: %w", err)
 	}
 	port, err := strconv.Atoi(portString)
 	if err != nil || port < rotatePortMin || port > rotatePortMax {
 		return fmt.Errorf("rotate.listen port must be within %d..%d", rotatePortMin, rotatePortMax)
 	}
+	// O11: a non-loopback bind is accepted only behind the proxy pair AND at
+	// least one rotation key. On a loopback bind both stay optional: a
+	// loopback configuration without a pair is an open proxy for local
+	// clients, as before. The pair itself is validated by validateRotateAccess
+	// (both-or-neither, neither empty), which runs before this check.
 	if !rotateIsLoopbackBind(host) {
-		return errors.New("rotate.listen must bind to a loopback address (127.0.0.1, ::1, or localhost)")
+		if c.Rotate.Username == "" || c.Rotate.Password == "" {
+			return errors.New("rotate.listen on a non-loopback address requires rotate.username and rotate.password")
+		}
+		if len(c.Rotate.Keys) == 0 {
+			return errors.New("rotate.listen on a non-loopback address requires at least one [[rotate.keys]] entry")
+		}
 	}
 	if err := validateRotateCoreCollision(port, "rotate.listen", c.Core); err != nil {
 		return err
