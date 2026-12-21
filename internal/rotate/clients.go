@@ -62,8 +62,8 @@ type owner struct {
 	slot       int // owned slot index; -1 while unassigned
 	sel        pool.Selector
 	lastActive atomic.Int64 // Unix nanoseconds
-	hits       uint64
-	failures   uint64
+	hits       uint64       // one per hit (the first hand-out), mirroring the engine's Hits
+	failures   uint64       // one per failed attempt report, not per hit
 	rotations  uint64
 	used       []string // node keys left or failed on this owner, oldest first
 }
@@ -104,6 +104,7 @@ type ClientHit struct {
 	slots       []*Slot
 	nodeKeys    []string
 	cands       []bool // parallel to slots: true for failover candidates
+	reported    []bool // parallel to slots: a slot can be reported once
 	borrowed    []borrowedSlot
 	attempts    int
 	deliveredAt int // index into slots of the delivered attempt; -1 = none
@@ -190,13 +191,18 @@ func (h *ClientHit) handOut(index int, node slotNode, isCandidate bool) (*Slot, 
 	first := len(h.slots) == 0
 	if o := h.ownerPtr.Load(); o != nil {
 		o.lastActive.Store(e.clock.Now().UnixNano())
-		o.hits++
+		if first {
+			// One increment per hit, at the first hand-out: hits counts
+			// requests, not slot hand-outs (the engine's Hits convention).
+			o.hits++
+		}
 	}
 	e.mu.Unlock()
 	slot := &Slot{Index: index, User: def.user, Pass: def.pass, Balancer: def.balancer, Tag: node.tag, epoch: epoch}
 	h.slots = append(h.slots, slot)
 	h.nodeKeys = append(h.nodeKeys, node.key)
 	h.cands = append(h.cands, isCandidate)
+	h.reported = append(h.reported, false)
 	h.attempts++
 	if first {
 		e.counters.Hits.Add(1)
@@ -214,7 +220,9 @@ func (h *ClientHit) NextSlot() (*Slot, error) {
 	if h.modeErr != nil {
 		return nil, h.modeErr
 	}
-	if h.key == "" {
+	if h.key == "" && h.engine.mode == ModePerIP {
+		// An unidentified connection is refused in per-ip only (design
+		// Appendix A call 29); in common the key is ignored.
 		return nil, ErrUnknownClient
 	}
 	if h.attempts >= maxAttempts {
@@ -307,16 +315,20 @@ func (h *ClientHit) handOutOwnerSlot(o *owner, index int, node slotNode) (*Slot,
 	e.moveMu.Lock()
 	defer e.moveMu.Unlock()
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.ownerRecordLocked(h.key) != o || o.slot != index {
 		// The owner was released or moved while we waited (call 33).
+		e.mu.Unlock()
 		return nil, ErrPoolEmpty
 	}
 	node = e.slots[index].node
 	if node.key == "" {
+		e.mu.Unlock()
 		return nil, ErrPoolEmpty
 	}
-	if e.slots[index].pinned {
+	pinned = e.slots[index].pinned
+	e.mu.Unlock()
+	if pinned {
+		// handOut takes e.mu itself: never call it while e.mu is held.
 		return h.handOut(index, node, false)
 	}
 	return nil, ErrNotReady
@@ -360,11 +372,14 @@ func (h *ClientHit) failoverSlot() (*Slot, error) {
 	}
 	node := candidateNode(cand)
 	if needPin {
-		// A failed candidate pin is not fatal for a failover: the slot is
-		// handed out anyway, the worker converges the core to the engine's
-		// view, and the restore at delivery or End pins the spare back
-		// (call 26; TestPerIPFailoverAllDeadKeepsExit).
-		_ = e.pinSync(context.Background(), idx, node)
+		// A failed candidate pin is fatal for this call (the pinSync rule,
+		// plan Task 1): the slot stays as pinSync left it (previous node,
+		// unpinned, needsRepin; the worker converges the core), nothing is
+		// borrowed or handed out, and the candidate never joins the owner's
+		// history — the node did not fail, the core call did.
+		if err := e.pinSync(context.Background(), idx, node); err != nil {
+			return nil, ErrNotReady
+		}
 		h.borrowed = append(h.borrowed, borrowedSlot{index: idx, candKey: node.key, prev: prev})
 	}
 	return h.handOut(idx, node, true)
@@ -379,7 +394,9 @@ func (h *ClientHit) triedSlotIndexes() map[int]struct{} {
 	return out
 }
 
-// Report records one attempt result. A slot can be reported once.
+// Report records one attempt result. A slot can be reported once: after any
+// report for a slot (matched by index and epoch), later reports for that same
+// slot are ignored.
 func (h *ClientHit) Report(slot *Slot, result AttemptResult) {
 	if h == nil || h.engine == nil || slot == nil || h.modeErr != nil {
 		return
@@ -391,9 +408,10 @@ func (h *ClientHit) Report(slot *Slot, result AttemptResult) {
 			break
 		}
 	}
-	if idx < 0 || h.deliveredAt == idx {
+	if idx < 0 || h.reported[idx] {
 		return
 	}
+	h.reported[idx] = true
 	switch result {
 	case AttemptDelivered:
 		h.deliveredAt = idx
@@ -549,7 +567,7 @@ func (e *Engine) RotateClient(ctx context.Context, key ClientKey, sel *pool.Sele
 	if e.mode == ModePerHit {
 		return RotateOutcome{}, ErrModeNotAllowed
 	}
-	if key == "" {
+	if key == "" && e.mode == ModePerIP {
 		return RotateOutcome{}, ErrUnknownClient
 	}
 	e.moveMu.Lock()

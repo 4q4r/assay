@@ -128,6 +128,20 @@ func TestPerIPUnknownClientRefused(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnknownClient)
 }
 
+func TestCommonModeIgnoresTheClientKey(t *testing.T) {
+	e, _, _ := modeSetup(t, ModeCommon)
+
+	h := e.StartClientHit(context.Background(), "")
+	s, err := h.NextSlot()
+	require.NoError(t, err)
+	assert.Equal(t, 0, s.Index, "the shared exit is handed out without an identity")
+
+	out, err := e.RotateClient(context.Background(), "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, ClientKey(""), out.Client, "the outcome carries no client in common mode")
+	assert.Equal(t, "b", out.Node, "the shared exit rotates")
+}
+
 func TestPerIPFirstConnectionAssigns(t *testing.T) {
 	e, core, _ := modeSetup(t, ModePerIP)
 
@@ -346,7 +360,7 @@ func TestPerIPDeadExitFailoverFirstAnsweringBecomesCurrent(t *testing.T) {
 }
 
 func TestPerIPFailoverAllDeadKeepsExit(t *testing.T) {
-	core := &fakeCore{fail: map[string]error{"rot_2->d": errors.New("core down")}}
+	core := &fakeCore{}
 	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
 	e.Update(sel("a", "b", "c", "d", "e"), nil, live("a", "b", "c", "d", "e"))
 	require.Len(t, core.Calls(), 3)
@@ -368,7 +382,7 @@ func TestPerIPFailoverAllDeadKeepsExit(t *testing.T) {
 
 	h.Report(s1, AttemptZeroByte)
 
-	s2, err := h.NextSlot() // candidate d re-pins slot 2
+	s2, err := h.NextSlot() // candidate d re-pins slot 2; the pin succeeds
 	require.NoError(t, err)
 	require.Equal(t, 2, s2.Index)
 	require.Equal(t, "d", s2.Tag)
@@ -391,6 +405,104 @@ func TestPerIPFailoverAllDeadKeepsExit(t *testing.T) {
 	assert.Equal(t, "b", slots[1].Tag)
 	assert.Equal(t, "c", slots[2].Tag)
 	assert.True(t, slots[2].Pinned, "the restore pinned the spare back to c")
+}
+
+func TestPerIPFailoverCandidatePinFailureIsNotReady(t *testing.T) {
+	core := &fakeCore{fail: map[string]error{"rot_2->d": errors.New("core down")}}
+	e := testEngineMode(t, core, 3, ModePerIP, newFakeClock())
+	e.Update(sel("a", "b", "c", "d", "e"), nil, live("a", "b", "c", "d", "e"))
+	require.Len(t, core.Calls(), 3)
+
+	start(t, e, "X") // slot 0 (a)
+	start(t, e, "Y") // slot 1 (b)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+
+	s1, err := h.NextSlot() // candidate c on slot 2
+	require.NoError(t, err)
+	require.Equal(t, 2, s1.Index)
+	require.Equal(t, "c", s1.Tag)
+
+	h.Report(s1, AttemptZeroByte)
+
+	_, err = h.NextSlot() // candidate d re-pins slot 2; the pin fails
+	require.ErrorIs(t, err, ErrNotReady, "a failed candidate pin is fatal for the call")
+
+	h.End() // no borrow was recorded: the restore adds no core call
+
+	calls := core.Calls()
+	require.Len(t, calls, 4)
+	assert.Equal(t, []string{"rot_0->a", "rot_1->b", "rot_2->c", "rot_2->d"}, calls)
+
+	slots := e.LiveSlots()
+	assert.Equal(t, "X", slots[0].Owner, "the owner is unchanged")
+	assert.Equal(t, "a", slots[0].Tag)
+
+	e.mu.Lock()
+	slot2 := e.slots[2]
+	e.mu.Unlock()
+	assert.Equal(t, "c", slot2.node.tag, "the slot stays on its previous node")
+	assert.False(t, slot2.pinned)
+	assert.True(t, slot2.needsRepin, "the worker converges the core to the engine's view")
+
+	// Remove the failure injection: a later rotation of X reaches d, proving
+	// the failed candidate never entered X's history (the node did not fail;
+	// the core call did).
+	core.mu.Lock()
+	delete(core.fail, "rot_2->d")
+	core.mu.Unlock()
+
+	out, err := e.RotateClient(context.Background(), "X", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "d", out.Node)
+}
+
+func TestClientHitsCountOnePerHit(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot() // the hit's own exit: the first hand-out
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	h.Report(s0, AttemptZeroByte)
+	s1, err := h.NextSlot() // failover candidate: a second hand-out, same hit
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	h.Report(s1, AttemptDelivered)
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 1)
+	assert.EqualValues(t, 1, clients[0].Hits, "one hit counts once, not once per hand-out")
+}
+
+func TestClientHitReportIsOncePerSlot(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+
+	start(t, e, "X") // slot 0 (a)
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 0, s0.Index)
+
+	before := e.counters.Retries.Load()
+	h.Report(s0, AttemptZeroByte)
+	afterFirst := e.counters.Retries.Load()
+	require.Equal(t, before+1, afterFirst, "the first report counts")
+
+	h.Report(s0, AttemptZeroByte) // a second report of the same slot
+
+	assert.Equal(t, afterFirst, e.counters.Retries.Load(), "the second report of the same slot is ignored")
+
+	clients := e.LiveClients()
+	require.Len(t, clients, 1)
+	assert.EqualValues(t, 1, clients[0].Failures, "the owner counts one failure, not two")
 }
 
 func TestPerIPFailoverRestoresUnusedCandidateSlots(t *testing.T) {
@@ -657,6 +769,90 @@ func TestPerIPConcurrentFirstHitsAssignOnce(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, zCount, "exactly one record for Z")
+}
+
+func TestClientHitWaitsForOwnerSlotPinInFlight(t *testing.T) {
+	t.Run("the hit waits for the in-flight pin and takes the new exit", func(t *testing.T) {
+		core := &fakeCore{}
+		e := testEngineMode(t, core, 1, ModeCommon, newFakeClock())
+		e.Update(sel("a", "b"), nil, live("a", "b"))
+		require.Len(t, core.Calls(), 1)
+
+		gated := &gatedCore{core: core, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+		e.core = gated
+
+		type rotateResult struct {
+			out RotateOutcome
+			err error
+		}
+		rotCh := make(chan rotateResult, 1)
+		go func() {
+			out, err := e.RotateClient(context.Background(), "", nil)
+			rotCh <- rotateResult{out, err}
+		}()
+		<-gated.entered // the rot_0->b pin is in flight: slot 0 is unpinned
+
+		type hitResult struct {
+			slot *Slot
+			err  error
+		}
+		hitCh := make(chan hitResult, 1)
+		go func() {
+			h := e.StartClientHit(context.Background(), "")
+			s, err := h.NextSlot()
+			hitCh <- hitResult{s, err}
+		}()
+
+		select {
+		case <-hitCh:
+			t.Fatal("the hit returned while the owner's pin was in flight")
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		close(gated.gate)
+		rot := <-rotCh
+		require.NoError(t, rot.err)
+		assert.Equal(t, "b", rot.out.Node)
+
+		hr := <-hitCh
+		require.NoError(t, hr.err)
+		require.NotNil(t, hr.slot)
+		assert.Equal(t, 0, hr.slot.Index)
+		assert.Equal(t, "b", hr.slot.Tag, "the hit takes the owner's newly pinned slot")
+	})
+
+	t.Run("a failed in-flight pin makes the waiting hit fail with ErrNotReady", func(t *testing.T) {
+		core := &fakeCore{fail: map[string]error{"rot_0->b": errors.New("core down")}}
+		e := testEngineMode(t, core, 1, ModeCommon, newFakeClock())
+		e.Update(sel("a", "b"), nil, live("a", "b"))
+
+		gated := &gatedCore{core: core, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+		e.core = gated
+
+		rotErr := make(chan error, 1)
+		go func() {
+			_, err := e.RotateClient(context.Background(), "", nil)
+			rotErr <- err
+		}()
+		<-gated.entered // the rot_0->b pin is in flight: slot 0 is unpinned
+
+		hitErr := make(chan error, 1)
+		go func() {
+			h := e.StartClientHit(context.Background(), "")
+			_, err := h.NextSlot()
+			hitErr <- err
+		}()
+
+		select {
+		case err := <-hitErr:
+			t.Fatalf("the hit returned while the owner's pin was in flight: %v", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		close(gated.gate)
+		require.ErrorIs(t, <-rotErr, ErrNotReady)
+		require.ErrorIs(t, <-hitErr, ErrNotReady)
+	})
 }
 
 func TestPerIPEvictedNodeIsNotGivenOut(t *testing.T) {
