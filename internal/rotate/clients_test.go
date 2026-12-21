@@ -43,6 +43,25 @@ func modeSetup(t *testing.T, mode Mode) (*Engine, *fakeCore, *fakeClock) {
 	return e, core, clock
 }
 
+// modeSetupCleanCC is the per-ip modeSetup fixture with a variant selection:
+// c is clean with country DE and d is clean with country NL, so the key
+// selector clean/DE,NL has the members c and d (QualifiesClean accepts a nil
+// geo record). a and b stay as they are; nothing else differs from modeSetup.
+func modeSetupCleanCC(t *testing.T) (*Engine, *fakeCore, *fakeClock) {
+	t.Helper()
+	core := &fakeCore{}
+	clock := newFakeClock()
+	e := testEngineMode(t, core, 4, ModePerIP, clock)
+	e.Update(selCC(
+		ccNode{tag: "a", rtt: 10},
+		ccNode{tag: "b", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30, clean: true},
+		ccNode{tag: "d", country: "NL", rtt: 40, clean: true},
+	), nil, live("a", "b", "c", "d"))
+	require.Len(t, core.Calls(), 4)
+	return e, core, clock
+}
+
 // start assigns the client its first slot.
 func start(t *testing.T, e *Engine, key ClientKey) *Slot {
 	t.Helper()
@@ -979,7 +998,7 @@ func TestCommonDeadExitFailover(t *testing.T) {
 }
 
 func TestLiveSlotOwnerAndClientStatus(t *testing.T) {
-	e, _, _ := modeSetup(t, ModePerIP)
+	e, _, _ := modeSetupCleanCC(t)
 
 	start(t, e, "X")
 	start(t, e, "Y")
