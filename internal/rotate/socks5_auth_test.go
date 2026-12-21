@@ -37,7 +37,8 @@ func readMethodSelection(t *testing.T, br *bufio.Reader) []byte {
 // and returns the server's two-byte reply.
 func socksSendUserPass(t *testing.T, conn net.Conn, br *bufio.Reader, user, pass string) []byte {
 	t.Helper()
-	msg := []byte{socks5AuthVersion, byte(len(user))}
+	msg := make([]byte, 0, 2+len(user)+1+len(pass))
+	msg = append(msg, socks5AuthVersion, byte(len(user)))
 	msg = append(msg, user...)
 	msg = append(msg, byte(len(pass)))
 	msg = append(msg, pass...)

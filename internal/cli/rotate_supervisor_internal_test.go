@@ -566,7 +566,7 @@ func TestRotationSupervisorProxyAuth(t *testing.T) {
 	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
 	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
 
-	conn, err := net.DialTimeout("tcp", sup.listener.Addr().String(), 2*time.Second)
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))

@@ -104,6 +104,8 @@ func (s *Server) socks5Handshake(conn net.Conn, br *bufio.Reader) error {
 // constant-time results are both computed first and only then combined, so
 // no early exit depends on which part differed. Protocol garbage — a wrong
 // version or a truncated message — answers nothing and reports a failure.
+//
+//nolint:nonamedreturns // the plan pins this exact signature: (ok bool)
 func socks5UserPassAuth(conn net.Conn, br *bufio.Reader, user, pass string) (ok bool) {
 	ver, err := br.ReadByte()
 	if err != nil || ver != socks5AuthVersion {

@@ -221,6 +221,8 @@ func (s *Server) countAuthFailure(proto string) {
 // on which part differed. (Go's & operator is not defined on bool operands,
 // so the bitwise-AND wording is realized as a combine over pre-computed
 // results.)
+//
+//nolint:nonamedreturns // the plan pins this exact signature: (presented, ok bool)
 func proxyAuthOK(fields []HeaderField, user, pass string) (presented, ok bool) {
 	value, present := firstFieldValue(fields, "Proxy-Authorization")
 	if !present {
@@ -342,6 +344,8 @@ func (s *Server) ServeHTTP(ctx context.Context, conn net.Conn) {
 
 // serveSession runs one client session: keep-alive head loop, lazy slot
 // acquisition, CONNECT tunnels and the plain replay pipeline.
+//
+//nolint:cyclop // one decision point per session contract step; the auth gate is part B's only addition
 func (s *Server) serveSession(
 	ctx context.Context,
 	conn net.Conn,
