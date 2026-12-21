@@ -76,25 +76,29 @@ func newClientHarnessOn(
 	// Update alone pins the slots (Task 1's modeSetup convention); an extra
 	// ReapplyPins would re-execute every override and double the recorded
 	// core calls the tests count.
-	return newClientHarnessEngine(t, engine, core, httpDial, listenIP)
+	return newClientHarnessEngine(t, engine, core, httpDial, listenIP, nil)
 }
 
 // newClientHarnessEngine builds the harness around a caller-built engine:
-// the UDP activity test needs its own client_idle and clock, which
-// testEngineMode cannot express.
+// the UDP activity tests need their own client_idle and clock, which
+// testEngineMode cannot express. A nil udpExit selects the default exit
+// double (authenticated, echoing).
 func newClientHarnessEngine(
 	t *testing.T,
 	engine *Engine,
 	core *fakeCore,
 	httpDial dialFunc,
 	listenIP string,
+	udpExit *socksExit,
 ) *clientHarness {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("client source addresses need Linux loopback semantics")
 	}
 	logs := &safeLog{}
-	udpExit := newSOCKSExit(t, socksExitOptions{requireAuth: true, echo: true})
+	if udpExit == nil {
+		udpExit = newSOCKSExit(t, socksExitOptions{requireAuth: true, echo: true})
+	}
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		// The ASSOCIATE upstream dial targets the fixed internal UDP port;
 		// route it to the SOCKS5 UDP-associate exit double, everything else

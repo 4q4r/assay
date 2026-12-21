@@ -59,45 +59,82 @@ func TestPerIPTwoClientsDifferentExitsThroughTheListener(t *testing.T) {
 }
 
 func TestPerIPConnectAndSOCKS5UseTheClientExit(t *testing.T) {
+	// One upstream double serves both shapes: the proxy forwards a plain
+	// request through the tunnel as a full HTTP request head (openTunnel
+	// precedes it with the CONNECT), while CONNECT and SOCKS5 CONNECT relay
+	// raw bytes once the tunnel is open. Peek without consuming: a forwarded
+	// GET gets the plain response, anything else is echoed back.
 	up := &fakeUpstream{tcp: true, tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		if first, err := br.Peek(1); err == nil && first[0] == 'G' {
+			_, _, _ = readRawHead(br)
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+			return
+		}
 		_, _ = io.Copy(conn, br)
 	}}
 	h := newClientHarness(t, ModePerIP, 4, up)
 
-	// CONNECT from 127.0.0.2 opens on the client's exit.
-	conn, br := h.dial(t, 2)
-	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, err := io.WriteString(conn, "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n")
-	require.NoError(t, err)
-	_, status := readResponseHeadOnly(t, br)
-	require.Equal(t, 200, status)
-	_, err = io.WriteString(conn, "ping")
-	require.NoError(t, err)
-	echo := make([]byte, 4)
-	_, err = io.ReadFull(br, echo)
-	require.NoError(t, err)
-	assert.Equal(t, "ping", string(echo))
-	_ = conn.Close()
+	// Client 127.0.0.2 takes the first exit (slot 0) before the legs under
+	// test run: a fresh per-key cursor also starts at slot 0, so every leg
+	// below must come from a client whose exit is NOT slot 0 to tell a
+	// client-mode hit from a per-hit cursor hit.
+	conn0, br0 := h.dial(t, 2)
+	sendGet(t, conn0, "http://pin.example/", "pin.example")
+	_, status0, body0 := readResponse(t, br0)
+	require.Equal(t, 200, status0)
+	assert.Equal(t, "ok", string(body0))
+	_ = conn0.Close()
 
-	// SOCKS5 CONNECT from the same address uses the same exit.
-	sconn, sbr := h.dial(t, 2)
-	socksHandshake(t, sconn, sbr)
-	_, err = sconn.Write(socksConnectRequest("socks.example", 443))
-	require.NoError(t, err)
-	reply := make([]byte, 10)
-	_, err = io.ReadFull(sbr, reply)
-	require.NoError(t, err)
-	require.EqualValues(t, socks5ReplyOK, reply[1])
-	_, err = sconn.Write([]byte("s5pi"))
-	require.NoError(t, err)
-	echo2 := make([]byte, 4)
-	_, err = io.ReadFull(sbr, echo2)
-	require.NoError(t, err)
-	assert.Equal(t, "s5pi", string(echo2))
+	// Every protocol of client 127.0.0.3 must leave through its own exit:
+	// slot 1, user rot-1.
+	t.Run("plain request", func(t *testing.T) {
+		conn, br := h.dial(t, 3)
+		sendGet(t, conn, "http://plain.example/", "plain.example")
+		_, status, body := readResponse(t, br)
+		require.Equal(t, 200, status)
+		assert.Equal(t, "ok", string(body))
+		assert.Equal(t, []string{"rot-0", "rot-1"}, upstreamUsers(t, h.up),
+			"the plain request of 127.0.0.3 uses its own exit, not slot 0")
+	})
 
-	assert.Equal(t, []string{"rot-0", "rot-0"}, upstreamUsers(t, h.up),
-		"CONNECT and SOCKS5 CONNECT of one client use its slot")
+	t.Run("http connect", func(t *testing.T) {
+		conn, br := h.dial(t, 3)
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, err := io.WriteString(conn, "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n")
+		require.NoError(t, err)
+		_, status := readResponseHeadOnly(t, br)
+		require.Equal(t, 200, status)
+		_, err = io.WriteString(conn, "ping")
+		require.NoError(t, err)
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(br, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(echo))
+		assert.Equal(t, []string{"rot-0", "rot-1", "rot-1"}, upstreamUsers(t, h.up),
+			"the CONNECT of 127.0.0.3 uses its own exit, not slot 0")
+	})
+
+	t.Run("socks5 connect", func(t *testing.T) {
+		sconn, sbr := h.dial(t, 3)
+		socksHandshake(t, sconn, sbr)
+		_, err := sconn.Write(socksConnectRequest("socks.example", 443))
+		require.NoError(t, err)
+		reply := make([]byte, 10)
+		_, err = io.ReadFull(sbr, reply)
+		require.NoError(t, err)
+		require.EqualValues(t, socks5ReplyOK, reply[1])
+		_, err = sconn.Write([]byte("s5pi"))
+		require.NoError(t, err)
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(sbr, echo)
+		require.NoError(t, err)
+		assert.Equal(t, "s5pi", string(echo))
+		assert.Equal(t, []string{"rot-0", "rot-1", "rot-1", "rot-1"}, upstreamUsers(t, h.up),
+			"the SOCKS5 CONNECT of 127.0.0.3 uses its own exit, not slot 0")
+	})
+
 	assert.Equal(t, "127.0.0.2", h.engine.LiveSlots()[0].Owner)
+	assert.Equal(t, "127.0.0.3", h.engine.LiveSlots()[1].Owner)
 }
 
 func TestPerIPDeadExitFailoverRetriesOnTheCandidate(t *testing.T) {
