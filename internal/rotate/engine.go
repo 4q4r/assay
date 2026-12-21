@@ -802,7 +802,22 @@ func (h *Hit) Report(slot *Slot, result AttemptResult) {
 	}
 }
 
+// markDelivered marks one slot for re-pin on behalf of a delivered per-hit
+// sequence. The move lock wraps the body (call 27): a worker re-pin that is
+// in flight for the same slot must not clear the eviction marker, and the
+// marker must not land inside a re-pin's core-call window (final review B
+// m1) — the marker either waits for the move lock or applies after the
+// re-pin has completed, so the final state always carries the marker.
 func (e *Engine) markDelivered(slotIndex int) {
+	e.moveMu.Lock()
+	e.markDeliveredLocked(slotIndex)
+	e.moveMu.Unlock()
+}
+
+// markDeliveredLocked is markDelivered's body for callers that already hold
+// moveMu (the move lock — not e.mu: the body takes e.mu itself, and the
+// repinCh send below stays outside e.mu). The caller holds moveMu.
+func (e *Engine) markDeliveredLocked(slotIndex int) {
 	e.mu.Lock()
 	if slotIndex < 0 || slotIndex >= len(e.slots) {
 		e.mu.Unlock()
