@@ -501,9 +501,22 @@ func parentCountryTag(cc string) string {
 	return model.CountryBalancerTag(cc)
 }
 
+// cityBucketKey is the renderer's city grouping key: it folds exactly like
+// the balancer tag does (model.CitySlug), so two spellings that share a tag
+// ("St Louis" / "St. Louis") share one bucket on every city tier instead of
+// colliding behind one tag — the duplicate xray's app/router refuses. The
+// empty-city rule stays on the RAW value: an empty city keeps the empty key
+// ("no city tier", the country scope), because CitySlug("") is "unknown".
+func cityBucketKey(city string) string {
+	if model.CityKey(city) == "" {
+		return ""
+	}
+	return model.CitySlug(city)
+}
+
 // addBalancers renders pool_<cc> for every country in the selection and
 // pool_<cc>_<city-slug> for cities with >= 2 live nodes (D5; the city
-// grouping folds case variants through model.CityKey, M-b). The clean set
+// grouping folds through cityBucketKey, the tag slug, M-b). The clean set
 // mirrors the same structure over clean-family nodes only
 // (cleanServicePoolQualifies — the shared flags+risk predicate; owner
 // ruling 2026-11-04: one rule for the whole clean family): every
@@ -581,7 +594,7 @@ func addBalancers(
 
 	for _, sn := range sel.Nodes {
 		byCountryAll[sn.Country] = append(byCountryAll[sn.Country], sn)
-		cityKey := sn.Country + "|" + model.CityKey(sn.City)
+		cityKey := sn.Country + "|" + cityBucketKey(sn.City)
 		byCityAll[cityKey] = append(byCityAll[cityKey], sn)
 		// Owner ruling 2026-11-04 (option 2): the whole clean-pool family
 		// shares ONE predicate — the country/city clean tiers qualify through
@@ -848,7 +861,7 @@ func addBalancers(
 }
 
 // serviceScope is one service-pool grouping bucket: a country (cityKey "")
-// or a folded city inside a country (cityKey = model.CityKey). The kind is
+// or a folded city inside a country (cityKey = cityBucketKey). The kind is
 // part of the key, so one map holds every country/city service pool.
 type serviceScope struct {
 	cc      string
@@ -977,7 +990,7 @@ func bucketServiceEvidence(
 		if sn.Country != "" {
 			b.byCountryAll[sn.Country] = append(b.byCountryAll[sn.Country], sn.Tag)
 		}
-		gk := cityGroupKey{cc: sn.Country, cityKey: model.CityKey(sn.City)}
+		gk := cityGroupKey{cc: sn.Country, cityKey: cityBucketKey(sn.City)}
 		b.bucketDisplay[gk] = model.CityDisplay(b.bucketDisplay[gk], sn.City)
 		gr := serviceGeoRecord(nodesByKey, geoByKey, sn)
 		if !onlyClean && cleanServicePoolQualifies(sn, gr) {
@@ -1001,7 +1014,7 @@ func bucketServiceEvidence(
 			// country tier at emission time.
 			countryScope := serviceScope{cc: sn.Country, kind: kind}
 			b.scoped[countryScope] = append(b.scoped[countryScope], sn.Tag)
-			cityKey := model.CityKey(sn.City)
+			cityKey := cityBucketKey(sn.City)
 			if cityKey == "" {
 				continue
 			}
@@ -1070,7 +1083,7 @@ func appendScopedServicePools(sel *model.Selection, b serviceBuckets, plan balan
 		if sn.Country == "" {
 			continue // the xx pseudo-location has no country/city tier
 		}
-		ck := model.CityKey(sn.City)
+		ck := cityBucketKey(sn.City)
 		for _, kind := range []serviceKind{serviceChatGPT, serviceNetflix} {
 			expected[serviceScope{cc: sn.Country, kind: kind}] = true
 			if ck != "" {

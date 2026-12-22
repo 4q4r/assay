@@ -245,7 +245,7 @@ func cityVariantSelection(t *testing.T, first, second string) ([]*model.Node, *m
 }
 
 // TestCityBalancerFoldsCaseVariants pins the M-b fix on the routing surface:
-// the city-balancer grouping folds case variants through model.CityKey, so a
+// the city-balancer grouping folds case variants through cityBucketKey, so a
 // geo source emitting "Frankfurt am Main" and "Frankfurt Am Main" forms ONE
 // bucket and the D5 >=2-node city balancer actually forms (raw-city grouping
 // yields two 1-node buckets and silently renders no balancer). The balancer
