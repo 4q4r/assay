@@ -567,7 +567,7 @@ func TestTunnelReadersReturnToFreeList(t *testing.T) {
 		server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
 		serverConn, clientConn := net.Pipe()
 		done := startProxyHandler(server, serverConn)
-		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close(); joinProxyHandler(t, done) })
 		clientBR := bufio.NewReader(clientConn)
 
 		_, err := io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
@@ -622,7 +622,7 @@ func TestTunnelExhaustionReturnsSentinelsToFreeLists(t *testing.T) {
 	server := NewServer(engine, ServerOptions{LogOut: io.Discard, Dial: up.dial})
 	serverConn, clientConn := net.Pipe()
 	done := startProxyHandler(server, serverConn)
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close(); joinProxyHandler(t, done) })
 	clientBR := bufio.NewReader(clientConn)
 
 	_, err := io.WriteString(clientConn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")

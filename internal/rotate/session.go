@@ -2,8 +2,10 @@ package rotate
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
+	"time"
 )
 
 // sessionRegistry tracks live client sessions for status and bounded drain.
@@ -57,7 +59,28 @@ func (r *sessionRegistry) drain(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			r.abort()
-			return ctx.Err()
+			// After abort, handlers should unwind promptly because every
+			// registered connection was closed. Wait for them so a cleanup
+			// never returns while a session can still touch process-wide
+			// state (the upstream reader free list).
+			wait := time.NewTimer(5 * time.Second)
+			defer wait.Stop()
+			for {
+				r.mu.Lock()
+				active = len(r.handles)
+				r.mu.Unlock()
+				if active == 0 {
+					return ctx.Err()
+				}
+				select {
+				case <-r.empty:
+				case <-wait.C:
+					r.mu.Lock()
+					remaining := len(r.handles)
+					r.mu.Unlock()
+					return fmt.Errorf("rotate: drain: %d session(s) still active after abort: %w", remaining, ctx.Err())
+				}
+			}
 		case <-r.empty:
 		}
 	}
