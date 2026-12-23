@@ -2,8 +2,11 @@ package rotate
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,4 +331,170 @@ func TestCommonSharedExitThroughTheListener(t *testing.T) {
 	assert.Empty(t, slots[1].Owner)
 	assert.Empty(t, slots[2].Owner)
 	assert.Empty(t, slots[3].Owner)
+}
+
+// The hits_failed counter of design §4.7 ("hits failed after retries"): one
+// increment per hit that failed after its attempts, whichever path ended it.
+
+// connectForFirstFlight sends one CONNECT through conn, consumes the 200 the
+// proxy answers before anything was proven, and writes the retained
+// first-flight payload. It returns what the client received through the
+// tunnel. The final read error is not asserted: the proxy closes the tunnel
+// with nothing delivered, and a loopback peer may see that close as a reset.
+func connectForFirstFlight(t *testing.T, conn net.Conn, br *bufio.Reader) []byte {
+	t.Helper()
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT dead.example:443 HTTP/1.1\r\nHost: dead.example:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, 200, status, "the proxy answers 200 before the exit delivered anything")
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: dead.example\r\n\r\n")
+	require.NoError(t, err)
+	payload, _ := io.ReadAll(br)
+	return payload
+}
+
+// dialFailingOnce wraps dial so that its n-th call (1-based) fails with err:
+// the core connect stage of that upstream attempt opens no tunnel.
+func dialFailingOnce(dial dialFunc, n int32, err error) dialFunc {
+	var dials atomic.Int32
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dials.Add(1) == n {
+			return nil, err
+		}
+		return dial(ctx, network, address)
+	}
+}
+
+// TestHitsFailedCountsConnectDeadOnAllAttempts pins the counter for a CONNECT
+// whose three attempts all close before the first byte: the client holds a
+// tunnel that delivers nothing, and the hit is one failed hit.
+func TestHitsFailedCountsConnectDeadOnAllAttempts(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true, 1: true, 2: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, fu.dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	payload := connectForFirstFlight(t, conn, br)
+	assert.Empty(t, payload, "the tunnel closes with zero bytes")
+	assert.Equal(t, []string{"rot-0", "rot-1", "rot-2"}, fu.Users(), "the hit used all three attempts")
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits, "one hit")
+	assert.EqualValues(t, 3, c.Retries, "three dead-exit reports")
+	assert.EqualValues(t, 1, c.HitsFailed,
+		"a hit that failed on all three attempts is a hit failed after retries")
+}
+
+// TestHitsFailedCountsPlainHTTPDeadExitWithoutCandidate pins the counter for
+// a plain-HTTP hit whose exit died when no candidate existed: the client
+// gets the unchanged 503, and the hit is one failed hit.
+func TestHitsFailedCountsPlainHTTPDeadExitWithoutCandidate(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 2, 1, fu.dial, "127.0.0.1") // one node, two slots
+
+	conn, br := h.dial(t, 2)
+	sendGet(t, conn, "http://dead.example/", "dead.example")
+	head, status, body := readResponse(t, br)
+	retryAfter, hasRetryAfter := headFieldValue(head.Fields, "Retry-After")
+	assert.Equal(t, 503, status)
+	assert.Equal(t, "rotation pool is empty\n", string(body), "the 503 body stays as it is")
+	assert.True(t, hasRetryAfter)
+	assert.Equal(t, "1", retryAfter, "the 503 keeps its Retry-After")
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits, "one hit")
+	assert.EqualValues(t, 1, c.Retries)
+	assert.EqualValues(t, 1, c.HitsFailed, "a hit whose exit died with nothing to fail over to failed")
+}
+
+// TestHitsFailedCountsOnceWhenTheLastAttemptFailsToOpen pins against a
+// double count: the first two attempts close before the first byte, the third
+// fails at the core connect stage. The hit is counted exactly once, not once
+// per return point of the attempt loop.
+func TestHitsFailedCountsOnceWhenTheLastAttemptFailsToOpen(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true, 1: true}, nil)
+	dial := dialFailingOnce(fu.dial, 3, errors.New("core: connect stage failure"))
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	payload := connectForFirstFlight(t, conn, br)
+	assert.Empty(t, payload)
+	assert.Equal(t, []string{"rot-0", "rot-1"}, fu.Users(), "the third attempt opened no tunnel")
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits, "one hit")
+	assert.EqualValues(t, 2, c.Retries, "two dead-exit reports; the connect failure is not one")
+	assert.EqualValues(t, 1, c.HitsFailed, "exactly one failed hit, not two")
+}
+
+// TestHitsFailedStaysZeroForAHitRefusedBeforeAnySlot pins the other side of
+// the 503 branch: a hit that never received a slot is not a hit at all, so
+// neither hits nor hits_failed moves.
+func TestHitsFailedStaysZeroForAHitRefusedBeforeAnySlot(t *testing.T) {
+	up := &fakeUpstream{tcp: true}
+	h := newClientHarnessOn(t, ModePerIP, 2, 0, up.dial, "127.0.0.1") // an empty pool
+
+	conn, br := h.dial(t, 2)
+	sendGet(t, conn, "http://empty.example/", "empty.example")
+	_, status, body := readResponse(t, br)
+	assert.Equal(t, 503, status)
+	assert.Equal(t, "rotation pool is empty\n", string(body))
+	attempts, _, _ := up.counters()
+	assert.Zero(t, attempts, "a hit without a slot dials nothing")
+
+	c := h.engine.Counters()
+	assert.Zero(t, c.Hits)
+	assert.Zero(t, c.HitsFailed, "a refused hit is not a failed hit")
+}
+
+// TestHitsFailedCountsPlainHTTPDeadOnAllAttempts keeps today's value for the
+// plain-HTTP counterpart of the CONNECT case: three dead attempts answer 502
+// and count one failed hit.
+func TestHitsFailedCountsPlainHTTPDeadOnAllAttempts(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true, 1: true, 2: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, fu.dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	sendGet(t, conn, "http://dead.example/", "dead.example")
+	_, status, _ := readResponse(t, br)
+	assert.Equal(t, 502, status)
+	assert.Equal(t, []string{"rot-0", "rot-1", "rot-2"}, fu.Users())
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 3, c.Retries)
+	assert.EqualValues(t, 1, c.HitsFailed)
+}
+
+// TestHitsFailedCountsConnectDeadExitWithoutCandidate keeps today's value for
+// a CONNECT whose exit died in a one-node pool: the 200 is followed by a
+// closed tunnel and the hit counts one failed hit.
+func TestHitsFailedCountsConnectDeadExitWithoutCandidate(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 2, 1, fu.dial, "127.0.0.1") // one node, two slots
+
+	conn, br := h.dial(t, 2)
+	payload := connectForFirstFlight(t, conn, br)
+	assert.Empty(t, payload)
+	assert.Equal(t, []string{"rot-0"}, fu.Users())
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Retries)
+	assert.EqualValues(t, 1, c.HitsFailed)
+}
+
+// TestHitsFailedStaysZeroForARescuedConnect keeps today's value for the hit
+// the first-flight retry exists for: the exit dies, the candidate delivers,
+// the client sees one success and hits_failed stays at zero.
+func TestHitsFailedStaysZeroForARescuedConnect(t *testing.T) {
+	fu := newFailoverUpstream(map[int]bool{0: true}, nil)
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, fu.dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	payload := connectForFirstFlight(t, conn, br)
+	assert.Contains(t, string(payload), "200 OK", "the candidate delivered through the tunnel")
+	assert.Equal(t, []string{"rot-0", "rot-1"}, fu.Users())
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Retries)
+	assert.EqualValues(t, 0, c.HitsFailed, "a rescued hit is not a failed hit")
 }
