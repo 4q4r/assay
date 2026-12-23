@@ -427,24 +427,161 @@ func TestHitsFailedCountsOnceWhenTheLastAttemptFailsToOpen(t *testing.T) {
 	assert.EqualValues(t, 1, c.HitsFailed, "exactly one failed hit, not two")
 }
 
-// TestHitsFailedStaysZeroForAHitRefusedBeforeAnySlot pins the other side of
-// the 503 branch: a hit that never received a slot is not a hit at all, so
-// neither hits nor hits_failed moves.
+// TestHitsFailedStaysZeroForAHitRefusedBeforeAnySlot pins the rule on the
+// plain-HTTP path: a request refused before it received a slot is no hit, so
+// neither hits nor hits_failed moves, whatever the refusal was.
 func TestHitsFailedStaysZeroForAHitRefusedBeforeAnySlot(t *testing.T) {
+	t.Run("pool empty", func(t *testing.T) {
+		up := &fakeUpstream{tcp: true}
+		h := newClientHarnessOn(t, ModePerIP, 2, 0, up.dial, "127.0.0.1") // an empty pool
+
+		conn, br := h.dial(t, 2)
+		sendGet(t, conn, "http://empty.example/", "empty.example")
+		_, status, body := readResponse(t, br)
+		assert.Equal(t, 503, status)
+		assert.Equal(t, "rotation pool is empty\n", string(body))
+		attempts, _, _ := up.counters()
+		assert.Zero(t, attempts, "a hit without a slot dials nothing")
+
+		c := h.engine.Counters()
+		assert.Zero(t, c.Hits)
+		assert.Zero(t, c.HitsFailed, "a refused hit is not a failed hit")
+	})
+
+	t.Run("exit not ready", func(t *testing.T) {
+		up := &fakeUpstream{tcp: true}
+		h := newClientHarness(t, ModePerIP, 4, up)
+		// The client's slot loses its pin (the core refused the call) and no
+		// worker runs to re-apply it: the client's next request finds the
+		// exit not ready and is refused before any slot is handed out.
+		start(t, h.engine, "127.0.0.2")
+		h.core.mu.Lock()
+		h.core.fail = map[string]error{"rot_0->a": errors.New("core down")}
+		h.core.mu.Unlock()
+		require.Error(t, h.engine.ReapplyPins(context.Background()))
+		require.False(t, h.engine.LiveSlots()[0].Pinned, "the client's slot holds no pin")
+		before := h.engine.Counters()
+
+		conn, br := h.dial(t, 2)
+		sendGet(t, conn, "http://notready.example/", "notready.example")
+		_, status, body := readResponse(t, br)
+		assert.Equal(t, 502, status)
+		assert.Equal(t, "upstream connection failed\n", string(body))
+		attempts, _, _ := up.counters()
+		assert.Zero(t, attempts, "a hit without a slot dials nothing")
+
+		after := h.engine.Counters()
+		assert.Equal(t, before.Hits, after.Hits, "a refused hit is not a hit")
+		assert.Equal(t, before.HitsFailed, after.HitsFailed, "a refused hit is not a failed hit")
+	})
+
+	t.Run("client without an address", func(t *testing.T) {
+		// The session loop closes such a connection before it reads a
+		// request (refusePerIPWithoutIdentity), so the refusal reaches the
+		// request path only when the method is called directly.
+		up := &fakeUpstream{tcp: true}
+		core := &fakeCore{}
+		engine := testEngineMode(t, core, 4, ModePerIP, newFakeClock())
+		server := NewServer(engine, ServerOptions{LogOut: &safeLog{}, Dial: up.dial})
+		serverSide, clientSide := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientSide.Close()
+			_ = serverSide.Close()
+		})
+		require.NoError(t, serverSide.SetDeadline(time.Now().Add(5*time.Second)))
+		require.NoError(t, clientSide.SetDeadline(time.Now().Add(5*time.Second)))
+		request := "GET http://noaddress.example/ HTTP/1.1\r\nHost: noaddress.example\r\nConnection: close\r\n\r\n"
+		go func() { _, _ = io.WriteString(clientSide, request) }()
+		serverBR := bufio.NewReader(serverSide)
+		head, err := readHead(serverBR)
+		require.NoError(t, err)
+
+		// The 502 is read while the request runs: a pipe write blocks until
+		// the other end reads it.
+		type outcome struct {
+			keepAlive   bool
+			readerOwned bool
+			err         error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			keepAlive, readerOwned, err := server.handleRequest(context.Background(), serverSide, serverBR, head,
+				"GET", "http://noaddress.example/", "HTTP/1.1")
+			done <- outcome{keepAlive: keepAlive, readerOwned: readerOwned, err: err}
+		}()
+		_, status, body := readResponse(t, bufio.NewReader(clientSide))
+		assert.Equal(t, 502, status)
+		assert.Equal(t, "upstream connection failed\n", string(body))
+		select {
+		case got := <-done:
+			assert.False(t, got.keepAlive)
+			assert.False(t, got.readerOwned)
+			require.ErrorIs(t, got.err, ErrUnknownClient, "the request was refused for its missing address")
+		case <-time.After(5 * time.Second):
+			t.Fatal("handleRequest did not return")
+		}
+		attempts, _, _ := up.counters()
+		assert.Zero(t, attempts, "a hit without a slot dials nothing")
+
+		c := engine.Counters()
+		assert.Zero(t, c.Hits)
+		assert.Zero(t, c.HitsFailed, "a refused hit is not a failed hit")
+	})
+}
+
+// TestHitsFailedStaysZeroForAConnectRefusedBeforeAnySlot pins the rule on the
+// CONNECT path: a CONNECT refused before it received a slot is no hit. The
+// client gets the unchanged 503, and no attempt starts.
+func TestHitsFailedStaysZeroForAConnectRefusedBeforeAnySlot(t *testing.T) {
 	up := &fakeUpstream{tcp: true}
 	h := newClientHarnessOn(t, ModePerIP, 2, 0, up.dial, "127.0.0.1") // an empty pool
 
 	conn, br := h.dial(t, 2)
-	sendGet(t, conn, "http://empty.example/", "empty.example")
-	_, status, body := readResponse(t, br)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT empty.example:443 HTTP/1.1\r\nHost: empty.example:443\r\n\r\n")
+	require.NoError(t, err)
+	head, status, body := readResponse(t, br)
+	retryAfter, hasRetryAfter := headFieldValue(head.Fields, "Retry-After")
 	assert.Equal(t, 503, status)
-	assert.Equal(t, "rotation pool is empty\n", string(body))
+	assert.Equal(t, "rotation pool is empty\n", string(body), "the 503 body stays as it is")
+	assert.True(t, hasRetryAfter)
+	assert.Equal(t, "1", retryAfter, "the 503 keeps its Retry-After")
 	attempts, _, _ := up.counters()
-	assert.Zero(t, attempts, "a hit without a slot dials nothing")
+	assert.Zero(t, attempts, "no attempt starts, although three were possible")
 
 	c := h.engine.Counters()
 	assert.Zero(t, c.Hits)
 	assert.Zero(t, c.HitsFailed, "a refused hit is not a failed hit")
+	assert.EqualValues(t, 1, c.PoolEmpty)
+	assert.LessOrEqual(t, c.HitsFailed, c.Hits, "hits_failed can never exceed hits")
+}
+
+// TestHitsFailedCountsAConnectWhoseTunnelNeverOpened pins the other side of
+// the same rule: a CONNECT that received a slot and whose three attempts all
+// failed at the core connect stage is one failed hit, counted once.
+func TestHitsFailedCountsAConnectWhoseTunnelNeverOpened(t *testing.T) {
+	var dials atomic.Int32
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("core: connect refused")
+	}
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT refused.example:443 HTTP/1.1\r\nHost: refused.example:443\r\n\r\n")
+	require.NoError(t, err)
+	head, status, body := readResponse(t, br)
+	retryAfter, hasRetryAfter := headFieldValue(head.Fields, "Retry-After")
+	assert.Equal(t, 503, status)
+	assert.Equal(t, "upstream connection failed\n", string(body))
+	assert.True(t, hasRetryAfter)
+	assert.Equal(t, "1", retryAfter)
+	assert.EqualValues(t, 3, dials.Load(), "three attempts, each refused at the connect stage")
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits)
+	assert.EqualValues(t, 1, c.HitsFailed, "a hit that received a slot and then failed is one failed hit")
 }
 
 // TestHitsFailedCountsPlainHTTPDeadOnAllAttempts keeps today's value for the
