@@ -221,12 +221,14 @@ func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *buf
 		upstream   net.Conn
 		upstreamBR *bufio.Reader
 		err        error
+		handedOut  bool // the loop received a slot: a hit that fails now did so after its attempts
 	)
 	for range maxAttempts {
 		slot, err = hit.NextSlot()
 		if err != nil {
 			break
 		}
+		handedOut = true
 		upstream, upstreamBR, err = s.openTunnel(ctx, slot, hostport)
 		if err == nil {
 			break
@@ -235,9 +237,8 @@ func (s *Server) handleSOCKS5Connect(ctx context.Context, conn net.Conn, br *buf
 		upstream, upstreamBR = nil, nil
 	}
 	if err != nil {
-		if s.engine != nil {
-			s.engine.counters.HitsFailed.Add(1)
-		}
+		// A CONNECT refused before any slot is no hit: nothing is counted.
+		s.countFailedHit(handedOut)
 		_ = writeSOCKS5Reply(conn, socks5ReplyFail, zeroSOCKSAddr())
 		return
 	}

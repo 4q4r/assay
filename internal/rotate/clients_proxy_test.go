@@ -556,6 +556,58 @@ func TestHitsFailedStaysZeroForAConnectRefusedBeforeAnySlot(t *testing.T) {
 	assert.LessOrEqual(t, c.HitsFailed, c.Hits, "hits_failed can never exceed hits")
 }
 
+// TestHitsFailedStaysZeroForASOCKS5ConnectRefusedBeforeAnySlot pins the rule
+// on the third open loop, a SOCKS5 CONNECT: refused before any slot, it is no
+// hit. The client gets the failure reply it always got.
+func TestHitsFailedStaysZeroForASOCKS5ConnectRefusedBeforeAnySlot(t *testing.T) {
+	up := &fakeUpstream{tcp: true}
+	h := newClientHarnessOn(t, ModePerIP, 2, 0, up.dial, "127.0.0.1") // an empty pool
+
+	conn, br := h.dial(t, 2)
+	socksHandshake(t, conn, br)
+	_, err := conn.Write(socksConnectRequest("empty.example", 443))
+	require.NoError(t, err)
+	reply := make([]byte, 10)
+	_, err = io.ReadFull(br, reply)
+	require.NoError(t, err)
+	assert.EqualValues(t, socks5ReplyFail, reply[1], "the failure reply stays as it is")
+	attempts, _, _ := up.counters()
+	assert.Zero(t, attempts, "no attempt starts, although three were possible")
+
+	c := h.engine.Counters()
+	assert.Zero(t, c.Hits)
+	assert.Zero(t, c.HitsFailed, "a refused hit is not a failed hit")
+	assert.EqualValues(t, 1, c.PoolEmpty)
+	assert.LessOrEqual(t, c.HitsFailed, c.Hits, "hits_failed can never exceed hits")
+}
+
+// TestHitsFailedCountsASOCKS5ConnectWhoseTunnelNeverOpened pins the other
+// side of the rule on the SOCKS5 path: a CONNECT that received a slot and
+// whose three attempts all failed at the core connect stage is one failed
+// hit, counted once.
+func TestHitsFailedCountsASOCKS5ConnectWhoseTunnelNeverOpened(t *testing.T) {
+	var dials atomic.Int32
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("core: connect refused")
+	}
+	h := newClientHarnessOn(t, ModePerIP, 4, 4, dial, "127.0.0.1")
+
+	conn, br := h.dial(t, 2)
+	socksHandshake(t, conn, br)
+	_, err := conn.Write(socksConnectRequest("refused.example", 443))
+	require.NoError(t, err)
+	reply := make([]byte, 10)
+	_, err = io.ReadFull(br, reply)
+	require.NoError(t, err)
+	assert.EqualValues(t, socks5ReplyFail, reply[1])
+	assert.EqualValues(t, 3, dials.Load(), "three attempts, each refused at the connect stage")
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits)
+	assert.EqualValues(t, 1, c.HitsFailed, "a hit that received a slot and then failed is one failed hit")
+}
+
 // TestHitsFailedCountsAConnectWhoseTunnelNeverOpened pins the other side of
 // the same rule: a CONNECT that received a slot and whose three attempts all
 // failed at the core connect stage is one failed hit, counted once.
