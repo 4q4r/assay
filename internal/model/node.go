@@ -411,14 +411,14 @@ func CitySlug(city string) string {
 // CityKey is the case-folded GROUPING key for city names: geo sources emit
 // case variants of the same city ("Frankfurt am Main" / "Frankfurt Am
 // Main") that are ONE city on every grouping surface (check geo summary,
-// list --cities table + --json, render city-balancer grouping, rank D7
-// caps + city-diversity tie-break). Grouping folds through this key;
-// DISPLAY never does — the shown spelling is the group's deterministic
-// lowest-string variant (CityDisplay), so output is stable across runs no
-// matter which variant a geo source hands out. This is a display/grouping
-// concern only: stored records (geo-base) keep their original spelling.
-// The render city-balancer TAG is still composed through CitySlug — fed
-// with the group's CityDisplay spelling, so the slug (CitySlug lowercases
+// list --cities table + --json, rank D7 caps + city-diversity tie-break).
+// Grouping folds through this key; DISPLAY never does — the shown spelling
+// is the group's deterministic lowest-string variant (CityDisplay), so
+// output is stable across runs no matter which variant a geo source hands
+// out. This is a display/grouping concern only: stored records (geo-base)
+// keep their original spelling. The renderer groups AND tags its city
+// balancers through CitySlug alone (its render-local cityBucketKey), fed
+// with the bucket's CityDisplay spelling, so the slug (CitySlug lowercases
 // again, idempotent on the folded display) is variant-independent.
 func CityKey(city string) string {
 	return strings.ToLower(strings.TrimSpace(city))
