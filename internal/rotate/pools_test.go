@@ -322,7 +322,12 @@ func TestPerIPGenerationChangeKeepsClients(t *testing.T) {
 	assert.Equal(t, "b", clients["Y"].Node)
 
 	// A live-tag cut that keeps the clients' nodes: same slots, same pins.
-	e.Reconcile(live("a", "b"))
+	e.Update(selCC(
+		ccNode{tag: "c", country: "DE", rtt: 5},
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b"))
 	require.Len(t, core.Calls(), 4, "the cut touches no pin of a kept slot")
 
 	slots = liveSlotsByIndex(e.LiveSlots())
@@ -334,15 +339,21 @@ func TestPerIPGenerationChangeKeepsClients(t *testing.T) {
 	assert.Equal(t, "Y", slots[1].Owner)
 	assert.True(t, slots[1].Pinned)
 
-	// The same cut again changes nothing: Reconcile's short-circuit skips
-	// publication, so the generation stays.
+	// The same cut again republishes (m6 removed reconcile short-circuit) but
+	// must not touch already-pinned kept slots.
 	e.mu.Lock()
 	generation := e.generation
 	e.mu.Unlock()
-	e.Reconcile(live("a", "b"))
+	e.Update(selCC(
+		ccNode{tag: "c", country: "DE", rtt: 5},
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("a", "b"))
 	e.mu.Lock()
-	assert.Equal(t, generation, e.generation, "an unchanged tag list of every pool skips publication")
+	assert.Equal(t, generation+1, e.generation, "Update republishes even when the live-tag cut is unchanged")
 	e.mu.Unlock()
+	require.Len(t, core.Calls(), 4, "unchanged republish re-pins nothing")
 }
 
 // TestEvictedOwnedSlotRepinsInsideOwnerPool pins the worker's re-pin scope:
@@ -489,11 +500,11 @@ func TestPerIPWaveEvictsOwnedSlotWhenNodeLeavesOwnerPool(t *testing.T) {
 	e.mu.Unlock()
 }
 
-// TestReconcilePublishesOnFilteredPoolChange pins the per-pool half of
-// Reconcile's short-circuit (design §4.6): a Reconcile that changes the tag
-// list of a filtered pool while the engine pool's tag list is unchanged must
-// publish. The engine selector itself is filtered here, so the owner's pool
-// holds a node outside the engine's list and only the pool's tag list moves.
+// TestReconcilePublishesOnFilteredPoolChange pins filtered-pool-only live-tag
+// changes: a live-tag cut that changes a filtered pool while the engine pool's
+// tag list is unchanged must publish. The engine selector itself is filtered
+// here, so the owner's pool holds a node outside the engine's list and only
+// the pool's tag list moves.
 func TestReconcilePublishesOnFilteredPoolChange(t *testing.T) {
 	core := &fakeCore{}
 	e, err := New(EngineConfig{
@@ -541,7 +552,10 @@ func TestReconcilePublishesOnFilteredPoolChange(t *testing.T) {
 	// The cut drops b from the live tags: the all/NL pool's tag list changes
 	// [b] -> [] while the engine's list [a] stays the same. Publication must
 	// run.
-	e.Reconcile(live("a"))
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10, clean: true},
+		ccNode{tag: "b", country: "NL", rtt: 20},
+	), nil, live("a"))
 
 	e.mu.Lock()
 	assert.Equal(t, generation+1, e.generation, "a filtered-pool-only tag change publishes")
@@ -558,7 +572,7 @@ func TestReconcilePublishesOnFilteredPoolChange(t *testing.T) {
 }
 
 // TestReconcileEvictsOwnedSlotOnFilteredPoolLiveCut pins the live-tag cut of
-// filtered pools (design §4.6, R20 semantics): a Reconcile that removes a
+// filtered pools (design §4.6, R20 semantics): a live-tag cut that removes a
 // node of the owner's filtered pool from the live tags while it stays in the
 // selection evicts the owned slot on that node, and the owner's rotation
 // never hands the dead node out.
@@ -576,9 +590,14 @@ func TestReconcileEvictsOwnedSlotOnFilteredPoolLiveCut(t *testing.T) {
 	start(t, e, "X") // slot 0 (a)
 	setOwnerPool(t, e, deAll())
 
-	// The cut drops a from the live tags; the selection keeps a (Reconcile
-	// carries none), so only the live-tag cut can remove a from X's DE pool.
-	e.Reconcile(live("b", "c", "d"))
+	// The cut drops a from the live tags; the selection keeps a, so only the
+	// live-tag cut can remove a from X's DE pool.
+	e.Update(selCC(
+		ccNode{tag: "a", country: "DE", rtt: 10},
+		ccNode{tag: "b", country: "FR", rtt: 20},
+		ccNode{tag: "c", country: "DE", rtt: 30},
+		ccNode{tag: "d", country: "FR", rtt: 40},
+	), nil, live("b", "c", "d"))
 
 	slots := liveSlotsByIndex(e.LiveSlots())
 	require.Contains(t, slots, 0)

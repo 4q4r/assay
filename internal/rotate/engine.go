@@ -301,19 +301,7 @@ func (e *Engine) callRepinHook(index int) {
 // Update rebuilds the ring from a selection and live core tags.
 func (e *Engine) Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string) {
 	candidates := pool.Match(sel, geo, e.cfg.Selector)
-	e.publish(intersectByTag(candidates, liveTags), false, sel, geo, liveTags)
-}
-
-// Reconcile intersects the current ring with live outbound tags.
-func (e *Engine) Reconcile(liveTags []string) {
-	if liveTags == nil {
-		return
-	}
-	snapshot := e.snapshot.Load()
-	if snapshot == nil {
-		return
-	}
-	e.publish(intersectByTag(snapshot.Candidates, liveTags), true, nil, nil, liveTags)
+	e.publish(intersectByTag(candidates, liveTags), sel, geo, liveTags)
 }
 
 // The reasons of a re-pin journal line (event=rotation_repinned).
@@ -334,14 +322,12 @@ const (
 
 // publish applies one wave's candidate list to the ring. The wave's inputs
 // (selection rows, geo map, live tags) are retained as private copies under
-// the engine mutex and the per-selector candidate cache is dropped with them:
-// both happen on every Update and Reconcile, inside the publication that
-// applies the wave. A nil selection keeps the rows of the last Update
-// (Reconcile carries none). Every pin the publication applies to a slot
-// whose node or tag changed in it is one journal line.
+// the engine mutex and the per-selector candidate cache is dropped with them.
+// A nil selection keeps the rows of the last Update. Every pin the
+// publication applies to a slot whose node or tag changed in it is one journal
+// line.
 func (e *Engine) publish(
 	candidates []pool.Candidate,
-	reconcileOnly bool,
 	sel *model.Selection,
 	geo map[string]*model.GeoRecord,
 	liveTags []string,
@@ -351,12 +337,6 @@ func (e *Engine) publish(
 
 	e.mu.Lock()
 	e.pools.retainLocked(sel, geo, liveTags)
-	previous := e.snapshot.Load()
-	if reconcileOnly && previous != nil && sameCandidateTags(previous.Candidates, candidates) &&
-		e.poolTagsUnchangedLocked() {
-		e.mu.Unlock()
-		return
-	}
 
 	e.generation++
 	e.pinnedGen = 0
@@ -377,16 +357,32 @@ func (e *Engine) publish(
 		// slot (design §4.6).
 		poolCands := e.candidatesLocked(e.slotPoolLocked(i))
 		if idx := candidateIndex(poolCands, slot.node.key); idx >= 0 {
-			slot.node = candidateNode(poolCands[idx])
+			cand := poolCands[idx]
+			oldTag := slot.node.tag
 			// Evicted and still waiting for a node no slot uses (design
 			// §4.4): a candidate set that adds no node is no cure. The slot
 			// stays unpinned on its old binding and is skipped by rotation;
 			// the re-pin worker moves it to an unused node when one appears.
 			// The old node stays in the used set, so no other slot picks it
-			// up either.
-			if !slot.pendingRepin {
-				slot.pinned = true
+			// up either. Keep eviction marker semantics; never raise pinned.
+			if slot.pendingRepin {
+				// Keep eviction marker: unpinned, waiting for an unused node.
+				// The node row stays on the old binding until the worker
+				// re-pins to an unused node.
+			} else if oldTag != cand.Tag {
+				// Same node, different tag: the slot's binding is stale for the
+				// core override. Overwrite the row and drop the pin so
+				// applyPins re-applies the new tag. Never raise pinned without
+				// a core call (R3).
+				slot.node = candidateNode(cand)
+				slot.pinned = false
+				slot.needsRepin = true
 				slot.pendingRepin = false
+				slot.evictedByWave = false
+			} else {
+				// Same node, same tag: refresh metadata but preserve current
+				// pin state. Do not raise pinned without a core call (R3).
+				slot.node = candidateNode(cand)
 			}
 			kept[i] = slot
 			used[slot.node.key] = struct{}{}
@@ -425,7 +421,11 @@ func (e *Engine) publish(
 	}
 	repinned := selectionRepins(e.slots, kept)
 	e.slots = kept
-	e.refreshPoolTagsLocked()
+	if e.pinsAllAppliedLocked() {
+		// m7: a publication that left every slot already pinned needs no pin
+		// work and must stay applied for this generation.
+		e.pinnedGen = e.generation
+	}
 	e.mu.Unlock()
 
 	e.applyPins(context.Background())

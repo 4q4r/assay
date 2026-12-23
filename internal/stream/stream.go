@@ -89,6 +89,9 @@ type Config struct {
 	// KnownAlive is the wave's known-alive map, read once and unchanged
 	// during the probe stage.
 	KnownAlive map[string]store.KnownAliveRecord
+	// Prior is the verified selection the running live config was rendered
+	// from. It seeds the stable-tag ledger (F5 R8/T3); nil is refused.
+	Prior *model.Selection
 	// LivePath is <data>/rendered/live.json — the running core's config.
 	LivePath string
 	// SelectionPath is <data>/selection.json.
@@ -113,12 +116,11 @@ type Config struct {
 	// Now is the wave clock threaded into BuildRecord (the same value the
 	// probe engine uses); zero = time.Now().UTC().
 	Now time.Time
-	// OnApply is the successful-apply hook (design §4.3): it receives
-	// the pool tag set the running core now holds — keyed by tag, a fresh copy
-	// — after every successful apply cycle, including a cycle whose delta is
-	// empty. The rotation engine reconciles its ring from it. A nil hook is
-	// inert; the callback runs on the applier goroutine and must not block.
-	OnApply func(applied map[string]bool)
+	// OnApply is the successful-apply hook (design §4.3): it receives the
+	// selection rendered for the running core, a geo join keyed by selected
+	// node key, the pool tag set the running core now holds, and the
+	// live-config digest. A nil hook is inert.
+	OnApply func(sel *model.Selection, geoByKey map[string]*model.GeoRecord, applied map[string]bool, liveSHA256 string)
 	// AfterCoreApply runs after a successful core apply, before live.json and
 	// selection.json are persisted. Errors are logged by the caller and do
 	// not fail the cycle: the readiness gate keeps refusing and retrying the
@@ -201,8 +203,8 @@ type Session struct {
 // path). The gates are the design's §4.7 set: no inherited unpersisted marker
 // (the activation stage reconciles first), the running live.json exists and is
 // an object, it carries an observatory (empty-pool bootstrap guard), it
-// registers HandlerService, the core API answers, and the geo base / prior
-// selection are readable.
+// registers HandlerService, the core API answers, the geo base is readable,
+// and a verified prior selection is provided (F5 R8/T3).
 func Open(cfg Config) (*Session, error) {
 	if err := prepareConfig(&cfg); err != nil {
 		return nil, err
@@ -214,14 +216,13 @@ func Open(cfg Config) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read geo base: %w", err)
 	}
-	prior, err := store.ReadSelection(cfg.SelectionPath)
-	if err != nil {
-		return nil, fmt.Errorf("read prior selection: %w", err)
+	if cfg.Prior == nil {
+		return nil, errors.New("verified prior selection is required")
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o750); err != nil {
 		return nil, fmt.Errorf("prepare work dir: %w", err)
 	}
-	s := newSession(cfg, geoRecs, prior)
+	s := newSession(cfg, geoRecs, cfg.Prior)
 	go s.loop()
 	return s, nil
 }

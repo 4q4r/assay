@@ -196,11 +196,18 @@ func rotateClientIdle(cfg *config.Config) time.Duration {
 
 // liveStatus is the human-render subset of the control status object.
 type liveStatus struct {
-	Readiness string `json:"readiness"`
-	Listener  string `json:"listener"`
-	Mode      string `json:"mode"`
-	StartedAt string `json:"started_at"`
-	Slots     []struct {
+	Readiness  string `json:"readiness"`
+	Listener   string `json:"listener"`
+	Mode       string `json:"mode"`
+	StartedAt  string `json:"started_at"`
+	LiveConfig *struct {
+		State     string `json:"state"`
+		Reason    string `json:"reason,omitempty"`
+		Source    string `json:"source,omitempty"`
+		WrittenAt string `json:"written_at,omitempty"`
+		Nodes     int    `json:"nodes,omitempty"`
+	} `json:"live_config,omitempty"`
+	Slots []struct {
 		Index       int    `json:"index"`
 		Tag         string `json:"tag"`
 		Country     string `json:"country"`
@@ -248,6 +255,25 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
 	_, _ = fmt.Fprintln(w, ui.Chip("listener:", status.Listener, color))
+	if status.LiveConfig != nil {
+		live := "state=" + status.LiveConfig.State
+		if status.LiveConfig.Nodes > 0 {
+			live += fmt.Sprintf(" nodes=%d", status.LiveConfig.Nodes)
+		}
+		if status.LiveConfig.Source != "" {
+			live += " source=" + status.LiveConfig.Source
+		}
+		if status.LiveConfig.WrittenAt != "" {
+			live += " written_at=" + status.LiveConfig.WrittenAt
+		}
+		if status.LiveConfig.Reason != "" {
+			live += " reason=" + status.LiveConfig.Reason
+		}
+		_, _ = fmt.Fprintln(w, ui.Chip("live-config:", live, color))
+		if status.LiveConfig.State != "verified" {
+			return nil
+		}
+	}
 	for _, slot := range status.Slots {
 		lastFailure := slot.LastFailure
 		if lastFailure == "" || lastFailure == rotateZeroTimeJSON {

@@ -26,6 +26,7 @@ import (
 	"assay/internal/model"
 	"assay/internal/plugins"
 	"assay/internal/rotate"
+	"assay/internal/store"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,6 +127,34 @@ func rotationTestDir(t *testing.T) string {
 // rotateTestConfig builds an enabled rotation config rooted in a temp dir.
 // The listener binds an ephemeral port, so the test never touches the
 // production band.
+func installVerifiedRotationState(t *testing.T, engine rotationEngine, cfg *config.Config) {
+	t.Helper()
+	p := newPaths(cfg)
+	livePath := ownLivePath(p)
+	require.NoError(t, os.MkdirAll(filepath.Dir(livePath), 0o750))
+	liveRaw := []byte(`{"outbounds":[],"routing":{"rules":[]}}`)
+	require.NoError(t, os.WriteFile(livePath, liveRaw, 0o600))
+	sel := model.Selection{Nodes: []model.SelectedNode{{Key: "k1", Tag: "pool-de-01", Country: "de", City: "Berlin"}}}
+	require.NoError(t, store.WriteLiveProvenance(ownLiveProvenancePath(p), &model.LiveProvenance{
+		Schema:     model.LiveProvenanceSchema,
+		LiveSHA256: store.LiveProvenanceDigest(liveRaw),
+		Source:     model.LiveProvenanceSourceActivation,
+		WrittenAt:  time.Now().UTC(),
+		Selection:  sel,
+	}))
+	require.NoError(t, store.WriteNodes(p.nodes, []*model.Node{{Scheme: "vless", Host: "1.2.3.4", Port: 443, Key: "k1"}}))
+	require.NoError(t, store.WriteGeo(p.geoBase, []*model.GeoRecord{{Scheme: "vless", Host: "1.2.3.4", Port: 443, Country: "de", City: "Berlin"}}))
+	installRotationState(&rotationState{
+		engine:   engine,
+		live:     func(context.Context) ([]string, error) { return []string{"pool-de-01"}, nil },
+		paths:    p,
+		out:      io.Discard,
+		status:   rotationLiveConfig{State: rotationLiveConfigVerified, Digest: store.LiveProvenanceDigest(liveRaw), Selection: &sel, Nodes: 1},
+		lastGood: rotationLiveConfig{State: rotationLiveConfigVerified, Digest: store.LiveProvenanceDigest(liveRaw), Selection: &sel, Nodes: 1, Source: model.LiveProvenanceSourceActivation, WrittenAt: time.Now().UTC()},
+	})
+	t.Cleanup(uninstallRotationState)
+}
+
 func rotateTestConfig(t *testing.T) *config.Config {
 	t.Helper()
 	dir := rotationTestDir(t)
@@ -153,7 +182,7 @@ func TestReapplyAfterGenerationChange(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 	// Install fake after supervisor start: poller uses global sink hooks.
-	installFakeRotation(t, engine)
+	installVerifiedRotationState(t, engine, cfg)
 
 	// Healthy but pins not applied: supervisor must reapply and stay not-ready.
 	gate.healthy.Store(true)
@@ -241,7 +270,7 @@ func TestReadinessReapplyRaceWithNewGeneration(t *testing.T) {
 	t.Cleanup(sup.Stop)
 	// Install the fake after supervisor start: the constructor installs its
 	// own engine as the global sink (the sibling tests' ordering).
-	installFakeRotation(t, engine)
+	installVerifiedRotationState(t, engine, cfg)
 
 	st := &rotationReapplyState{lastGen: 6}
 	assert.False(t, sup.applyReadiness(nil, 7, st),
@@ -262,7 +291,7 @@ func TestReadinessRefusesUntilPinsApplied(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 	// Install fake after supervisor start: poller uses global sink hooks.
-	installFakeRotation(t, engine)
+	installVerifiedRotationState(t, engine, cfg)
 
 	addr := sup.listener.Addr().String()
 	dialer := net.Dialer{Timeout: 2 * time.Second}
@@ -556,15 +585,12 @@ func TestRotationSupervisorProxyAuth(t *testing.T) {
 	cfg := rotateTestConfig(t)
 	cfg.Rotate.Username = "proxy-user"
 	cfg.Rotate.Password = "proxy-pass"
+	seedVerifiedRotationFixture(t, cfg, []model.SelectedNode{{Tag: "pool-de-01", Key: "key-de-01", Country: "de", City: "Berlin", RTTMs: 20}}, map[string]*model.GeoRecord{"key-de-01": {Scheme: "vless", Host: "key-de-01.example", Port: 443, Alive: true, Country: "de", City: "Berlin"}}, []string{"pool-de-01"})
 	gate := &fakeRotationGate{}
 	gate.healthy.Store(true)
-	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, &syncWriter{})
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{tags: []string{"pool-de-01"}}, gate: gate}, &syncWriter{})
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
-	// The readiness snapshot consults the pipeline sink: install a pinned
-	// fake engine so the poller admits connections to the proxy (the
-	// supervisor's own engine stays the real one behind the server).
-	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
 	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
 
 	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", sup.listener.Addr().String())
@@ -606,25 +632,20 @@ func TestRotationSupervisorPassesKeys(t *testing.T) {
 		Service:   "all",
 		Countries: []string{"DE"},
 	}}
-	gate := &fakeRotationGate{}
-	gate.healthy.Store(true)
-	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{}, gate: gate}, &syncWriter{})
-	require.NoError(t, err)
-	t.Cleanup(sup.Stop)
-	// The readiness snapshot consults the pipeline sink: install a pinned
-	// fake engine so the poller admits connections to the proxy (the
-	// supervisor's own engine stays the real one behind the server).
-	installFakeRotation(t, &fakeRotationEngine{pinsSet: true, pinsApplied: true})
-	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
-
-	// Publish two nodes into the supervisor's real engine so a rotate has a
-	// pool to pick from; the fakeRotationCore accepts the balancer overrides.
 	nodes := []model.SelectedNode{
 		{Tag: "pool-de-01", Key: "de-01-key", Country: "DE", RTTMs: 10},
 		{Tag: "pool-fr-01", Key: "fr-01-key", Country: "FR", RTTMs: 20},
 	}
-	sup.engine.Update(&model.Selection{Nodes: nodes}, nil, []string{"pool-de-01", "pool-fr-01"})
-	require.True(t, sup.engine.PinsApplied(), "the published generation is pinned")
+	seedVerifiedRotationFixture(t, cfg, nodes, map[string]*model.GeoRecord{
+		"de-01-key": {Scheme: "vless", Host: "de-01-key.example", Port: 443, Alive: true, Country: "DE"},
+		"fr-01-key": {Scheme: "vless", Host: "fr-01-key.example", Port: 443, Alive: true, Country: "FR"},
+	}, []string{"pool-de-01", "pool-fr-01"})
+	gate := &fakeRotationGate{}
+	gate.healthy.Store(true)
+	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{core: &fakeRotationCore{tags: []string{"pool-de-01", "pool-fr-01"}}, gate: gate}, &syncWriter{})
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+	require.Eventually(t, func() bool { return sup.listener.ready.Load() }, 5*time.Second, 10*time.Millisecond)
 
 	listenAddr := sup.listener.Addr().String()
 

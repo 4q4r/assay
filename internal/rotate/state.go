@@ -28,17 +28,3 @@ func intersectByTag(candidates []pool.Candidate, liveTags []string) []pool.Candi
 	}
 	return filtered
 }
-
-// sameCandidateTags reports whether two candidate lists have the same tag
-// sequence. A match means reconcile can keep the current ring order/state.
-func sameCandidateTags(left, right []pool.Candidate) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index].Tag != right[index].Tag {
-			return false
-		}
-	}
-	return true
-}

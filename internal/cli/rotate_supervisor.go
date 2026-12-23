@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +28,6 @@ import (
 	"assay/internal/hotapply"
 	"assay/internal/pool"
 	"assay/internal/rotate"
-	"assay/internal/store"
 )
 
 const (
@@ -179,6 +177,14 @@ func newRotationSupervisor(
 		return nil, err
 	}
 	installRotationState(sup.state)
+	if sup.control != nil {
+		sup.control.SetLiveConfigProvider(func() rotate.LiveConfigStatus {
+			if sup.state == nil {
+				return rotate.LiveConfigStatus{State: "unknown", Reason: "rotation sink is not installed"}
+			}
+			return sup.state.liveConfigStatus()
+		})
+	}
 	sup.seedInitialPool()
 	engineDone := make(chan struct{})
 	sup.engineDone = engineDone
@@ -227,40 +233,31 @@ func (s *rotationSupervisor) newEngine(core rotate.CoreAPI) (*rotate.Engine, err
 	if err != nil {
 		return nil, fmt.Errorf("rotate: engine: %w", err)
 	}
-	s.state = &rotationState{engine: engine, live: core.ListOutbounds, out: s.logWriter()}
+	s.state = &rotationState{engine: engine, live: core.ListOutbounds, paths: newPaths(cfg), out: s.logWriter()}
 	return engine, nil
 }
 
+// syncRing is the verified file-based feed door (F5 S4): it reads the verified
+// live.json/provenance pair and updates the ring only when provenance is good.
+func (s *rotationSupervisor) syncRing(ctx context.Context) rotationLiveConfig {
+	st := currentRotationState()
+	if st == nil {
+		st = s.state
+	}
+	if st == nil {
+		return rotationLiveConfig{State: rotationLiveConfigAbsent, Reason: "rotation sink is not installed"}
+	}
+	return st.feedFromProvenance(ctx)
+}
+
 // seedInitialPool populates the rotation ring at daemon startup from the
-// already-persisted selection, nodes and geo-base stores when present, so the
-// rotation proxy is immediately usable without waiting for the first maintain
-// wave to finish. Missing files on a fresh install are ignored cleanly.
+// verified live-config provenance. Missing/invalid provenance keeps the ring
+// empty and readiness refusing (R4/T2).
 func (s *rotationSupervisor) seedInitialPool() {
 	if s.cfg == nil || s.cfg.DataDir == "" {
 		return
 	}
-	p := newPaths(s.cfg)
-	sel, err := store.ReadSelection(p.selection)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			outf(s.logWriter(), "rotation: initial pool seed skipped (selection): %v\n", err)
-		}
-		return
-	}
-	if sel == nil || len(sel.Nodes) == 0 {
-		return
-	}
-	nodes, err := store.ReadNodes(p.nodes)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		outf(s.logWriter(), "rotation: initial pool seed skipped (nodes): %v\n", err)
-		return
-	}
-	geoRecs, err := store.ReadGeo(p.geoBase)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		outf(s.logWriter(), "rotation: initial pool seed skipped (geo-base): %v\n", err)
-		return
-	}
-	updateRotationAfterSelection(sel, nodes, geoRecs)
+	_ = s.syncRing(context.Background())
 }
 
 // newProxy builds the client-facing server. The proxy pair flows straight
@@ -337,6 +334,7 @@ func (s *rotationSupervisor) startListener(server *rotate.Server) error {
 type rotationReapplyState struct {
 	lastGen        uint64
 	unknownGenDone bool
+	lastDigest     string
 }
 
 // generationPending reports whether gen has not had its re-apply yet.
@@ -354,12 +352,36 @@ func (s *rotationSupervisor) reapplyPinsBounded() error {
 	return reapplyRotationPins(reapplyCtx)
 }
 
+func (s *rotationSupervisor) syncRingBounded() rotationLiveConfig {
+	ctx, cancel := context.WithTimeout(s.rootCtx, readinessPollTimeout)
+	defer cancel()
+	return s.syncRing(ctx)
+}
+
 // applyReadiness folds one poll round into the readiness snapshot: the core
-// must be healthy AND its current generation fully pinned. A needed re-apply
-// runs inside the round; readiness stays false while pins are still missing.
+// must be healthy, the live-config provenance verified, and the current
+// generation fully pinned (R2/R4). Unverified provenance keeps readiness false
+// but the poller keeps retrying.
 func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rotationReapplyState) bool {
 	if healthErr != nil {
 		return false
+	}
+	live := rotationLiveConfig{}
+	if s.state != nil {
+		live = s.state.snapshot()
+	}
+	needSync := live.State != rotationLiveConfigVerified || (gen != 0 && generationPending(gen, st)) || (gen == 0 && !st.unknownGenDone)
+	if !needSync && live.Digest != "" && live.Digest != st.lastDigest {
+		needSync = true
+	}
+	if needSync {
+		live = s.syncRingBounded()
+	}
+	if live.State != rotationLiveConfigVerified {
+		return false
+	}
+	if live.Digest != "" {
+		st.lastDigest = live.Digest
 	}
 	pinsApplied, ok := rotationPinsApplied()
 	if !ok || (pinsApplied && !generationPending(gen, st)) {

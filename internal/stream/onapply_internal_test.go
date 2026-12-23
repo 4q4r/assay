@@ -6,6 +6,7 @@ package stream
 // read of its own. A nil hook is inert.
 
 import (
+	"assay/internal/model"
 	"context"
 	"maps"
 	"os"
@@ -19,7 +20,7 @@ import (
 
 // openWithHook opens the fixture's session with an optional apply hook so the
 // test can observe the callback without touching the shared fixture.
-func openWithHook(t *testing.T, f *fixture, client *fakeClient, hook func(map[string]bool)) *Session {
+func openWithHook(t *testing.T, f *fixture, client *fakeClient, hook func(*model.Selection, map[string]*model.GeoRecord, map[string]bool, string)) *Session {
 	t.Helper()
 	f.writeFiles(t)
 	cfg := f.config(client)
@@ -97,11 +98,14 @@ func TestStreamingReapplyAfterOutboundRemoval(t *testing.T) {
 	afterCalls := 0
 	f.writeFiles(t)
 	cfg := f.config(client)
-	cfg.OnApply = func(applied map[string]bool) {
+	cfg.OnApply = func(sel *model.Selection, geoByKey map[string]*model.GeoRecord, applied map[string]bool, digest string) {
 		mu.Lock()
 		calls++
 		mu.Unlock()
+		_ = sel
+		_ = geoByKey
 		_ = applied
+		_ = digest
 	}
 	cfg.AfterCoreApply = func(context.Context) error {
 		mu.Lock()
@@ -130,12 +134,13 @@ func TestStreamOnApplyReceivesLiveTags(t *testing.T) {
 
 	var mu sync.Mutex
 	var calls []map[string]bool
-	sess := openWithHook(t, f, client, func(applied map[string]bool) {
+	sess := openWithHook(t, f, client, func(_ *model.Selection, _ map[string]*model.GeoRecord, applied map[string]bool, digest string) {
 		mu.Lock()
 		defer mu.Unlock()
 		copied := make(map[string]bool, len(applied))
 		maps.Copy(copied, applied)
 		calls = append(calls, copied)
+		_ = digest
 	})
 
 	settleAlive(t, sess, node, 100)

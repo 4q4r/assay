@@ -922,6 +922,30 @@ var probeRunStage = probe.RunWithBatchFactory
 // report sink and the probe settle seam are wired to the session.
 //
 //nolint:ireturn // the narrow seam interface is the contract the wiring tests fake
+func verifiedStreamingPrior(p paths) (*model.Selection, string, error) {
+	livePath := ownLivePath(p)
+	if stream.CoreUnpersisted(livePath) {
+		return nil, "", fmt.Errorf("live config provenance unverified (unpersisted marker)")
+	}
+	raw, err := os.ReadFile(livePath)
+	if err != nil {
+		return nil, "", fmt.Errorf("read live config: %w", err)
+	}
+	prov, err := store.ReadLiveProvenance(ownLiveProvenancePath(p))
+	if err != nil {
+		return nil, "", fmt.Errorf("read live provenance: %w", err)
+	}
+	if prov == nil {
+		return nil, "", fmt.Errorf("live config provenance missing")
+	}
+	digest := store.LiveProvenanceDigest(raw)
+	if prov.LiveSHA256 == "" || prov.LiveSHA256 != digest {
+		return nil, "", fmt.Errorf("live config provenance stale (digest mismatch)")
+	}
+	sel := prov.Selection
+	return &sel, digest, nil
+}
+
 func openStreamingSession(
 	cmd *cobra.Command, cfg *config.Config, p paths, nodes []*model.Node,
 	ka map[string]store.KnownAliveRecord, waveSeq uint64, clf *geo.Classifier, opts *probe.Options,
@@ -939,11 +963,18 @@ func openStreamingSession(
 		outf(cmd.OutOrStdout(), "streaming: disabled — %v; nodes go live at the wave tail\n", err)
 		return nil
 	}
+	prior, liveSHA, err := verifiedStreamingPrior(p)
+	if err != nil {
+		outf(cmd.OutOrStdout(), "streaming: disabled — %v; nodes go live at the wave tail\n", err)
+		return nil
+	}
+	_ = liveSHA
 	sess, err := streamOpen(stream.Config{
 		Cfg:           cfg,
 		Nodes:         nodes,
 		Latest:        latest,
 		KnownAlive:    ka,
+		Prior:         prior,
 		LivePath:      ownLivePath(p),
 		SelectionPath: p.selection,
 		GeoBasePath:   p.geoBase,
@@ -1325,10 +1356,8 @@ func runSelect(cmd *cobra.Command, cfg *config.Config, r *waveRecordCache) error
 	if err := store.WriteSelection(p.selection, sel); err != nil {
 		return err
 	}
-	// The rotation engine's pool follows the same authority: this tail is the
-	// final rank of the wave, so the ring is rebuilt from it (the streaming
-	// coordinator's per-apply Reconcile is the mid-wave truth, design §4.3).
-	updateRotationAfterSelection(sel, nodes, geoRecs)
+	// F5 S4: the selection tail no longer feeds rotation. Verified live-config
+	// provenance (activation/streaming transaction) is the only feed door.
 	// Display label: unknown-geo nodes carry a raw empty country — shown as
 	// the pool_unknown pseudo-location they render under (W16).
 	byCountry := map[string]int{}
@@ -1462,6 +1491,17 @@ func ownCandidatePath(p paths) string {
 	return filepath.Join(p.dataDir, "rendered", "candidate.json")
 }
 
+func ownLiveProvenancePath(p paths) string {
+	return filepath.Join(p.dataDir, "rendered", "live-selection.json")
+}
+
+func ownCandidateProvenancePath(p paths) string {
+	return filepath.Join(p.dataDir, "rendered", "candidate-selection.json")
+}
+
+const ownConfigBackupBase = "config.json"
+const ownProvenanceBackupBase = "config-selection.json"
+
 // ownRenderKnobs is the surviving [render] knob set the own config consumes
 // (the C-1 lesson: every consumer names its knobs explicitly — no silent
 // default drift). When rotation is enabled it also derives the per-slot in-rot
@@ -1516,6 +1556,9 @@ func runRenderOwnTarget(
 		if err := os.Remove(ownCandidatePath(p)); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove stale activation candidate: %w", err)
 		}
+		if err := os.Remove(ownCandidateProvenancePath(p)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale activation candidate provenance: %w", err)
+		}
 		if _, statErr := os.Stat(ownLivePath(p)); statErr == nil {
 			outf(out, "render: empty selection — keeping last-good core config\n")
 			return nil
@@ -1552,6 +1595,18 @@ func runRenderOwnTarget(
 		return err
 	}); err != nil {
 		return err
+	}
+	if len(sel.Nodes) > 0 {
+		prov := &model.LiveProvenance{
+			Schema:     model.LiveProvenanceSchema,
+			LiveSHA256: store.LiveProvenanceDigest(own),
+			Source:     model.LiveProvenanceSourceActivation,
+			WrittenAt:  time.Now().UTC(),
+			Selection:  *sel,
+		}
+		if err := store.WriteLiveProvenance(ownCandidateProvenancePath(p), prov); err != nil {
+			return fmt.Errorf("write candidate provenance %s: %w", ownCandidateProvenancePath(p), err)
+		}
 	}
 	if len(sel.Nodes) == 0 {
 		outf(out, "render bootstrap: empty pool fail-closed (catch-all → block) → %s\n", target)
@@ -2801,13 +2856,20 @@ func runActivateStageWithStop(
 		BackupDir:    p.backupDir,
 		// No prior live config on the very first activation — nothing to
 		// back up yet (the backup exists from the second activation on).
-		Backup:      liveErr == nil,
-		BackupBase:  "config.json",
-		TestTimeout: activateTestTimeout(cfg),
-		BackupKeep:  cfg.Activate.BackupKeep,
+		Backup:                 liveErr == nil,
+		BackupBase:             ownConfigBackupBase,
+		TestTimeout:            activateTestTimeout(cfg),
+		BackupKeep:             cfg.Activate.BackupKeep,
+		ProvenanceRenderedPath: ownCandidateProvenancePath(p),
+		ProvenanceTargetPath:   ownLiveProvenancePath(p),
+		ProvenanceBackupBase:   ownProvenanceBackupBase,
 	})
 	if err != nil {
 		return err
+	}
+	if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
+		outf(out, "WARNING: activate: live config replaced but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
+			ownLiveProvenancePath(p))
 	}
 
 	// The pid transition is OBSERVED before the restart leg (the hot-apply
@@ -2971,6 +3033,12 @@ func activateHotOrNoop(
 		if rerr := mgr.EnsureRunning(context.Background()); rerr != nil {
 			return false, fmt.Errorf("activate: core revive: %w", rerr)
 		}
+		// The no-op branch never reaches activate.Run; promote candidate
+		// provenance when the live provenance is missing/stale so a stable pool
+		// still converges after upgrade. Loud warning, no failure.
+		if err := promoteProvenanceIfNeeded(out, p, candidate); err != nil {
+			outf(out, "WARNING: activate: provenance promotion on no-op failed: %v (next activation retries)\n", err)
+		}
 		outln(out, "no changes — the live core config already matches the rendered pool; nothing activated")
 		return true, nil
 	}
@@ -2983,6 +3051,41 @@ func activateHotOrNoop(
 	// the reconciler either way: the hot state is ephemeral by design and
 	// the next full activation reconverges it.
 	return runWaveHotApply(cmd, cfg, p, live, candidate)
+}
+
+func promoteProvenanceIfNeeded(out io.Writer, p paths, live []byte) error {
+	candidateProv := ownCandidateProvenancePath(p)
+	raw, err := os.ReadFile(candidateProv)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read candidate provenance %s: %w", candidateProv, err)
+	}
+	liveDigest := store.LiveProvenanceDigest(live)
+	var prov model.LiveProvenance
+	if err := json.Unmarshal(raw, &prov); err != nil {
+		return fmt.Errorf("decode candidate provenance %s: %w", candidateProv, err)
+	}
+	if prov.LiveSHA256 == "" || prov.LiveSHA256 != liveDigest {
+		return fmt.Errorf("candidate provenance %s digest %q does not match live config digest %q", candidateProv, prov.LiveSHA256, liveDigest)
+	}
+	liveProvPath := ownLiveProvenancePath(p)
+	liveProv, err := store.ReadLiveProvenance(liveProvPath)
+	if err != nil {
+		return fmt.Errorf("read live provenance %s: %w", liveProvPath, err)
+	}
+	if liveProv != nil && liveProv.LiveSHA256 == liveDigest {
+		return nil
+	}
+	if err := store.WriteFileAtomic(liveProvPath, func(f *os.File) error {
+		_, err := f.Write(raw)
+		return err
+	}); err != nil {
+		return fmt.Errorf("replace live provenance %s: %w", liveProvPath, err)
+	}
+	outf(out, "activate: promoted live provenance to match no-op live config (%s)\n", liveProvPath)
+	return nil
 }
 
 // newWaveHotClient builds the wave hot path's API client against the
@@ -3112,19 +3215,26 @@ func runWaveHotApply(
 	// clean no-op). A persist failure is loud but NOT an apply failure —
 	// the hot state is live on the core and the next wave re-persists (the
 	// wave pipeline IS the reconciler).
-	if _, err := activate.Run(activate.Input{
-		RenderedPath: ownCandidatePath(p),
-		TargetPath:   ownLivePath(p),
-		XrayBin:      coreXrayBin(cfg),
-		AssetDir:     coreAssetDir(cfg, p),
-		BackupDir:    p.backupDir,
-		Backup:       true,
-		BackupBase:   "config.json",
-		TestTimeout:  activateTestTimeout(cfg),
-		BackupKeep:   cfg.Activate.BackupKeep,
-	}); err != nil {
+	res, err := activate.Run(activate.Input{
+		RenderedPath:           ownCandidatePath(p),
+		TargetPath:             ownLivePath(p),
+		XrayBin:                coreXrayBin(cfg),
+		AssetDir:               coreAssetDir(cfg, p),
+		BackupDir:              p.backupDir,
+		Backup:                 true,
+		BackupBase:             ownConfigBackupBase,
+		TestTimeout:            activateTestTimeout(cfg),
+		BackupKeep:             cfg.Activate.BackupKeep,
+		ProvenanceRenderedPath: ownCandidateProvenancePath(p),
+		ProvenanceTargetPath:   ownLiveProvenancePath(p),
+		ProvenanceBackupBase:   ownProvenanceBackupBase,
+	})
+	if err != nil {
 		outf(out, "WARNING: hot-apply succeeded but persisting live.json failed: %v "+
 			"(the next wave re-render converges the disk)\n", err)
+	} else if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
+		outf(out, "WARNING: hot-apply: live config replaced but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
+			ownLiveProvenancePath(p))
 	}
 
 	// The hot state mirror: both pids are OBSERVED from the pidfile (never

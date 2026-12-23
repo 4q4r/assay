@@ -41,13 +41,25 @@ type Input struct {
 	// (the C1 cross-task contract: the core manager's D8 rollback restores
 	// the newest <data>/backups/config.json.bak-<ts>).
 	BackupBase string
+	// ProvenanceRenderedPath is the candidate provenance file rendered beside
+	// the candidate config. When the provenance pair is set and this file
+	// exists, it is promoted to ProvenanceTargetPath after the config replace.
+	ProvenanceRenderedPath string
+	// ProvenanceTargetPath is the live provenance file describing the live
+	// config. It is backed up/restored only as part of activation provenance.
+	ProvenanceTargetPath string
+	// ProvenanceBackupBase is the basename prefix for provenance backups
+	// (e.g. config-selection.json). The backup stamp is shared with the
+	// config backup when both are written.
+	ProvenanceBackupBase string
 }
 
 // Result reports what happened.
 type Result struct {
-	TestPassed bool
-	Replaced   bool
-	BackupPath string
+	TestPassed          bool
+	Replaced            bool
+	BackupPath          string
+	ProvenancePersisted bool
 }
 
 // TestGate runs ONLY the -test gate (L10): the hot-apply path gates its
@@ -70,19 +82,38 @@ func Run(in Input) (Result, error) {
 	}
 	res.TestPassed = true
 
+	provenancePairSet := in.ProvenanceRenderedPath != "" && in.ProvenanceTargetPath != "" && in.ProvenanceBackupBase != ""
+	stamp := time.Now().UTC().Format("20060102-150405")
+
 	// 2. Date-stamped backup of the CURRENT target.
 	if in.Backup {
 		base := in.BackupBase
 		if base == "" {
 			base = filepath.Base(in.TargetPath)
 		}
-		bp, err := backupTarget(in.TargetPath, in.BackupDir, base)
+		bp, err := backupTargetWithStamp(in.TargetPath, in.BackupDir, base, stamp)
 		if err != nil {
 			return res, fmt.Errorf("backup before replace: %w", err)
 		}
 		res.BackupPath = bp
 		if err := store.KeepNewestBackups(in.BackupDir, base, in.BackupKeep); err != nil {
 			return res, fmt.Errorf("backup retention (backup_keep=%d): %w", in.BackupKeep, err)
+		}
+
+		// Backup live provenance with the same stamp when the target exists.
+		// A missing provenance target is normal on first activation / pre-F5
+		// upgrades; do not fail the activation.
+		if provenancePairSet {
+			if _, statErr := os.Stat(in.ProvenanceTargetPath); statErr == nil {
+				if _, err := backupTargetWithStamp(in.ProvenanceTargetPath, in.BackupDir, in.ProvenanceBackupBase, stamp); err != nil {
+					return res, fmt.Errorf("provenance backup before replace: %w", err)
+				}
+				if err := store.KeepNewestBackups(in.BackupDir, in.ProvenanceBackupBase, in.BackupKeep); err != nil {
+					return res, fmt.Errorf("provenance backup retention (backup_keep=%d): %w", in.BackupKeep, err)
+				}
+			} else if !os.IsNotExist(statErr) {
+				return res, fmt.Errorf("provenance backup before replace: stat %s: %w", in.ProvenanceTargetPath, statErr)
+			}
 		}
 	}
 
@@ -92,6 +123,25 @@ func Run(in Input) (Result, error) {
 		return res, fmt.Errorf("atomic replace: %w", err)
 	}
 	res.Replaced = true
+
+	// Promote candidate provenance after the config was replaced. Config is
+	// already live, so promotion failure must not fail activation; the caller
+	// logs a warning when provenance was intended but not persisted.
+	if provenancePairSet {
+		_, err := os.Stat(in.ProvenanceRenderedPath)
+		switch {
+		case err == nil:
+			if err := atomicReplace(in.ProvenanceRenderedPath, in.ProvenanceTargetPath); err != nil {
+				return res, nil
+			}
+			res.ProvenancePersisted = true
+		case os.IsNotExist(err):
+			// Missing rendered provenance => no promotion and no removal of
+			// existing live provenance.
+		default:
+			return res, nil
+		}
+	}
 	return res, nil
 }
 
@@ -166,10 +216,13 @@ func xrayTest(in Input) error {
 var runGate = func(cmd *exec.Cmd) error { return cmd.Run() }
 
 func backupTarget(target, backupDir, base string) (string, error) {
+	return backupTargetWithStamp(target, backupDir, base, time.Now().UTC().Format("20060102-150405"))
+}
+
+func backupTargetWithStamp(target, backupDir, base, stamp string) (string, error) {
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
 		return "", err
 	}
-	stamp := time.Now().UTC().Format("20060102-150405")
 	dst := filepath.Join(backupDir, base+".bak-"+stamp)
 	data, err := os.ReadFile(target)
 	if err != nil {

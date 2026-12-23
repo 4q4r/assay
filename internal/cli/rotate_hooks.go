@@ -1,44 +1,73 @@
 package cli
 
-// Rotation pipeline hooks (design §4.3). The rotation engine's pool is
-// fed from two places: the select stage's authoritative tail (Update) and the
-// streaming coordinator's successful apply (Reconcile). Both writes go through
-// ONE installable sink the supervisor owns, so every non-rotation command and
-// every test that does not care about rotation pays a single atomic load and
-// nothing else. A nil sink is inert: the hooks are optional by construction.
+// Rotation pipeline hooks (F5 S4): verified live-config provenance is the only
+// feed door into the rotation engine. The supervisor installs one sink and
+// syncRing feeds from the verified live.json/provenance pair; the streaming
+// coordinator feeds after a durable verified transaction. Selection-tail
+// feeding and Reconcile were removed (R3/R9).
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"sort"
+	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"assay/internal/config"
 	"assay/internal/hotapply"
 	"assay/internal/model"
+	"assay/internal/rotate"
+	"assay/internal/store"
+	"assay/internal/stream"
 )
 
 // rotationEngine is the engine slice the pipeline drives: Update rebuilds the
-// ring from a selection, Reconcile intersects the existing ring with the live
-// outbound tags (R20 semantics live in the engine).
+// ring from a selection and live core tags.
 type rotationEngine interface {
 	Update(sel *model.Selection, geo map[string]*model.GeoRecord, liveTags []string)
-	Reconcile(liveTags []string)
 	ReapplyPins(ctx context.Context) error
 	PinsApplied() bool
+}
+
+type rotationLiveConfigState string
+
+const (
+	rotationLiveConfigUnknown    rotationLiveConfigState = "unknown"
+	rotationLiveConfigVerified   rotationLiveConfigState = "verified"
+	rotationLiveConfigAbsent     rotationLiveConfigState = "absent"
+	rotationLiveConfigStale      rotationLiveConfigState = "stale"
+	rotationLiveConfigUnpersist  rotationLiveConfigState = "unpersisted"
+	rotationLiveConfigErrorState rotationLiveConfigState = "error"
+)
+
+// rotationLiveConfig is the supervisor's verified live-config bookkeeping.
+type rotationLiveConfig struct {
+	State     rotationLiveConfigState
+	Reason    string
+	Digest    string
+	Source    string
+	WrittenAt time.Time
+	Nodes     int
+	Selection *model.Selection
 }
 
 // rotationState is the installed rotation sink. The supervisor installs exactly
 // one for its lifetime and uninstalls it on Stop; tests install fakes.
 type rotationState struct {
+	mu     sync.Mutex
 	engine rotationEngine
-	// live reports the running core's current outbound tags. The engine needs
-	// the pool intersection on every Update (R20), and the select stage has no
-	// core handle of its own.
-	live func(context.Context) ([]string, error)
-	out  io.Writer
+	// live reports the running core's current outbound tags.
+	live   func(context.Context) ([]string, error)
+	paths  paths
+	out    io.Writer
+	status rotationLiveConfig
+	// lastGood keeps the last verified provenance metadata so an error state
+	// can still report the live-config line (R7).
+	lastGood rotationLiveConfig
 }
 
 // rotationSink holds the installed state. Production installs it after the
@@ -64,52 +93,180 @@ func (s *rotationState) logf(format string, args ...any) {
 	outf(s.out, format, args...)
 }
 
-// updateRotationAfterSelection feeds the fresh selection and its geo evidence
-// to the rotation engine. It runs at the select stage tail, AFTER selection.json
-// is written (single-writer discipline: the file is the authority). The geo map
-// is keyed by SelectedNode.Key — the caller performs the node-record →
-// GeoIdentityOf join the engine documents (R7/R9). A failed live-tag read keeps
-// the current ring untouched: emptying the pool on a transient core-API error
-// would rotate every live session for nothing.
-func updateRotationAfterSelection(sel *model.Selection, nodes []*model.Node, geoRecs []*model.GeoRecord) {
+func (s *rotationState) setStatus(next rotationLiveConfig) {
+	s.mu.Lock()
+	old := s.status
+	s.status = next
+	if next.State == rotationLiveConfigVerified {
+		s.lastGood = next
+	}
+	s.mu.Unlock()
+	if old.State != next.State || old.Reason != next.Reason {
+		if next.State == rotationLiveConfigVerified {
+			s.logf("rotation: live-config provenance verified (%s, %d nodes)\n", next.Source, next.Nodes)
+			return
+		}
+		s.logf("rotation: live-config provenance %s — %s; rotation refuses until a verified activation is available\n", next.State, next.Reason)
+	}
+}
+
+func (s *rotationState) snapshot() rotationLiveConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status
+}
+
+func (s *rotationState) liveConfigStatus() rotate.LiveConfigStatus {
+	s.mu.Lock()
+	st := s.status
+	good := s.lastGood
+	s.mu.Unlock()
+	out := rotate.LiveConfigStatus{State: string(st.State), Reason: st.Reason}
+	switch st.State {
+	case rotationLiveConfigVerified:
+		out.Source = st.Source
+		out.WrittenAt = st.WrittenAt.UTC().Format(time.RFC3339)
+		out.Nodes = st.Nodes
+	case rotationLiveConfigErrorState:
+		if good.State == rotationLiveConfigVerified {
+			out.Source = good.Source
+			out.WrittenAt = good.WrittenAt.UTC().Format(time.RFC3339)
+			out.Nodes = good.Nodes
+		}
+	}
+	return out
+}
+
+func geoByNodeKey(nodes []*model.Node, geoRecs []*model.GeoRecord) map[string]*model.GeoRecord {
+	byIdentity := make(map[string]*model.GeoRecord, len(geoRecs))
+	for _, rec := range geoRecs {
+		if rec != nil {
+			byIdentity[model.GeoIdentity(rec)] = rec
+		}
+	}
+	byKey := make(map[string]*model.GeoRecord, len(nodes))
+	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		if rec := byIdentity[model.GeoIdentityOf(node.Scheme, node.Host, node.Port)]; rec != nil {
+			byKey[node.Key] = rec
+		}
+	}
+	return byKey
+}
+
+func (s *rotationState) feedVerified(sel *model.Selection, geoByKey map[string]*model.GeoRecord, liveTags []string, meta rotationLiveConfig) {
+	if s == nil || s.engine == nil || sel == nil {
+		return
+	}
+	s.engine.Update(sel, geoByKey, liveTags)
+	meta.State = rotationLiveConfigVerified
+	meta.Selection = sel
+	s.setStatus(meta)
+}
+
+func (s *rotationState) markUnverified(state rotationLiveConfigState, reason string) {
+	if s == nil {
+		return
+	}
+	s.setStatus(rotationLiveConfig{State: state, Reason: reason})
+}
+
+func (s *rotationState) feedFromProvenance(ctx context.Context) rotationLiveConfig {
+	if s == nil {
+		return rotationLiveConfig{State: rotationLiveConfigAbsent, Reason: "rotation sink is not installed"}
+	}
+	livePath := ownLivePath(s.paths)
+	if stream.CoreUnpersisted(livePath) {
+		st := rotationLiveConfig{State: rotationLiveConfigUnpersist, Reason: "streaming changed the running core; live.json is not authoritative"}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	prov, err := store.ReadLiveProvenance(ownLiveProvenancePath(s.paths))
+	if err != nil {
+		st := rotationLiveConfig{State: rotationLiveConfigErrorState, Reason: fmt.Sprintf("read live provenance: %v", err)}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	if prov == nil {
+		st := rotationLiveConfig{State: rotationLiveConfigAbsent, Reason: "live provenance is missing"}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	raw, err := os.ReadFile(livePath)
+	if err != nil {
+		st := rotationLiveConfig{State: rotationLiveConfigStale, Reason: fmt.Sprintf("read live config: %v", err)}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	digest := store.LiveProvenanceDigest(raw)
+	if prov.LiveSHA256 == "" || prov.LiveSHA256 != digest {
+		st := rotationLiveConfig{State: rotationLiveConfigStale, Reason: "live provenance digest does not match live.json"}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	nodes, err := store.ReadNodes(s.paths.nodes)
+	if err != nil {
+		st := rotationLiveConfig{State: rotationLiveConfigErrorState, Reason: fmt.Sprintf("read nodes: %v", err)}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	geoRecs, err := store.ReadGeo(s.paths.geoBase)
+	if err != nil {
+		st := rotationLiveConfig{State: rotationLiveConfigErrorState, Reason: fmt.Sprintf("read geo: %v", err)}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	liveTags, err := s.live(ctx)
+	if err != nil {
+		st := rotationLiveConfig{State: rotationLiveConfigErrorState, Reason: fmt.Sprintf("list live outbounds: %v", err)}
+		s.markUnverified(st.State, st.Reason)
+		return st
+	}
+	meta := rotationLiveConfig{
+		Digest:    digest,
+		Source:    prov.Source,
+		WrittenAt: prov.WrittenAt,
+		Nodes:     len(prov.Selection.Nodes),
+	}
+	s.feedVerified(&prov.Selection, geoByNodeKey(nodes, geoRecs), liveTags, meta)
+	return s.snapshot()
+}
+
+// reconcileRotationAfterApply is the streaming coordinator's durable OnApply
+// hook. It feeds only verified provenance-aligned selections (F5 R4/R8).
+func reconcileRotationAfterApply(sel *model.Selection, geoByKey map[string]*model.GeoRecord, applied map[string]bool, liveSHA256 string) {
 	state := currentRotationState()
 	if state == nil || sel == nil {
 		return
 	}
-	byIdentity := make(map[string]*model.GeoRecord, len(geoRecs))
-	for _, rec := range geoRecs {
-		byIdentity[model.GeoIdentity(rec)] = rec
-	}
-	geoByKey := make(map[string]*model.GeoRecord, len(nodes))
-	for _, node := range nodes {
-		if rec := byIdentity[model.GeoIdentityOf(node.Scheme, node.Host, node.Port)]; rec != nil {
-			geoByKey[node.Key] = rec
-		}
-	}
-	live, err := state.live(context.Background())
-	if err != nil {
-		state.logf("rotation: live outbounds unavailable: %v (the ring keeps its previous pool)\n", err)
+	if stream.CoreUnpersisted(ownLivePath(state.paths)) {
+		state.markUnverified(rotationLiveConfigUnpersist, "streaming changed the running core; live.json is not authoritative")
 		return
 	}
-	state.engine.Update(sel, geoByKey, live)
-}
-
-// reconcileRotationAfterApply is the streaming coordinator's OnApply hook: the
-// applied pool tag set becomes the engine's new ring via Reconcile. The tag
-// set is sorted so the logs are deterministic.
-func reconcileRotationAfterApply(applied map[string]bool) {
-	state := currentRotationState()
-	if state == nil {
+	raw, err := os.ReadFile(ownLivePath(state.paths))
+	if err != nil {
+		state.markUnverified(rotationLiveConfigErrorState, fmt.Sprintf("read live config: %v", err))
+		return
+	}
+	digest := store.LiveProvenanceDigest(raw)
+	if liveSHA256 == "" || liveSHA256 != digest {
+		state.markUnverified(rotationLiveConfigStale, "streamed live digest does not match live.json")
 		return
 	}
 	tags := make([]string, 0, len(applied))
-	for tag, live := range applied {
-		if live {
+	for tag, ok := range applied {
+		if ok {
 			tags = append(tags, tag)
 		}
 	}
-	sort.Strings(tags)
-	state.engine.Reconcile(tags)
+	state.feedVerified(sel, geoByKey, tags, rotationLiveConfig{
+		Digest:    digest,
+		Source:    model.LiveProvenanceSourceStreaming,
+		WrittenAt: time.Now().UTC(),
+		Nodes:     len(sel.Nodes),
+	})
 }
 
 // reapplyRotationPins re-execs pins for the installed rotation engine.

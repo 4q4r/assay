@@ -65,6 +65,9 @@ type ControlServer struct {
 	listenMu sync.Mutex
 	listener net.Listener
 	owned    bool
+
+	liveConfigMu sync.RWMutex
+	liveConfig   func() LiveConfigStatus
 }
 
 // NewControlServer loads or creates the control token.
@@ -90,6 +93,13 @@ func NewControlServer(server *Server, dataDir, listen string, _ []string, logs i
 
 // SocketPath reports the control socket path.
 func (c *ControlServer) SocketPath() string { return c.socket }
+
+// SetLiveConfigProvider installs the additive live-config status provider.
+func (c *ControlServer) SetLiveConfigProvider(fn func() LiveConfigStatus) {
+	c.liveConfigMu.Lock()
+	c.liveConfig = fn
+	c.liveConfigMu.Unlock()
+}
 
 // Start binds the socket and serves until ctx is cancelled or Close is called.
 func (c *ControlServer) Start(ctx context.Context) error {
@@ -238,14 +248,24 @@ func readControlBody(conn io.Reader) ([]byte, error) {
 	}
 }
 
+// LiveConfigStatus is the additive live-config provenance view (F5 R7).
+type LiveConfigStatus struct {
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	Source    string `json:"source,omitempty"`
+	WrittenAt string `json:"written_at,omitempty"`
+	Nodes     int    `json:"nodes,omitempty"`
+}
+
 type controlStatus struct {
-	Readiness string               `json:"readiness"`
-	Listener  string               `json:"listener"`
-	Mode      Mode                 `json:"mode"`
-	StartedAt time.Time            `json:"started_at"`
-	Slots     []LiveSlot           `json:"slots"`
-	Clients   []ClientStatus       `json:"clients"`
-	Counters  controlCounterStatus `json:"counters"`
+	Readiness  string               `json:"readiness"`
+	Listener   string               `json:"listener"`
+	Mode       Mode                 `json:"mode"`
+	StartedAt  time.Time            `json:"started_at"`
+	Slots      []LiveSlot           `json:"slots"`
+	Clients    []ClientStatus       `json:"clients"`
+	Counters   controlCounterStatus `json:"counters"`
+	LiveConfig *LiveConfigStatus    `json:"live_config,omitempty"`
 }
 
 type controlCounterStatus struct {
@@ -280,6 +300,13 @@ func (c *ControlServer) status() controlStatus {
 	}
 	if status.Clients == nil {
 		status.Clients = []ClientStatus{}
+	}
+	c.liveConfigMu.RLock()
+	liveFn := c.liveConfig
+	c.liveConfigMu.RUnlock()
+	if liveFn != nil {
+		live := liveFn()
+		status.LiveConfig = &live
 	}
 	return status
 }

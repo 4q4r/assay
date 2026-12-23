@@ -280,19 +280,26 @@ func classifyStep(out io.Writer, diff hotapply.Diff, cand map[string]any, dryRun
 func persistAppliedRender(
 	cmd *cobra.Command, cfg *config.Config, p paths, out io.Writer, added, removed []string,
 ) {
-	if _, err := activate.Run(activate.Input{
-		RenderedPath: ownCandidatePath(p),
-		TargetPath:   ownLivePath(p),
-		XrayBin:      coreXrayBin(cfg),
-		AssetDir:     coreAssetDir(cfg, p),
-		BackupDir:    p.backupDir,
-		Backup:       true,
-		BackupBase:   "config.json",
-		TestTimeout:  activateTestTimeout(cfg),
-		BackupKeep:   cfg.Activate.BackupKeep,
-	}); err != nil {
+	res, err := activate.Run(activate.Input{
+		RenderedPath:           ownCandidatePath(p),
+		TargetPath:             ownLivePath(p),
+		XrayBin:                coreXrayBin(cfg),
+		AssetDir:               coreAssetDir(cfg, p),
+		BackupDir:              p.backupDir,
+		Backup:                 true,
+		BackupBase:             ownConfigBackupBase,
+		TestTimeout:            activateTestTimeout(cfg),
+		BackupKeep:             cfg.Activate.BackupKeep,
+		ProvenanceRenderedPath: ownCandidateProvenancePath(p),
+		ProvenanceTargetPath:   ownLiveProvenancePath(p),
+		ProvenanceBackupBase:   ownProvenanceBackupBase,
+	})
+	if err != nil {
 		outf(out, "WARNING: hot-apply succeeded but persisting live.json failed: %v "+
 			"(the next wave re-render converges the disk)\n", err)
+	} else if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
+		outf(out, "WARNING: hot-apply succeeded but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
+			ownLiveProvenancePath(p))
 	}
 	outf(out, "%s\n", ui.Chip("apply:", fmt.Sprintf(
 		"hot-applied routing: +%d/-%d ruleTag(s) (no core restart); live.json converged",

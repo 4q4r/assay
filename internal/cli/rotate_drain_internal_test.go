@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"assay/internal/config"
 	"assay/internal/model"
 	"assay/internal/rotate"
+	"assay/internal/store"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -114,6 +117,11 @@ func connectRotationProxy(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
 func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPort int) (*rotationSupervisor, *syncWriter) {
 	t.Helper()
 	cfg := rotateTestConfig(t)
+	seedVerifiedRotationFixture(t, cfg, []model.SelectedNode{{
+		Tag: "pool-de-01", Key: "key-de-01", Country: "de", RTTMs: 20,
+	}}, map[string]*model.GeoRecord{
+		"key-de-01": {Scheme: "vless", Host: "de.example", Port: 443, Alive: true},
+	}, []string{"pool-de-01"})
 	out := &syncWriter{}
 	sup, err := newRotationSupervisor(cfg, rotationSupervisorDeps{
 		core: &fakeRotationCore{tags: []string{"pool-de-01"}},
@@ -132,16 +140,41 @@ func startRotationTestSupervisor(t *testing.T, gate rotationCoreGate, internalPo
 			return origDial(ctx, network, address)
 		})
 	}
-	sup.engine.Update(
-		&model.Selection{Nodes: []model.SelectedNode{{
-			Tag: "pool-de-01", Key: "key-de-01", Country: "de", RTTMs: 20,
-		}}},
-		map[string]*model.GeoRecord{
-			"key-de-01": {Scheme: "vless", Host: "de.example", Port: 443, Alive: true},
-		},
-		[]string{"pool-de-01"},
-	)
 	return sup, out
+}
+
+func seedVerifiedRotationFixture(t *testing.T, cfg *config.Config, nodes []model.SelectedNode, geoByKey map[string]*model.GeoRecord, liveTags []string) {
+	t.Helper()
+	p := newPaths(cfg)
+	livePath := ownLivePath(p)
+	require.NoError(t, os.MkdirAll(filepath.Dir(livePath), 0o750))
+	liveRaw := []byte(`{"outbounds":[],"routing":{"rules":[]}}`)
+	require.NoError(t, os.WriteFile(livePath, liveRaw, 0o600))
+	sel := model.Selection{Nodes: nodes}
+	require.NoError(t, store.WriteLiveProvenance(ownLiveProvenancePath(p), &model.LiveProvenance{
+		Schema:     model.LiveProvenanceSchema,
+		LiveSHA256: store.LiveProvenanceDigest(liveRaw),
+		Source:     model.LiveProvenanceSourceActivation,
+		WrittenAt:  time.Now().UTC(),
+		Selection:  sel,
+	}))
+	storeNodes := make([]*model.Node, 0, len(nodes))
+	geoRecs := make([]*model.GeoRecord, 0, len(nodes))
+	for _, n := range nodes {
+		storeNodes = append(storeNodes, &model.Node{Scheme: "vless", Host: n.Key + ".example", Port: 443, Key: n.Key})
+		if rec := geoByKey[n.Key]; rec != nil {
+			r := *rec
+			if r.Scheme == "" {
+				r.Scheme = "vless"
+				r.Host = n.Key + ".example"
+				r.Port = 443
+			}
+			geoRecs = append(geoRecs, &r)
+		}
+	}
+	require.NoError(t, store.WriteNodes(p.nodes, storeNodes))
+	require.NoError(t, store.WriteGeo(p.geoBase, geoRecs))
+	_ = liveTags
 }
 
 // waitRotationReady waits until the supervisor's readiness poller publishes a

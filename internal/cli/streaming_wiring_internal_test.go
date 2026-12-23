@@ -97,6 +97,19 @@ func streamingWiringFixture(t *testing.T) (*config.Config, paths, *model.Node) {
 	node := model.NewNode("plug-a", "vless", "uuid-stream", "127.0.0.1", band[0],
 		map[string]string{"security": "tls", "type": "tcp"})
 	require.NoError(t, store.WriteNodes(p.filtered, []*model.Node{node}))
+	// F5 R1/R8: streaming requires verified live-config provenance.
+	livePath := ownLivePath(p)
+	require.NoError(t, os.MkdirAll(filepath.Dir(livePath), 0o750))
+	liveRaw := []byte(`{"observatory":{"probeInterval":"60s"},"api":{"services":["HandlerService"]},"outbounds":[],"routing":{"rules":[]}}`)
+	require.NoError(t, os.WriteFile(livePath, liveRaw, 0o600))
+	sel := &model.Selection{Nodes: []model.SelectedNode{{Key: node.Key, Tag: "pool-de-01", Country: "de", City: "Berlin"}}}
+	require.NoError(t, store.WriteLiveProvenance(ownLiveProvenancePath(p), &model.LiveProvenance{
+		Schema:     model.LiveProvenanceSchema,
+		LiveSHA256: store.LiveProvenanceDigest(liveRaw),
+		Source:     model.LiveProvenanceSourceActivation,
+		WrittenAt:  time.Now().UTC(),
+		Selection:  *sel,
+	}))
 	t.Cleanup(func() { _ = checker.SetPortBand(18500, 18999) })
 	return cfg, p, node
 }
@@ -198,16 +211,20 @@ func TestStreamingWiring(t *testing.T) {
 		"the fresh wave-state read is shared with flushClassifier (increment = 1)")
 
 	// Behavioural call-site pin (no source-text scan): the production
-	// stream.Config carries the rotation apply hook, and invoking the captured
-	// callback reconciles the engine ring exactly like the applier goroutine
-	// will after a successful apply.
+	// stream.Config carries the verified-provenance rotation apply hook (F5 S4).
 	require.NotNil(t, gotCfg.OnApply, "stream.Config must wire the rotation apply hook")
+	require.NotNil(t, gotCfg.Prior)
 	engine := &fakeRotationEngine{}
-	installFakeRotation(t, engine)
-	gotCfg.OnApply(map[string]bool{"pool-us-02": true, "pool-de-01": true})
-	_, reconciles := engine.recorded()
-	assert.Equal(t, [][]string{{"pool-de-01", "pool-us-02"}}, reconciles,
-		"the applied tag set becomes the engine ring")
+	pathsCfg := newPaths(cfg)
+	state := &rotationState{engine: engine, paths: pathsCfg, live: func(context.Context) ([]string, error) { return []string{"pool-de-01"}, nil }, out: nil}
+	installRotationState(state)
+	t.Cleanup(uninstallRotationState)
+	liveRaw, readErr := os.ReadFile(ownLivePath(p))
+	require.NoError(t, readErr)
+	_ = state
+	gotCfg.OnApply(&model.Selection{Nodes: []model.SelectedNode{{Key: node.Key, Tag: "pool-de-01"}}}, map[string]*model.GeoRecord{node.Key: {Country: "de", City: "Berlin"}}, map[string]bool{"pool-de-01": true}, store.LiveProvenanceDigest(liveRaw))
+	updates := engine.recorded()
+	require.Len(t, updates, 1)
 
 	// The settle seam is wired to the session and fires from the probe stage.
 	assert.True(t, settleSeen, "opts.Settle must be the session's OnSettle")
