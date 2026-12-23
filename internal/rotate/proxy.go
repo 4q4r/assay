@@ -103,6 +103,8 @@ func NewServer(engine *Engine, opts ServerOptions) *Server {
 	}
 }
 
+// logf writes one formatted event to the journal. The caller's format ends
+// with the newline that terminates the event line: logf adds none.
 func (s *Server) logf(format string, args ...any) {
 	if s.logOut == nil {
 		return
@@ -184,7 +186,7 @@ func (s *Server) refusePerIPWithoutIdentity(conn net.Conn) bool {
 	if _, ok := s.clientKey(conn); ok {
 		return false
 	}
-	s.logf("event=rotation_client_unknown stage=session_start")
+	s.logf("event=rotation_client_unknown stage=session_start\n")
 	return true
 }
 
@@ -215,7 +217,7 @@ func (s *Server) countAuthFailure(proto string) {
 	if s.engine != nil {
 		s.engine.counters.AuthFailures.Add(1)
 	}
-	s.logf("event=rotation_auth_failed proto=%s", proto)
+	s.logf("event=rotation_auth_failed proto=%s\n", proto)
 }
 
 // proxyAuthOK evaluates a presented Proxy-Authorization field against the
@@ -381,7 +383,7 @@ func (s *Server) serveSession(
 	firstByte, peekErr := clientBR.Peek(1)
 	if peekErr != nil {
 		if !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) && !isTimeoutError(peekErr) {
-			s.logf("event=rotation_session_dropped stage=first_byte err=%v", peekErr)
+			s.logf("event=rotation_session_dropped stage=first_byte err=%v\n", peekErr)
 		}
 		return
 	}
@@ -393,7 +395,7 @@ func (s *Server) serveSession(
 		// Neither SOCKS5 nor an HTTP method byte: close without writing
 		// anything (design §4.1). An HTTP status line would be noise to a
 		// TLS or binary client.
-		s.logf("event=rotation_non_http_probe first_byte=0x%02x", firstByte[0])
+		s.logf("event=rotation_non_http_probe first_byte=0x%02x\n", firstByte[0])
 		return
 	}
 
