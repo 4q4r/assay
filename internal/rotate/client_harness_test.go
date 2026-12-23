@@ -82,7 +82,7 @@ func newClientHarnessOn(
 // newClientHarnessEngine builds the harness around a caller-built engine:
 // the UDP activity tests need their own client_idle and clock, which
 // testEngineMode cannot express. A nil udpExit selects the default exit
-// double (authenticated, echoing).
+// double (authenticated, echoing). The server logs to a buffer of its own.
 func newClientHarnessEngine(
 	t *testing.T,
 	engine *Engine,
@@ -92,10 +92,29 @@ func newClientHarnessEngine(
 	udpExit *socksExit,
 ) *clientHarness {
 	t.Helper()
+	return newClientHarnessEngineWithLogs(t, engine, core, httpDial, listenIP, udpExit, nil)
+}
+
+// newClientHarnessEngineWithLogs is newClientHarnessEngine with the server's
+// log buffer chosen by the caller: the journal tests hand in the engine's
+// own buffer, so the lines of both land in one journal. A nil logs gets a
+// fresh buffer.
+func newClientHarnessEngineWithLogs(
+	t *testing.T,
+	engine *Engine,
+	core *fakeCore,
+	httpDial dialFunc,
+	listenIP string,
+	udpExit *socksExit,
+	logs *safeLog,
+) *clientHarness {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("client source addresses need Linux loopback semantics")
 	}
-	logs := &safeLog{}
+	if logs == nil {
+		logs = &safeLog{}
+	}
 	if udpExit == nil {
 		udpExit = newSOCKSExit(t, socksExitOptions{requireAuth: true, echo: true})
 	}

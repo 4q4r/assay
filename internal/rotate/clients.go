@@ -467,7 +467,7 @@ func (h *ClientHit) recordFailure(idx int) {
 // its node joins the owner's used list, and every other borrowed slot is
 // pinned back synchronously. The move is refused when the delivered slot was
 // taken by another client record meanwhile (final review A F-1): two records
-// must never own one slot.
+// must never own one slot. A completed move is one journal line.
 func (h *ClientHit) promote(delivered int) {
 	e := h.engine
 	o := h.ownerPtr.Load()
@@ -503,8 +503,9 @@ func (h *ClientHit) promote(delivered int) {
 		return
 	}
 	oldIdx := o.slot
+	var oldNode slotNode
 	if newIdx != oldIdx {
-		oldNode := e.slots[oldIdx].node
+		oldNode = e.slots[oldIdx].node
 		o.slot = newIdx
 		o.addUsedKey(oldNode.key)
 		o.removeUsedKey(newKey)
@@ -515,6 +516,11 @@ func (h *ClientHit) promote(delivered int) {
 		// variant applies the marker under the move lock without retaking
 		// it.
 		e.markDeliveredLocked(oldIdx)
+		// One journal line per exit change: which owner left which exit for
+		// which, and on which attempt of the hit. The line names no slot
+		// account and no password.
+		e.logf("event=rotation_failover client=%s from_slot=%d from_node=%s to_slot=%d to_node=%s attempts=%d\n",
+			ownerLabel(e.mode, h.key), oldIdx, oldNode.tag, newIdx, h.records[delivered].slot.Tag, delivered+1)
 	}
 	h.restoreBorrowed(newIdx)
 }
@@ -605,6 +611,7 @@ type RotateOutcome struct {
 	City      string
 	Shared    bool // the pool is exhausted: another owner uses the node
 	Rotations uint64
+	Slot      int // index of the slot that now holds the exit
 }
 
 // RotateClient rotates the client's exit (design §4.3). A nil pool selector
@@ -664,7 +671,7 @@ func (e *Engine) RotateClient(ctx context.Context, key ClientKey, sel *pool.Sele
 	rotations := o.rotations
 	node := e.slots[idx].node
 	e.mu.Unlock()
-	return newOutcome(e.mode, key, shared, rotations, node), nil
+	return newOutcome(e.mode, key, shared, rotations, idx, node), nil
 }
 
 // rotateFirstExitLocked serves a rotate request from a requester without an
@@ -688,22 +695,33 @@ func (e *Engine) rotateFirstExitLocked(
 	rotations := o.rotations
 	node := e.slots[idx].node
 	e.mu.Unlock()
-	return newOutcome(e.mode, key, false, rotations, node), nil
+	return newOutcome(e.mode, key, false, rotations, idx, node), nil
 }
 
 // newOutcome builds the rotate reply from the owner's post-move state.
-func newOutcome(mode Mode, key ClientKey, shared bool, rotations uint64, node slotNode) RotateOutcome {
+func newOutcome(mode Mode, key ClientKey, shared bool, rotations uint64, slot int, node slotNode) RotateOutcome {
 	out := RotateOutcome{
 		Shared:    shared,
 		Node:      node.tag,
 		Country:   node.country,
 		City:      node.city,
 		Rotations: rotations,
+		Slot:      slot,
 	}
 	if mode != ModeCommon {
 		out.Client = key
 	}
 	return out
+}
+
+// ownerLabel names the owner of an exit in a journal line: the client's
+// address, or "shared" for the one exit of common mode — the owner label of
+// the status output.
+func ownerLabel(mode Mode, key ClientKey) string {
+	if mode == ModeCommon {
+		return "shared"
+	}
+	return string(key)
 }
 
 // resolveRotateOwnerLocked resolves or creates the requester's record, sets
