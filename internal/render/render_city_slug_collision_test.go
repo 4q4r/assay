@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"assay/internal/model"
+	"assay/internal/render"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,4 +94,56 @@ func TestCityBalancerMergesSlugEquivalentSpellings(t *testing.T) {
 	// The invariant the core enforces: one tag, one balancer — on every tier.
 	assert.Empty(t, duplicateBalancerTags(t, m),
 		"rendered balancer tags must be unique (xray app/router: duplicate balancer tag)")
+}
+
+// TestRouteTargetedCityServiceTierWidensUnderMergedCityTag pins the second
+// site of the slug collision: the bucket-wide display spelling that names a
+// WIDENED city service tier. A city service tier is widened when none of the
+// city's nodes qualifies for the service (here: every node is CHECKED
+// blocked for Netflix), so its tag cannot come from a qualifying subset and
+// must be built from the merged bucket itself. "St Louis" and "St. Louis"
+// share the tag pool_us_st_louis_netflix: an owner pool_route into it must
+// resolve to a balancer that carries the merged city (widened to the parent
+// country's live set) instead of silently degrading the route to block.
+func TestRouteTargetedCityServiceTierWidensUnderMergedCityTag(t *testing.T) {
+	var nodes []*model.Node
+	var sel []model.SelectedNode
+	byHost := map[string]model.GeoRecord{}
+	add := func(tag, city, host string) {
+		n, sn, gr := mkNE(t, tag, "us", city, host, true, -1,
+			model.MediaUnlockStatus{Netflix: model.UnlockBlocked})
+		nodes = append(nodes, n)
+		sel = append(sel, sn)
+		byHost[host] = gr
+	}
+	add("pool-us-01", "St Louis", "us1.example.com")
+	add("pool-us-02", "St Louis", "us2.example.com")
+	add("pool-us-03", "St. Louis", "us3.example.com")
+	add("pool-us-04", "St. Louis", "us4.example.com")
+
+	routes := []render.PoolRoute{
+		{Balancer: "pool_us_st_louis_netflix", Domains: []string{"domain:example.com"}},
+	}
+	warnings, _, m := renderGeo(t, nodes, &model.Selection{Nodes: sel},
+		neverEmptyGeo(nodes, byHost), routes)
+
+	// Fixture: the two spellings are ONE city in this render.
+	all := []any{"pool-us-01", "pool-us-02", "pool-us-03", "pool-us-04"}
+	city := balancerByTag(t, m, "pool_us_st_louis")
+	require.NotNil(t, city, "the slug-merged city forms its base city balancer")
+	assert.Equal(t, all, city["selector"], "the base city balancer spans both spellings")
+
+	// The owner's route target must resolve: the tier is emitted under the
+	// merged city's tag, widened to the parent country's live set (which is
+	// exactly the merged city here), and chains to its parent country.
+	tier := balancerByTag(t, m, "pool_us_st_louis_netflix")
+	require.NotNil(t, tier,
+		"route-targeted city service tier with an empty strict subset must widen under its own tag")
+	assert.Equal(t, all, tier["selector"], "the widened tier carries the merged city")
+	assert.Equal(t, "pool_us", tier["fallbackTag"], "the widened tier chains to its parent country")
+	assert.Contains(t, warnings,
+		"balancer pool_us_st_louis_netflix empty in selection — widened to pool_us live set (4 nodes)")
+	assert.NotContains(t, warnings,
+		`pool route balancer "pool_us_st_louis_netflix" not rendered -> block`,
+		"the route target resolves — it must not silently degrade to block")
 }
