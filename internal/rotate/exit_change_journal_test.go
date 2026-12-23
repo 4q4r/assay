@@ -363,21 +363,18 @@ func TestRotateFirstExitWritesNoAssignedLine(t *testing.T) {
 		"event=rotation_rotate mode=per-ip outcome=rotated client=127.0.0.3 slot=1 node=e")
 }
 
-// TestRestoredSlotWritesTheRestoreLine pins the journal line of the restore
-// after a failover: a slot the hit re-pinned for a candidate that did not
-// become the exit is pinned back to the node it held before.
-func TestRestoredSlotWritesTheRestoreLine(t *testing.T) {
-	logs := &safeLog{}
-	core := &fakeCore{}
-	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
-	e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+// borrowTwoCandidates runs X's hit on slot 3 (d): the candidates e and f
+// re-pin the free slots 0 and 2, f delivers, and slot 0 is pinned back to a.
+// The caller built the engine with four slots over a..f and takes the journal
+// baseline before the call.
+func borrowTwoCandidates(t *testing.T, e *Engine) {
+	t.Helper()
 	start(t, e, "X")                                         // slot 0 (a)
 	start(t, e, "Y")                                         // slot 1 (b)
 	_, err := e.RotateClient(context.Background(), "X", nil) // a -> c
 	require.NoError(t, err)
 	_, err = e.RotateClient(context.Background(), "X", nil) // c -> d (slot 3)
 	require.NoError(t, err)
-	baseline := logs.String()
 
 	h := e.StartClientHit(context.Background(), "X")
 	s0, err := h.NextSlot()
@@ -393,8 +390,43 @@ func TestRestoredSlotWritesTheRestoreLine(t *testing.T) {
 	require.Equal(t, 2, s2.Index)
 	h.Report(s2, AttemptDelivered) // f delivers: X moves to slot 2, slot 0 is pinned back to a
 	h.End()
+}
+
+// TestRestoredSlotWritesTheRestoreLine pins the journal line of the restore
+// after a failover: a slot the hit re-pinned for a candidate that did not
+// become the exit is pinned back to the node it held before.
+func TestRestoredSlotWritesTheRestoreLine(t *testing.T) {
+	logs := &safeLog{}
+	core := &fakeCore{}
+	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
+	e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+	baseline := logs.String()
+
+	borrowTwoCandidates(t, e)
 
 	requireEventLines(t, journalAfter(t, logs, baseline),
 		"event=rotation_failover client=X from_slot=3 from_node=d to_slot=2 to_node=f attempts=3",
 		"event=rotation_repinned slot=0 node=a reason=restore")
+}
+
+// TestRestoredSlotWhosePinTheCoreRefusedWritesNoRestoreLine pins the other
+// outcome of a restore: when the core refuses the pin back, the journal keeps
+// the pin-failure line, and no re-pin line claims a pin that did not happen.
+func TestRestoredSlotWhosePinTheCoreRefusedWritesNoRestoreLine(t *testing.T) {
+	logs := &safeLog{}
+	core := &fakeCore{}
+	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
+	e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+	// Only the pin back (rot_0->a) is refused: the two borrows succeed.
+	core.mu.Lock()
+	core.fail = map[string]error{"rot_0->a": errors.New("core down")}
+	core.mu.Unlock()
+	baseline := logs.String()
+
+	borrowTwoCandidates(t, e)
+
+	requireEventLines(t, journalAfter(t, logs, baseline),
+		"event=rotation_failover client=X from_slot=3 from_node=d to_slot=2 to_node=f attempts=3",
+		"event=rotation_pin_sync_failed slot=0 tag=a err=core down")
+	assert.False(t, e.LiveSlots()[0].Pinned, "the slot holds no pin until the worker converges it")
 }
