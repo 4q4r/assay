@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -641,13 +642,22 @@ func TestHitsFailedCountsAConnectWhoseTunnelNeverOpened(t *testing.T) {
 // the exit closes before the client has written anything into the tunnel,
 // the client writes afterwards, and no candidate exists. The relay has two
 // branches for a dead exit — the client has not written yet, or it has —
-// and both owe one failed hit; which one runs is the scheduler's choice at
-// the moment the exit's end is seen, so the test asserts what both owe.
+// and both owe one failed hit. The exit closes only once the proxy has
+// answered the client, and the client writes only once the exit is closed,
+// after a short pause, so the first branch is the one the relay reaches in
+// practice; but nothing signals that the relay has seen the exit's end, so
+// the test asserts what both branches owe.
 func TestHitsFailedCountsAConnectWhoseExitDiedBeforeTheClientSentAnything(t *testing.T) {
+	closeWriteSide := make(chan struct{})
 	writeSideClosed := make(chan struct{})
+	closeWrite := sync.OnceFunc(func() { close(closeWriteSide) })
+	t.Cleanup(closeWrite) // the exit's goroutine must not outlive a failed test
 	up := &fakeUpstream{tcp: true, tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
-		// The exit answers the CONNECT and closes its write side at once.
+		// The exit answers the CONNECT and stays open until the test lets it
+		// close its write side.
+		<-closeWriteSide
 		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			close(writeSideClosed)
 			return
 		}
 		close(writeSideClosed)
@@ -661,11 +671,16 @@ func TestHitsFailedCountsAConnectWhoseExitDiedBeforeTheClientSentAnything(t *tes
 	require.NoError(t, err)
 	_, status := readResponseHeadOnly(t, br)
 	require.Equal(t, 200, status)
+	closeWrite()
 	select {
 	case <-writeSideClosed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the exit never closed its write side")
 	}
+	// Nothing signals that the relay has seen the exit's end, and a relay
+	// that has not seen it yet takes its other branch; a short pause lets
+	// it, so the test reaches the first branch in every run.
+	time.Sleep(20 * time.Millisecond)
 	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: early.example\r\n\r\n")
 	require.NoError(t, err)
 	_, _ = io.ReadAll(br)
