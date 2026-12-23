@@ -636,6 +636,46 @@ func TestHitsFailedCountsAConnectWhoseTunnelNeverOpened(t *testing.T) {
 	assert.EqualValues(t, 1, c.HitsFailed, "a hit that received a slot and then failed is one failed hit")
 }
 
+// TestHitsFailedCountsAConnectWhoseExitDiedBeforeTheClientSentAnything pins
+// the tunnel relay's count for a hit the other CONNECT tests cannot produce:
+// the exit closes before the client has written anything into the tunnel,
+// the client writes afterwards, and no candidate exists. The relay has two
+// branches for a dead exit — the client has not written yet, or it has —
+// and both owe one failed hit; which one runs is the scheduler's choice at
+// the moment the exit's end is seen, so the test asserts what both owe.
+func TestHitsFailedCountsAConnectWhoseExitDiedBeforeTheClientSentAnything(t *testing.T) {
+	writeSideClosed := make(chan struct{})
+	up := &fakeUpstream{tcp: true, tunnel: func(_ int, conn net.Conn, br *bufio.Reader, _ string) {
+		// The exit answers the CONNECT and closes its write side at once.
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			return
+		}
+		close(writeSideClosed)
+		_, _ = io.Copy(io.Discard, br) // until the proxy closes its end
+	}}
+	h := newClientHarnessOn(t, ModePerIP, 2, 1, up.dial, "127.0.0.1") // one node: no candidate
+
+	conn, br := h.dial(t, 2)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(conn, "CONNECT early.example:443 HTTP/1.1\r\nHost: early.example:443\r\n\r\n")
+	require.NoError(t, err)
+	_, status := readResponseHeadOnly(t, br)
+	require.Equal(t, 200, status)
+	select {
+	case <-writeSideClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the exit never closed its write side")
+	}
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: early.example\r\n\r\n")
+	require.NoError(t, err)
+	_, _ = io.ReadAll(br)
+
+	c := h.engine.Counters()
+	assert.EqualValues(t, 1, c.Hits)
+	assert.EqualValues(t, 1, c.Retries, "the exit's death is reported once the client has written")
+	assert.EqualValues(t, 1, c.HitsFailed, "one failed hit, counted once")
+}
+
 // TestHitsFailedCountsPlainHTTPDeadOnAllAttempts keeps today's value for the
 // plain-HTTP counterpart of the CONNECT case: three dead attempts answer 502
 // and count one failed hit.
