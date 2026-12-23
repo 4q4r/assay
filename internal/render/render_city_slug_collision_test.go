@@ -1,6 +1,7 @@
 package render_test
 
 import (
+	"fmt"
 	"testing"
 
 	"assay/internal/model"
@@ -146,4 +147,39 @@ func TestRouteTargetedCityServiceTierWidensUnderMergedCityTag(t *testing.T) {
 	assert.NotContains(t, warnings,
 		`pool route balancer "pool_us_st_louis_netflix" not rendered -> block`,
 		"the route target resolves — it must not silently degrade to block")
+}
+
+// TestCitylessNodesDoNotFormUnknownCityTier pins the empty-city rule of
+// cityBucketKey: a node with no city keeps the empty bucket key (the country
+// scope), so no city tier is ever formed for it. CitySlug("") is "unknown", so
+// grouping by the slug alone would emit phantom pool_<cc>_unknown city, clean,
+// and service tiers for every country with >= 2 city-less nodes.
+func TestCitylessNodesDoNotFormUnknownCityTier(t *testing.T) {
+	for _, city := range []string{"", "   "} {
+		t.Run(fmt.Sprintf("city=%q", city), func(t *testing.T) {
+			n1, sn1, g1 := mkUnlocked(t, "pool-us-01", "us", city, "us1.example.com", true, 5,
+				model.UnlockYes, model.UnlockYes, "")
+			n2, sn2, g2 := mkUnlocked(t, "pool-us-02", "us", city, "us2.example.com", true, 5,
+				model.UnlockYes, model.UnlockYes, "")
+			nodes := []*model.Node{n1, n2}
+			sel := &model.Selection{Nodes: []model.SelectedNode{sn1, sn2}}
+			m := doRenderGeo(t, nodes, sel, geoEvidence(nodes, map[string]model.GeoRecord{
+				"us1.example.com": g1, "us2.example.com": g2,
+			}))
+
+			require.NotNil(t, balancerByTag(t, m, "pool_us"), "country tier carries the city-less nodes")
+			country := balancerByTag(t, m, "pool_us_chatgpt")
+			require.NotNil(t, country, "country service tier carries the city-less nodes")
+			require.Equal(t, []any{"pool-us-01", "pool-us-02"}, country["selector"])
+
+			for _, tier := range []string{
+				"pool_us_unknown",
+				"pool_us_unknown_clean",
+				"pool_us_unknown_chatgpt",
+				"pool_us_unknown_netflix",
+			} {
+				assert.Nil(t, balancerByTag(t, m, tier), "city-less nodes must not form the city tier %s", tier)
+			}
+		})
+	}
 }

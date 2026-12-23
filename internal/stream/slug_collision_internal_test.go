@@ -61,6 +61,30 @@ func TestReplaceRoutingPayloadHasUniqueBalancerTags(t *testing.T) {
 	lastRules := client.lastRules
 	client.mu.Unlock()
 	require.NotNil(t, lastRules, "the payload's routing section was captured")
+
+	// Positive control: the merged city balancer is present once with both
+	// spellings in its selector (all four nodes). This keeps the duplicate-tag
+	// assertion below from passing vacuously if balancers disappear from the
+	// routing payload.
+	rawBalancers, ok := lastRules["balancers"].([]any)
+	require.True(t, ok, "routing payload carries a balancers list")
+	var stLouis map[string]any
+	stLouisCount := 0
+	for _, item := range rawBalancers {
+		b, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if b["tag"] == "pool_us_st_louis" {
+			stLouis = b
+			stLouisCount++
+		}
+	}
+	require.Equal(t, 1, stLouisCount, "merged city balancer pool_us_st_louis is present exactly once")
+	require.NotNil(t, stLouis, "merged city balancer pool_us_st_louis exists")
+	assert.ElementsMatch(t, []any{"pool-us-01", "pool-us-02", "pool-us-03", "pool-us-04"}, stLouis["selector"],
+		"merged city balancer spans both spellings (all four nodes)")
+
 	assert.Empty(t, duplicateTags(lastRules),
 		"the ReplaceRouting payload repeats a balancer tag — xray app/router rejects the whole replace")
 }
