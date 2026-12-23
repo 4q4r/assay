@@ -103,6 +103,8 @@ func NewServer(engine *Engine, opts ServerOptions) *Server {
 	}
 }
 
+// logf writes one formatted event to the journal. The caller's format ends
+// with the newline that terminates the event line: logf adds none.
 func (s *Server) logf(format string, args ...any) {
 	if s.logOut == nil {
 		return
@@ -184,7 +186,7 @@ func (s *Server) refusePerIPWithoutIdentity(conn net.Conn) bool {
 	if _, ok := s.clientKey(conn); ok {
 		return false
 	}
-	s.logf("event=rotation_client_unknown stage=session_start")
+	s.logf("event=rotation_client_unknown stage=session_start\n")
 	return true
 }
 
@@ -215,7 +217,7 @@ func (s *Server) countAuthFailure(proto string) {
 	if s.engine != nil {
 		s.engine.counters.AuthFailures.Add(1)
 	}
-	s.logf("event=rotation_auth_failed proto=%s", proto)
+	s.logf("event=rotation_auth_failed proto=%s\n", proto)
 }
 
 // proxyAuthOK evaluates a presented Proxy-Authorization field against the
@@ -381,7 +383,7 @@ func (s *Server) serveSession(
 	firstByte, peekErr := clientBR.Peek(1)
 	if peekErr != nil {
 		if !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) && !isTimeoutError(peekErr) {
-			s.logf("event=rotation_session_dropped stage=first_byte err=%v", peekErr)
+			s.logf("event=rotation_session_dropped stage=first_byte err=%v\n", peekErr)
 		}
 		return
 	}
@@ -393,7 +395,7 @@ func (s *Server) serveSession(
 		// Neither SOCKS5 nor an HTTP method byte: close without writing
 		// anything (design §4.1). An HTTP status line would be noise to a
 		// TLS or binary client.
-		s.logf("event=rotation_non_http_probe first_byte=0x%02x", firstByte[0])
+		s.logf("event=rotation_non_http_probe first_byte=0x%02x\n", firstByte[0])
 		return
 	}
 
@@ -688,13 +690,17 @@ func (s *Server) handleRequest(
 	var sentBody []byte
 	sentBodyKnown := false
 
-	var lastErr error
+	var (
+		lastErr   error
+		handedOut bool // the loop received a slot: a hit that fails now did so after its attempts
+	)
 	for range maxAttempts {
 		slot, err := hit.NextSlot()
 		if err != nil {
 			lastErr = err
 			break
 		}
+		handedOut = true
 		upstream, upstreamBR, err := s.openTunnel(ctx, slot, hostport)
 		if err != nil {
 			lastErr = err
@@ -849,7 +855,11 @@ func (s *Server) handleRequest(
 		keepAlive, finishErr := s.finishPlain(client, head, version, outcome)
 		return keepAlive, false, finishErr
 	}
+	// Both endings count the hit only if the loop handed out a slot: a hit
+	// that never received one is no hit, whatever refused it — hits does not
+	// count it, and neither does hits_failed.
 	if errors.Is(lastErr, ErrPoolEmpty) {
+		s.countFailedHit(handedOut)
 		s.writeStatus(client, http.StatusServiceUnavailable, "Service Unavailable",
 			[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, "rotation pool is empty\n")
 		keepAlive := s.clientKeepAlive(head, nil, version)
@@ -859,9 +869,7 @@ func (s *Server) handleRequest(
 		}
 		return false, false, lastErr
 	}
-	if s.engine != nil {
-		s.engine.counters.HitsFailed.Add(1)
-	}
+	s.countFailedHit(handedOut)
 	s.writeStatus(client, http.StatusBadGateway, "Bad Gateway", nil, "upstream connection failed\n")
 	keepAlive := s.clientKeepAlive(head, nil, version)
 	if keepAlive {
@@ -1619,6 +1627,7 @@ func (s *Server) handleConnect(
 		upstream   net.Conn
 		upstreamBR *bufio.Reader
 		lastErr    error
+		handedOut  bool // the loop received a slot: a hit that fails now did so after its attempts
 	)
 	for range maxAttempts {
 		slot, err = hit.NextSlot()
@@ -1626,6 +1635,7 @@ func (s *Server) handleConnect(
 			lastErr = err
 			break
 		}
+		handedOut = true
 		upstream, upstreamBR, err = s.openTunnel(ctx, slot, hostport)
 		if err == nil {
 			break
@@ -1635,9 +1645,8 @@ func (s *Server) handleConnect(
 		upstream, upstreamBR = nil, nil
 	}
 	if err != nil {
-		if s.engine != nil {
-			s.engine.counters.HitsFailed.Add(1)
-		}
+		// A CONNECT refused before any slot is no hit: nothing is counted.
+		s.countFailedHit(handedOut)
 		if errors.Is(lastErr, ErrPoolEmpty) {
 			s.writeStatus(client, http.StatusServiceUnavailable, "Service Unavailable",
 				[]HeaderField{{Name: "Retry-After", Value: rotationRetryAfter}}, "rotation pool is empty\n")
@@ -1954,27 +1963,38 @@ func (s *Server) waitForClientBytesOrClose(
 	}
 }
 
+// countFailedHit counts one hit that failed after its attempts, provided the
+// hit received a slot. A request refused before any slot is no hit: hits
+// does not count it, and neither does hits_failed, so hits_failed can never
+// exceed hits. The tunnel relay passes true: its hit holds the slot of an
+// open tunnel. A server without an engine counts nothing.
+func (s *Server) countFailedHit(slotHandedOut bool) {
+	if slotHandedOut && s.engine != nil {
+		s.engine.counters.HitsFailed.Add(1)
+	}
+}
+
+// nextTunnelAttempt opens the hit's next tunnel: the next slot the hit has
+// left, up to maxAttempts attempts in total. ok is false when none opened —
+// the hit had no slot left, an attempt failed at the core connect stage, or
+// every attempt was already used. The function counts nothing: a hit that
+// ends here failed, and the caller counts it once as a failed hit.
 func (s *Server) nextTunnelAttempt(
 	ctx context.Context,
 	hit slotSource,
 	hostport string,
 	attemptsUsed *int,
 ) (*Slot, net.Conn, *bufio.Reader, bool) {
-	var lastErr error
 	for *attemptsUsed < maxAttempts {
 		*attemptsUsed++
 		nextSlot, err := hit.NextSlot()
 		if err != nil {
-			if s.engine != nil {
-				s.engine.counters.HitsFailed.Add(1)
-			}
 			return nil, nil, nil, false
 		}
 		nextConn, nextBR, err := s.openTunnel(ctx, nextSlot, hostport)
 		if err == nil {
 			return nextSlot, nextConn, nextBR, true
 		}
-		lastErr = err
 		if hit != nil {
 			hit.Report(nextSlot, AttemptConnectFailed)
 		}
@@ -1982,9 +2002,6 @@ func (s *Server) nextTunnelAttempt(
 			_ = nextConn.Close()
 		}
 		releaseUpstreamReader(nextBR)
-	}
-	if lastErr != nil && s.engine != nil {
-		s.engine.counters.HitsFailed.Add(1)
 	}
 	return nil, nil, nil, false
 }
@@ -2067,6 +2084,7 @@ func (s *Server) relayTunnel(
 				}
 				nextSlot, nextConn, nextBR, ok := s.nextTunnelAttempt(ctx, hit, hostport, &attemptsUsed)
 				if !ok {
+					s.countFailedHit(true)
 					return
 				}
 				if err := relay.reattach(nextConn); err != nil {
@@ -2111,6 +2129,7 @@ func (s *Server) relayTunnel(
 			}
 			nextSlot, nextConn, nextBR, ok := s.nextTunnelAttempt(ctx, hit, hostport, &attemptsUsed)
 			if !ok {
+				s.countFailedHit(true)
 				return
 			}
 			if err := relay.reattach(nextConn); err != nil {

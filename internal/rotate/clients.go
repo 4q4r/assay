@@ -201,14 +201,17 @@ func (e *Engine) slotNodeAt(index int) slotNode {
 	return e.slots[index].node
 }
 
-// handOut records one handed-out slot for this hit and refreshes the owner's
-// activity.
+// handOut records one handed-out slot for this hit, counts the slot's
+// hand-out and refreshes the owner's activity.
 func (h *ClientHit) handOut(index int, node slotNode, isCandidate bool) (*Slot, error) {
 	e := h.engine
 	e.mu.Lock()
 	def := e.defs[index]
 	e.slotEpoch++
 	epoch := e.slotEpoch
+	// One per slot hand-out, the convention of the per-hit cursor: hits
+	// counts the hit once, the slot counts how often it was handed out.
+	e.slots[index].hits++
 	first := len(h.records) == 0
 	if o := h.ownerPtr.Load(); o != nil {
 		o.lastActive.Store(e.clock.Now().UnixNano())
@@ -464,7 +467,7 @@ func (h *ClientHit) recordFailure(idx int) {
 // its node joins the owner's used list, and every other borrowed slot is
 // pinned back synchronously. The move is refused when the delivered slot was
 // taken by another client record meanwhile (final review A F-1): two records
-// must never own one slot.
+// must never own one slot. A completed move is one journal line.
 func (h *ClientHit) promote(delivered int) {
 	e := h.engine
 	o := h.ownerPtr.Load()
@@ -500,8 +503,9 @@ func (h *ClientHit) promote(delivered int) {
 		return
 	}
 	oldIdx := o.slot
+	var oldNode slotNode
 	if newIdx != oldIdx {
-		oldNode := e.slots[oldIdx].node
+		oldNode = e.slots[oldIdx].node
 		o.slot = newIdx
 		o.addUsedKey(oldNode.key)
 		o.removeUsedKey(newKey)
@@ -512,6 +516,11 @@ func (h *ClientHit) promote(delivered int) {
 		// variant applies the marker under the move lock without retaking
 		// it.
 		e.markDeliveredLocked(oldIdx)
+		// One journal line per exit change: which owner left which exit for
+		// which, and on which attempt of the hit. The line names no slot
+		// account and no password.
+		e.logf("event=rotation_failover client=%s from_slot=%d from_node=%s to_slot=%d to_node=%s attempts=%d\n",
+			ownerLabel(e.mode, h.key), oldIdx, oldNode.tag, newIdx, h.records[delivered].slot.Tag, delivered+1)
 	}
 	h.restoreBorrowed(newIdx)
 }
@@ -552,8 +561,12 @@ func (h *ClientHit) restoreSlot(b borrowedSlot) {
 		// node as a normal spare.
 		return
 	}
-	// Caller holds the move lock for whole-restore serialization.
-	_ = e.pinSync(context.Background(), b.index, b.prev)
+	// Caller holds the move lock for whole-restore serialization. A restore
+	// whose pin the core refused keeps the pin-failure line of pinSync and
+	// writes no re-pin line.
+	if err := e.pinSync(context.Background(), b.index, b.prev); err == nil {
+		e.logf("event=rotation_repinned slot=%d node=%s reason=%s\n", b.index, b.prev.tag, reasonRestore)
+	}
 }
 
 // Touch refreshes the owner's activity without taking the engine lock.
@@ -602,6 +615,7 @@ type RotateOutcome struct {
 	City      string
 	Shared    bool // the pool is exhausted: another owner uses the node
 	Rotations uint64
+	Slot      int // index of the slot that now holds the exit
 }
 
 // RotateClient rotates the client's exit (design §4.3). A nil pool selector
@@ -661,7 +675,7 @@ func (e *Engine) RotateClient(ctx context.Context, key ClientKey, sel *pool.Sele
 	rotations := o.rotations
 	node := e.slots[idx].node
 	e.mu.Unlock()
-	return newOutcome(e.mode, key, shared, rotations, node), nil
+	return newOutcome(e.mode, key, shared, rotations, idx, node), nil
 }
 
 // rotateFirstExitLocked serves a rotate request from a requester without an
@@ -673,7 +687,9 @@ func (e *Engine) rotateFirstExitLocked(
 	o *owner,
 	created bool,
 ) (RotateOutcome, error) {
-	idx, err := e.assignOwnerLocked(ctx, o)
+	// The first exit of a /rotate is one action with one line, the
+	// outcome=rotated line of the endpoint: no assigned line here.
+	idx, _, err := e.assignOwnerLocked(ctx, o)
 	if err != nil {
 		if errors.Is(err, ErrPoolEmpty) && created {
 			e.removeUnassignedClientLocked(key, o)
@@ -685,22 +701,33 @@ func (e *Engine) rotateFirstExitLocked(
 	rotations := o.rotations
 	node := e.slots[idx].node
 	e.mu.Unlock()
-	return newOutcome(e.mode, key, false, rotations, node), nil
+	return newOutcome(e.mode, key, false, rotations, idx, node), nil
 }
 
 // newOutcome builds the rotate reply from the owner's post-move state.
-func newOutcome(mode Mode, key ClientKey, shared bool, rotations uint64, node slotNode) RotateOutcome {
+func newOutcome(mode Mode, key ClientKey, shared bool, rotations uint64, slot int, node slotNode) RotateOutcome {
 	out := RotateOutcome{
 		Shared:    shared,
 		Node:      node.tag,
 		Country:   node.country,
 		City:      node.city,
 		Rotations: rotations,
+		Slot:      slot,
 	}
 	if mode != ModeCommon {
 		out.Client = key
 	}
 	return out
+}
+
+// ownerLabel names the owner of an exit in a journal line: the client's
+// address, or "shared" for the one exit of common mode — the owner label of
+// the status output.
+func ownerLabel(mode Mode, key ClientKey) string {
+	if mode == ModeCommon {
+		return "shared"
+	}
+	return string(key)
 }
 
 // resolveRotateOwnerLocked resolves or creates the requester's record, sets
@@ -766,27 +793,35 @@ func (e *Engine) assignClientLocked(key ClientKey, o *owner) (*owner, int, error
 		e.clients[key] = o
 	}
 	e.mu.Unlock()
-	idx, err := e.assignOwnerLocked(context.Background(), o)
+	idx, pinned, err := e.assignOwnerLocked(context.Background(), o)
 	if err != nil {
 		if errors.Is(err, ErrPoolEmpty) {
 			e.removeUnassignedClientLocked(key, o)
 		}
 		return nil, -1, err
 	}
+	if pinned {
+		// One journal line per pin: the request path pinned a slot for this
+		// client's first exit. A /rotate that grants a first exit writes its
+		// own line instead (rotateFirstExitLocked).
+		e.logf("event=rotation_assigned client=%s slot=%d node=%s\n",
+			ownerLabel(e.mode, o.key), idx, e.slotNodeAt(idx).tag)
+	}
 	return o, idx, nil
 }
 
 // assignOwnerLocked picks the first free candidate for o and takes a slot
 // for it, pinning the slot first when no free slot holds the node (design
-// §4.3 assignment, call 20). The caller holds moveMu and not e.mu. The pin
-// is bounded by dialTimeout and independent of the caller's cancellation.
-func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, error) {
+// §4.3 assignment, call 20). pinned reports whether the slot had to be
+// pinned. The caller holds moveMu and not e.mu. The pin is bounded by
+// dialTimeout and independent of the caller's cancellation.
+func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, bool, error) {
 	e.mu.Lock()
 	order := e.ownerOrderLocked(o)
 	if len(order) == 0 {
 		e.counters.PoolEmpty.Add(1)
 		e.mu.Unlock()
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	var cand pool.Candidate
 	found := false
@@ -798,23 +833,23 @@ func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, error) {
 	}
 	if !found {
 		e.mu.Unlock()
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	idx, needPin := e.pickMoveSlotLocked(cand)
 	e.mu.Unlock()
 	if idx < 0 {
 		// per-ip always keeps one slot free; defensive branch.
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	if needPin {
 		if err := e.pinSync(ctx, idx, candidateNode(cand)); err != nil {
-			return -1, ErrNotReady
+			return -1, false, ErrNotReady
 		}
 	}
 	e.mu.Lock()
 	o.slot = idx
 	e.mu.Unlock()
-	return idx, nil
+	return idx, needPin, nil
 }
 
 // dropLeastRecentlyActiveLocked drops the client whose last activity is the

@@ -164,7 +164,10 @@ func (s *Server) rotateRequest(conn net.Conn, head *Head, method, target, versio
 			Shared:    outcome.Shared,
 			Rotations: outcome.Rotations,
 		})
-	s.logf("event=rotation_rotate mode=%s outcome=rotated\n", s.mode())
+	// The success line names the exit it granted — the owner, the slot and
+	// the node — never the key or the target.
+	s.logf("event=rotation_rotate mode=%s outcome=rotated client=%s slot=%d node=%s\n",
+		s.mode(), ownerLabel(s.mode(), outcome.Client), outcome.Slot, outcome.Node)
 	return true, keepAlive
 }
 

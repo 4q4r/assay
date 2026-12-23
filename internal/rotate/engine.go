@@ -71,12 +71,17 @@ type slotRuntime struct {
 	pinned       bool
 	needsRepin   bool
 	pendingRepin bool
-	suspect      bool
-	hits         uint64
-	failures     uint64
-	repins       uint64
-	lastFailure  time.Time
-	lastRepin    time.Time
+	// evictedByWave reports that pendingRepin was set by a publication —
+	// the owner's pool lost the node — and not by a dead exit. It names the
+	// reason of the worker's re-pin and means something only while
+	// pendingRepin is set.
+	evictedByWave bool
+	suspect       bool
+	hits          uint64
+	failures      uint64
+	repins        uint64
+	lastFailure   time.Time
+	lastRepin     time.Time
 }
 
 // Slot is one rotation slot's identity and current pin.
@@ -311,12 +316,29 @@ func (e *Engine) Reconcile(liveTags []string) {
 	e.publish(intersectByTag(snapshot.Candidates, liveTags), true, nil, nil, liveTags)
 }
 
+// The reasons of a re-pin journal line (event=rotation_repinned).
+const (
+	// reasonDeadExit: the slot was evicted because its exit died in a hit.
+	reasonDeadExit = "dead-exit"
+	// reasonSelection: a selection wave changed the slot's binding, or
+	// removed the node of an owned slot that the worker then re-pinned.
+	reasonSelection = "selection"
+	// reasonReapply: the worker re-applied the slot's current node; no exit
+	// changed.
+	reasonReapply = "reapply"
+	// reasonRestore: a failover had borrowed the slot for a candidate that
+	// did not become the exit; the slot was pinned back to the node it held
+	// before.
+	reasonRestore = "restore"
+)
+
 // publish applies one wave's candidate list to the ring. The wave's inputs
 // (selection rows, geo map, live tags) are retained as private copies under
 // the engine mutex and the per-selector candidate cache is dropped with them:
 // both happen on every Update and Reconcile, inside the publication that
 // applies the wave. A nil selection keeps the rows of the last Update
-// (Reconcile carries none).
+// (Reconcile carries none). Every pin the publication applies to a slot
+// whose node or tag changed in it is one journal line.
 func (e *Engine) publish(
 	candidates []pool.Candidate,
 	reconcileOnly bool,
@@ -376,6 +398,11 @@ func (e *Engine) publish(
 			// owner's pool by the worker, never inside the engine's pool.
 			// Its node stays in the used set, so no free slot picks it up
 			// meanwhile (call 32).
+			//
+			// The wave evicted the slot. An owned slot is evicted by a wave
+			// only: a dead exit evicts the owner's former slot, which is
+			// free by then, so the slot is never waiting for another reason.
+			slot.evictedByWave = true
 			slot.pinned = false
 			slot.needsRepin = true
 			slot.pendingRepin = true
@@ -396,11 +423,54 @@ func (e *Engine) publish(
 		kept[i] = slotRuntime{node: candidateNode(cand), pinned: false, needsRepin: true}
 		used[cand.Key] = struct{}{}
 	}
+	repinned := selectionRepins(e.slots, kept)
 	e.slots = kept
 	e.refreshPoolTagsLocked()
 	e.mu.Unlock()
 
 	e.applyPins(context.Background())
+	e.logAppliedRepins(repinned)
+}
+
+// selectionRepins returns the slots a publication binds to a node or tag they
+// did not hold before it: exactly the slots whose pin applyPins will apply —
+// not pinned yet and not waiting for the worker's eviction re-pin. The caller
+// holds e.mu, with the previous bindings still in previous and the wave's
+// result in kept.
+func selectionRepins(previous, kept []slotRuntime) []int {
+	var repinned []int
+	for i := range kept {
+		before, after := previous[i].node, kept[i].node
+		if after.key != "" && !kept[i].pinned && !kept[i].pendingRepin &&
+			(after.key != before.key || after.tag != before.tag) {
+			repinned = append(repinned, i)
+		}
+	}
+	return repinned
+}
+
+// logAppliedRepins writes the journal line of every slot of repinned whose
+// pin the publication that just ran applied; a slot whose pin failed has its
+// pin-failure line instead. The caller holds the move lock.
+func (e *Engine) logAppliedRepins(repinned []int) {
+	if len(repinned) == 0 {
+		return
+	}
+	type appliedPin struct {
+		index int
+		tag   string
+	}
+	applied := make([]appliedPin, 0, len(repinned))
+	e.mu.Lock()
+	for _, index := range repinned {
+		if slot := e.slots[index]; slot.pinned {
+			applied = append(applied, appliedPin{index: index, tag: slot.node.tag})
+		}
+	}
+	e.mu.Unlock()
+	for _, pin := range applied {
+		e.logf("event=rotation_repinned slot=%d node=%s reason=%s\n", pin.index, pin.tag, reasonSelection)
+	}
 }
 
 func candidateNode(c pool.Candidate) slotNode {
@@ -580,7 +650,11 @@ func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	balancer := e.defs[req.index].balancer
 	tag := slot.node.tag
 	key := slot.node.key
+	// The reason of the re-pin, read before the success below clears the
+	// eviction marker: a dead exit, a wave, or neither.
+	reason := reasonReapply
 	if slot.pendingRepin {
+		reason = evictionReason(slot)
 		// Eviction (design §4.4): re-pin to a node no slot uses yet. The
 		// slot's own old node counts as used, so this path never re-applies
 		// the dead tag. The candidate list is the pool of the slot's owner,
@@ -634,6 +708,7 @@ func (e *Engine) tryRepin(ctx context.Context, req repinRequest) {
 	e.counters.PinsApplied.Add(1)
 	e.counters.Repins.Add(1)
 	e.slots[req.index] = slot
+	e.logf("event=rotation_repinned slot=%d node=%s reason=%s\n", req.index, slot.node.tag, reason)
 	e.callRepinHook(req.index)
 }
 
@@ -649,6 +724,15 @@ func (e *Engine) tryRepinDue(ctx context.Context) {
 	for _, req := range reqs {
 		e.tryRepin(ctx, req)
 	}
+}
+
+// evictionReason names why the worker re-pins an evicted slot: a wave removed
+// its node from its owner's pool, or a dead exit evicted it.
+func evictionReason(slot slotRuntime) string {
+	if slot.evictedByWave {
+		return reasonSelection
+	}
+	return reasonDeadExit
 }
 
 // StartHit starts one rotation hit for a destination key.
@@ -833,6 +917,7 @@ func (e *Engine) markDeliveredLocked(slotIndex int) {
 	st.needsRepin = true
 	st.pendingRepin = true
 	st.pinned = false
+	st.evictedByWave = false // the exit failed in a hit: no wave evicted the slot
 	st.lastFailure = e.clock.Now()
 	st.failures++
 	key := st.node.key

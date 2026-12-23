@@ -500,6 +500,73 @@ func TestClientHitsCountOnePerHit(t *testing.T) {
 	assert.EqualValues(t, 1, clients[0].Hits, "one hit counts once, not once per hand-out")
 }
 
+// TestSlotHitsCountInClientModes pins the per-slot hits counter of design
+// §4.7 in both client modes: one increment per slot hand-out, the convention
+// of the per-hit cursor.
+func TestSlotHitsCountInClientModes(t *testing.T) {
+	for _, mode := range []Mode{ModeCommon, ModePerIP} {
+		t.Run(string(mode), func(t *testing.T) {
+			e, _, _ := modeSetup(t, mode)
+			for range 3 {
+				h := e.StartClientHit(context.Background(), "X")
+				s, err := h.NextSlot()
+				require.NoError(t, err)
+				require.Equal(t, 0, s.Index, "every hit of the client is handed out on slot 0")
+				h.Report(s, AttemptDelivered)
+				h.End()
+			}
+
+			slots := e.LiveSlots()
+			require.Len(t, slots, 4)
+			assert.EqualValues(t, 3, slots[0].Hits, "three hand-outs of slot 0")
+			for _, slot := range slots[1:] {
+				assert.Zero(t, slot.Hits, "slot %d was never handed out", slot.Index)
+			}
+			assert.EqualValues(t, 3, e.Counters().Hits, "the global counter still counts hits")
+		})
+	}
+}
+
+// TestSlotHitsCountEveryHandOutOfAFailover pins the unit: a failover hands
+// out two slots for one hit, and each of them gains one hand-out.
+func TestSlotHitsCountEveryHandOutOfAFailover(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot() // the owner's exit: slot 0
+	require.NoError(t, err)
+	h.Report(s0, AttemptZeroByte)
+	s1, err := h.NextSlot() // the candidate: slot 1
+	require.NoError(t, err)
+	require.Equal(t, 1, s1.Index)
+	h.Report(s1, AttemptDelivered)
+	h.End()
+
+	slots := e.LiveSlots()
+	assert.EqualValues(t, 1, slots[0].Hits, "the owner's slot gains one hand-out")
+	assert.EqualValues(t, 1, slots[1].Hits, "the candidate's slot gains one hand-out")
+	assert.EqualValues(t, 1, e.Counters().Hits, "the hit still counts once globally")
+}
+
+// TestSlotHitsCountTheSameSlotRetryAsAHandOut pins the unit of the counter: a
+// loopback-core failure hands the same slot out again, and that is one more
+// hand-out of the slot.
+func TestSlotHitsCountTheSameSlotRetryAsAHandOut(t *testing.T) {
+	e, _, _ := modeSetup(t, ModePerIP)
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	h.Report(s0, AttemptConnectFailed)
+	s0Again, err := h.NextSlot() // the same slot is handed out again
+	require.NoError(t, err)
+	require.Equal(t, 0, s0Again.Index)
+	h.Report(s0Again, AttemptDelivered)
+	h.End()
+
+	slots := e.LiveSlots()
+	assert.EqualValues(t, 2, slots[0].Hits, "two hand-outs of the same slot")
+	assert.EqualValues(t, 1, e.Counters().Hits, "and still one hit")
+}
+
 func TestClientHitReportIsOncePerSlot(t *testing.T) {
 	e, _, _ := modeSetup(t, ModePerIP)
 
