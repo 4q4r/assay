@@ -561,8 +561,12 @@ func (h *ClientHit) restoreSlot(b borrowedSlot) {
 		// node as a normal spare.
 		return
 	}
-	// Caller holds the move lock for whole-restore serialization.
-	_ = e.pinSync(context.Background(), b.index, b.prev)
+	// Caller holds the move lock for whole-restore serialization. A restore
+	// whose pin the core refused keeps the pin-failure line of pinSync and
+	// writes no re-pin line.
+	if err := e.pinSync(context.Background(), b.index, b.prev); err == nil {
+		e.logf("event=rotation_repinned slot=%d node=%s reason=%s\n", b.index, b.prev.tag, reasonRestore)
+	}
 }
 
 // Touch refreshes the owner's activity without taking the engine lock.
@@ -683,7 +687,9 @@ func (e *Engine) rotateFirstExitLocked(
 	o *owner,
 	created bool,
 ) (RotateOutcome, error) {
-	idx, err := e.assignOwnerLocked(ctx, o)
+	// The first exit of a /rotate is one action with one line, the
+	// outcome=rotated line of the endpoint: no assigned line here.
+	idx, _, err := e.assignOwnerLocked(ctx, o)
 	if err != nil {
 		if errors.Is(err, ErrPoolEmpty) && created {
 			e.removeUnassignedClientLocked(key, o)
@@ -787,27 +793,35 @@ func (e *Engine) assignClientLocked(key ClientKey, o *owner) (*owner, int, error
 		e.clients[key] = o
 	}
 	e.mu.Unlock()
-	idx, err := e.assignOwnerLocked(context.Background(), o)
+	idx, pinned, err := e.assignOwnerLocked(context.Background(), o)
 	if err != nil {
 		if errors.Is(err, ErrPoolEmpty) {
 			e.removeUnassignedClientLocked(key, o)
 		}
 		return nil, -1, err
 	}
+	if pinned {
+		// One journal line per pin: the request path pinned a slot for this
+		// client's first exit. A /rotate that grants a first exit writes its
+		// own line instead (rotateFirstExitLocked).
+		e.logf("event=rotation_assigned client=%s slot=%d node=%s\n",
+			ownerLabel(e.mode, o.key), idx, e.slotNodeAt(idx).tag)
+	}
 	return o, idx, nil
 }
 
 // assignOwnerLocked picks the first free candidate for o and takes a slot
 // for it, pinning the slot first when no free slot holds the node (design
-// §4.3 assignment, call 20). The caller holds moveMu and not e.mu. The pin
-// is bounded by dialTimeout and independent of the caller's cancellation.
-func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, error) {
+// §4.3 assignment, call 20). pinned reports whether the slot had to be
+// pinned. The caller holds moveMu and not e.mu. The pin is bounded by
+// dialTimeout and independent of the caller's cancellation.
+func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, bool, error) {
 	e.mu.Lock()
 	order := e.ownerOrderLocked(o)
 	if len(order) == 0 {
 		e.counters.PoolEmpty.Add(1)
 		e.mu.Unlock()
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	var cand pool.Candidate
 	found := false
@@ -819,23 +833,23 @@ func (e *Engine) assignOwnerLocked(ctx context.Context, o *owner) (int, error) {
 	}
 	if !found {
 		e.mu.Unlock()
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	idx, needPin := e.pickMoveSlotLocked(cand)
 	e.mu.Unlock()
 	if idx < 0 {
 		// per-ip always keeps one slot free; defensive branch.
-		return -1, ErrPoolEmpty
+		return -1, false, ErrPoolEmpty
 	}
 	if needPin {
 		if err := e.pinSync(ctx, idx, candidateNode(cand)); err != nil {
-			return -1, ErrNotReady
+			return -1, false, ErrNotReady
 		}
 	}
 	e.mu.Lock()
 	o.slot = idx
 	e.mu.Unlock()
-	return idx, nil
+	return idx, needPin, nil
 }
 
 // dropLeastRecentlyActiveLocked drops the client whose last activity is the

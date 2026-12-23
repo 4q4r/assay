@@ -326,6 +326,10 @@ const (
 	// reasonReapply: the worker re-applied the slot's current node; no exit
 	// changed.
 	reasonReapply = "reapply"
+	// reasonRestore: a failover had borrowed the slot for a candidate that
+	// did not become the exit; the slot was pinned back to the node it held
+	// before.
+	reasonRestore = "restore"
 )
 
 // publish applies one wave's candidate list to the ring. The wave's inputs

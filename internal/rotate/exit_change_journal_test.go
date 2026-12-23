@@ -307,3 +307,94 @@ func TestRotateSuccessLogLineNamesTheExit(t *testing.T) {
 	requireEventLines(t, common.logs.String(),
 		"event=rotation_rotate mode=common outcome=rotated client=shared slot=1 node=pool-nl-01")
 }
+
+// TestAssignedWritesTheLineOfAFirstExitPinnedOnTheRequestPath pins the journal
+// line of a first exit the request path had to pin a slot for: a new client's
+// exit sits on no free slot, so its assignment pins one. A first exit taken
+// from a slot that already held the node is no pin and writes nothing.
+func TestAssignedWritesTheLineOfAFirstExitPinnedOnTheRequestPath(t *testing.T) {
+	logs := &safeLog{}
+	core := &fakeCore{}
+	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
+	e.Update(sel("a", "b", "c", "d"), nil, live("a", "b", "c", "d"))
+	start(t, e, "Y") // slot 0 (a): the slot already held the node
+	require.NotContains(t, logs.String(), "event=rotation_assigned",
+		"a first exit that needed no pin writes no assigned line")
+
+	// A wave adds e with the best RTT: every slot keeps its node, and e is a
+	// spare that no slot holds.
+	e.Update(sel("e", "a", "b", "c", "d"), nil, live("e", "a", "b", "c", "d"))
+	baseline := logs.String()
+	calls := len(core.Calls())
+
+	// X's order reaches e first: the free slot 1 is pinned to e for X.
+	s := start(t, e, "X")
+	require.Equal(t, 1, s.Index)
+	require.Equal(t, "e", s.Tag)
+	assert.Equal(t, []string{"rot_1->e"}, core.Calls()[calls:], "the first exit needed a pin")
+	requireEventLines(t, journalAfter(t, logs, baseline), "event=rotation_assigned client=X slot=1 node=e")
+}
+
+// TestRotateFirstExitWritesNoAssignedLine pins the boundary of the assigned
+// line: a /rotate that grants a requester its first exit through a pin is one
+// action with one line, its own, which already names the client, the slot and
+// the node.
+func TestRotateFirstExitWritesNoAssignedLine(t *testing.T) {
+	logs := &safeLog{}
+	core := &fakeCore{}
+	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
+	e.Update(sel("a", "b", "c", "d"), nil, live("a", "b", "c", "d"))
+	start(t, e, "127.0.0.2") // slot 0 (a)
+	// A wave adds e with the best RTT: e is a spare that no slot holds.
+	e.Update(sel("e", "a", "b", "c", "d"), nil, live("e", "a", "b", "c", "d"))
+	server := newClientHarnessEngineWithLogs(t, e, core, (&fakeUpstream{tcp: true}).dial, "127.0.0.1", nil, logs)
+	baseline := logs.String()
+	calls := len(core.Calls())
+
+	// A new address asks /rotate. Its first exit is e, a node no slot holds,
+	// so the rotation pins the free slot 1.
+	conn, br := server.dial(t, 3)
+	sendGet(t, conn, "/rotate", server.addr)
+	_, status, _ := readResponse(t, br)
+	require.Equal(t, http.StatusOK, status)
+	requireJournalLine(t, logs, "outcome=rotated")
+	assert.Equal(t, []string{"rot_1->e"}, core.Calls()[calls:], "the first exit needed a pin")
+	requireEventLines(t, journalAfter(t, logs, baseline),
+		"event=rotation_rotate mode=per-ip outcome=rotated client=127.0.0.3 slot=1 node=e")
+}
+
+// TestRestoredSlotWritesTheRestoreLine pins the journal line of the restore
+// after a failover: a slot the hit re-pinned for a candidate that did not
+// become the exit is pinned back to the node it held before.
+func TestRestoredSlotWritesTheRestoreLine(t *testing.T) {
+	logs := &safeLog{}
+	core := &fakeCore{}
+	e := journalEngine(t, ModePerIP, core, newFakeClock(), logs, 4)
+	e.Update(sel("a", "b", "c", "d", "e", "f"), nil, live("a", "b", "c", "d", "e", "f"))
+	start(t, e, "X")                                         // slot 0 (a)
+	start(t, e, "Y")                                         // slot 1 (b)
+	_, err := e.RotateClient(context.Background(), "X", nil) // a -> c
+	require.NoError(t, err)
+	_, err = e.RotateClient(context.Background(), "X", nil) // c -> d (slot 3)
+	require.NoError(t, err)
+	baseline := logs.String()
+
+	h := e.StartClientHit(context.Background(), "X")
+	s0, err := h.NextSlot()
+	require.NoError(t, err)
+	require.Equal(t, 3, s0.Index)
+	h.Report(s0, AttemptZeroByte) // d dies
+	s1, err := h.NextSlot()       // the candidate e re-pins slot 0
+	require.NoError(t, err)
+	require.Equal(t, 0, s1.Index)
+	h.Report(s1, AttemptZeroByte) // e dies too
+	s2, err := h.NextSlot()       // the candidate f re-pins slot 2
+	require.NoError(t, err)
+	require.Equal(t, 2, s2.Index)
+	h.Report(s2, AttemptDelivered) // f delivers: X moves to slot 2, slot 0 is pinned back to a
+	h.End()
+
+	requireEventLines(t, journalAfter(t, logs, baseline),
+		"event=rotation_failover client=X from_slot=3 from_node=d to_slot=2 to_node=f attempts=3",
+		"event=rotation_repinned slot=0 node=a reason=restore")
+}
