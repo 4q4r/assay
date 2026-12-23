@@ -201,14 +201,17 @@ func (e *Engine) slotNodeAt(index int) slotNode {
 	return e.slots[index].node
 }
 
-// handOut records one handed-out slot for this hit and refreshes the owner's
-// activity.
+// handOut records one handed-out slot for this hit, counts the slot's
+// hand-out and refreshes the owner's activity.
 func (h *ClientHit) handOut(index int, node slotNode, isCandidate bool) (*Slot, error) {
 	e := h.engine
 	e.mu.Lock()
 	def := e.defs[index]
 	e.slotEpoch++
 	epoch := e.slotEpoch
+	// One per slot hand-out, the convention of the per-hit cursor: hits
+	// counts the hit once, the slot counts how often it was handed out.
+	e.slots[index].hits++
 	first := len(h.records) == 0
 	if o := h.ownerPtr.Load(); o != nil {
 		o.lastActive.Store(e.clock.Now().UnixNano())
