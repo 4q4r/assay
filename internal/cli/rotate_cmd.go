@@ -196,11 +196,18 @@ func rotateClientIdle(cfg *config.Config) time.Duration {
 
 // liveStatus is the human-render subset of the control status object.
 type liveStatus struct {
-	Readiness string `json:"readiness"`
-	Listener  string `json:"listener"`
-	Mode      string `json:"mode"`
-	StartedAt string `json:"started_at"`
-	Slots     []struct {
+	Readiness  string `json:"readiness"`
+	Listener   string `json:"listener"`
+	Mode       string `json:"mode"`
+	StartedAt  string `json:"started_at"`
+	LiveConfig *struct {
+		State     string `json:"state"`
+		Reason    string `json:"reason,omitempty"`
+		Source    string `json:"source,omitempty"`
+		WrittenAt string `json:"written_at,omitempty"`
+		Nodes     int    `json:"nodes,omitempty"`
+	} `json:"live_config,omitempty"`
+	Slots []struct {
 		Index       int    `json:"index"`
 		Tag         string `json:"tag"`
 		Country     string `json:"country"`
@@ -240,6 +247,31 @@ const rotateZeroTimeJSON = "0001-01-01T00:00:00Z"
 
 // printLiveStatus renders the live object for a terminal; --json prints the
 // raw object instead.
+
+func formatLiveConfigLine(live *struct {
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	Source    string `json:"source,omitempty"`
+	WrittenAt string `json:"written_at,omitempty"`
+	Nodes     int    `json:"nodes,omitempty"`
+},
+) string {
+	s := "state=" + live.State
+	if live.Nodes > 0 {
+		s += fmt.Sprintf(" nodes=%d", live.Nodes)
+	}
+	if live.Source != "" {
+		s += " source=" + live.Source
+	}
+	if live.WrittenAt != "" {
+		s += " written_at=" + live.WrittenAt
+	}
+	if live.Reason != "" {
+		s += " reason=" + live.Reason
+	}
+	return s
+}
+
 func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	var status liveStatus
 	if err := json.Unmarshal(raw, &status); err != nil {
@@ -248,6 +280,19 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 	outln(w, ui.Header("🔄 rotation status (live)", color))
 	_, _ = fmt.Fprintln(w, ui.Chip("readiness:", status.Readiness, color))
 	_, _ = fmt.Fprintln(w, ui.Chip("listener:", status.Listener, color))
+	if status.LiveConfig != nil {
+		_, _ = fmt.Fprintln(w, ui.Chip("live-config:", formatLiveConfigLine(status.LiveConfig), color))
+		if status.LiveConfig.State != "verified" {
+			return nil
+		}
+	}
+	printLiveSlots(w, status)
+	printLiveClients(w, status)
+	printLiveCounters(w, status.Counters)
+	return nil
+}
+
+func printLiveSlots(w io.Writer, status liveStatus) {
 	for _, slot := range status.Slots {
 		lastFailure := slot.LastFailure
 		if lastFailure == "" || lastFailure == rotateZeroTimeJSON {
@@ -262,31 +307,39 @@ func printLiveStatus(w io.Writer, raw json.RawMessage, color bool) error {
 			slot.Index, slot.Tag, slot.Country, slot.City, owner,
 			slot.Pinned, slot.Hits, slot.Failures, slot.Repins, lastFailure)
 	}
-	if status.Mode == string(rotate.ModePerIP) {
-		for _, client := range status.Clients {
-			lastActive := client.LastActive
-			if lastActive == "" || lastActive == rotateZeroTimeJSON {
-				lastActive = "-"
-			}
-			_, _ = fmt.Fprintf(w,
-				"client %s  node=%s  country=%s  city=%s  pool=%s  hits=%d  failures=%d  rotations=%d  last_active=%s\n",
-				client.Client, client.Node, client.Country, client.City, client.Pool,
-				client.Hits, client.Failures, client.Rotations, lastActive)
-		}
+}
+
+func printLiveClients(w io.Writer, status liveStatus) {
+	if status.Mode != string(rotate.ModePerIP) {
+		return
 	}
+	for _, client := range status.Clients {
+		lastActive := client.LastActive
+		if lastActive == "" || lastActive == rotateZeroTimeJSON {
+			lastActive = "-"
+		}
+		_, _ = fmt.Fprintf(w,
+			"client %s  node=%s  country=%s  city=%s  pool=%s  hits=%d  failures=%d  rotations=%d  last_active=%s\n",
+			client.Client, client.Node, client.Country, client.City, client.Pool,
+			client.Hits, client.Failures, client.Rotations, lastActive)
+	}
+}
+
+func printLiveCounters(w io.Writer, c struct {
+	Hits            uint64 `json:"hits"`
+	Retries         uint64 `json:"retries"`
+	HitsFailed      uint64 `json:"hits_failed"`
+	PinsApplied     uint64 `json:"pins_applied"`
+	PinFailures     uint64 `json:"pin_failures"`
+	PoolEmpty       uint64 `json:"pool_empty"`
+	AuthFailures    uint64 `json:"auth_failures"`
+	UDPAssociations uint64 `json:"udp_associations"`
+},
+) {
 	_, _ = fmt.Fprintf(w,
 		"counters: hits=%d retries=%d hits_failed=%d pins_applied=%d pin_failures=%d pool_empty=%d"+
 			" udp_associations=%d auth_failures=%d\n",
-		status.Counters.Hits,
-		status.Counters.Retries,
-		status.Counters.HitsFailed,
-		status.Counters.PinsApplied,
-		status.Counters.PinFailures,
-		status.Counters.PoolEmpty,
-		status.Counters.UDPAssociations,
-		status.Counters.AuthFailures,
-	)
-	return nil
+		c.Hits, c.Retries, c.HitsFailed, c.PinsApplied, c.PinFailures, c.PoolEmpty, c.UDPAssociations, c.AuthFailures)
 }
 
 // errControlDaemonAbsent reports that no daemon/control endpoint is

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -72,7 +73,7 @@ func (s *Session) runCycle() {
 // applyCycle is the serialized transaction: read the running truth, compute
 // the desired stable-tagged selection with the real rank.Select, render it,
 // diff against lso/live.json, apply the delta in the design's order, verify it
-// against a second lso, and only then write live.json and selection.json.
+// against a second lso, and only then write live.json, provenance and selection.
 func (s *Session) applyCycle() error {
 	ctx := context.Background()
 	running, err := s.runningTags(ctx)
@@ -110,7 +111,8 @@ func (s *Session) applyCycle() error {
 		return err
 	}
 	s.runAfterCoreApply(ctx)
-	if err := s.writeTransaction(live, rendered, sel); err != nil {
+	digest, err := s.writeTransaction(live, rendered, sel)
+	if err != nil {
 		return err
 	}
 	if coreWillChange {
@@ -119,8 +121,8 @@ func (s *Session) applyCycle() error {
 		}
 	}
 	// The rotation hook runs only after the transaction is durable: live.json,
-	// selection.json and the core already agree on this tag set (design §4.3).
-	s.notifyApply(desiredPool)
+	// provenance, selection.json and the core agree on this tag set (F5 S4).
+	s.notifyApply(sel, desiredPool, digest)
 	s.added += len(plan.add)
 	s.removed += len(plan.remove)
 	s.cycles++
@@ -142,12 +144,9 @@ func (s *Session) runAfterCoreApply(ctx context.Context) {
 	}
 }
 
-// notifyApply is the optional successful-apply hook (design §4.3): it
-// hands the rotation engine the pool tag set the running core now holds. A nil
-// hook is inert — the dependency is optional by construction — and a drained
-// pool arrives as an empty (never nil) set so "nothing live" stays
-// distinguishable from "no hook installed".
-func (s *Session) notifyApply(desired map[string]map[string]any) {
+// notifyApply is the optional successful-apply hook (F5 S4): it hands the
+// rotation sink the verified selection, geo join, live tag set and digest.
+func (s *Session) notifyApply(sel *model.Selection, desired map[string]map[string]any, liveSHA256 string) {
 	hook := s.cfg.OnApply
 	if hook == nil {
 		return
@@ -156,7 +155,18 @@ func (s *Session) notifyApply(desired map[string]map[string]any) {
 	for tag := range desired {
 		applied[tag] = true
 	}
-	hook(applied)
+	geoByKey := make(map[string]*model.GeoRecord, len(sel.Nodes))
+	for _, n := range sel.Nodes {
+		node := s.nodesByKey[n.Key]
+		if node == nil {
+			continue
+		}
+		rec, ok := s.geoAll[model.GeoIdentityOf(node.Scheme, node.Host, node.Port)]
+		if ok {
+			geoByKey[n.Key] = rec
+		}
+	}
+	hook(sel, geoByKey, applied, liveSHA256)
 }
 
 // runningTags reads lso and keeps the pool outbound tags (the only tags this
@@ -603,31 +613,45 @@ func (s *Session) verify(ctx context.Context, plan outboundPlan) error {
 
 // writeTransaction is the artifact half: merge the rendered hot sections into
 // the config the core actually loaded (everything else stays as-is), write
-// live.json, then selection.json. The order is deliberate: a crash between
-// the two leaves the core and live.json ahead of the manifest (list lags)
-// rather than advertising a node the core does not have.
+// live.json, then the live-selection provenance, then selection.json. The
+// order is deliberate: a crash between live/provenance and selection leaves the
+// core and live pair ahead of the manifest (list lags) rather than advertising
+// a node the core does not have; the provenance binds the live bytes to sel.
 func (s *Session) writeTransaction(
 	live, rendered map[string]any, sel *model.Selection,
-) error {
+) (string, error) {
 	merged := make(map[string]any, len(live)+2)
 	maps.Copy(merged, live)
 	merged["outbounds"] = rendered["outbounds"]
 	merged["routing"] = rendered["routing"]
 	raw, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
-		return cycleErr("live", err)
+		return "", cycleErr("live", err)
 	}
 	if err := store.WriteFileAtomic(s.cfg.LivePath, func(f *os.File) error {
 		_, werr := f.Write(raw)
 		return werr
 	}); err != nil {
-		return cycleErr("live", err)
+		return "", cycleErr("live", err)
+	}
+	digest := store.LiveProvenanceDigest(raw)
+	prov := &model.LiveProvenance{
+		Schema:     model.LiveProvenanceSchema,
+		LiveSHA256: digest,
+		Source:     model.LiveProvenanceSourceStreaming,
+		WrittenAt:  s.now.UTC(),
+		Selection:  *sel,
+	}
+	if err := store.WriteLiveProvenance(filepath.Join(filepath.Dir(s.cfg.LivePath), ownProvenanceBase), prov); err != nil {
+		return "", cycleErr("provenance", err)
 	}
 	if err := store.WriteSelection(s.cfg.SelectionPath, sel); err != nil {
-		return cycleErr("selection", err)
+		return "", cycleErr("selection", err)
 	}
-	return nil
+	return digest, nil
 }
+
+const ownProvenanceBase = "live-selection.json"
 
 // poolOutboundMap indexes one config's outbound array by pool tag. Absent
 // section = empty map (the cold bootstrap posture); a malformed section is a

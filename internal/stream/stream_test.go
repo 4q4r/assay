@@ -285,8 +285,13 @@ func (f *fixture) writeFiles(t *testing.T) {
 }
 
 func (f *fixture) config(client *fakeClient) Config {
+	prior := f.prior
+	if prior == nil {
+		prior = &model.Selection{}
+	}
 	return Config{
 		Cfg: &f.cfg, Nodes: f.nodes, Latest: f.latest, KnownAlive: f.knownAlive,
+		Prior:    prior,
 		LivePath: f.livePath, SelectionPath: f.selectionPath, GeoBasePath: f.geoBasePath,
 		WorkDir: f.workDir, WaveSeq: 9,
 		Client: client, Out: f.out, Now: time.Now().UTC(),

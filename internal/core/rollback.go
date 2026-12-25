@@ -243,6 +243,13 @@ func (m *Manager) rollbackLocked() bool {
 		_, _ = fmt.Fprintf(m.log, "core: rollback refused — %v (keeping current state)\n", err)
 		return false
 	}
+	provBak, provBakExists, provBakErr := provenanceBackupForConfigBackup(bak)
+	if provBakErr != nil {
+		_, _ = fmt.Fprintf(m.log,
+			"core: rollback refused — derive provenance backup for %s: %v (keeping current state)\n",
+			bak, provBakErr)
+		return false
+	}
 	if gerr := m.runTestGate(bak); gerr != nil {
 		_, _ = fmt.Fprintf(m.log, "core: rollback refused — newest backup %s failed the -test "+
 			"gate: %v (keeping current state)\n", bak, gerr)
@@ -253,6 +260,25 @@ func (m *Manager) rollbackLocked() bool {
 		_, _ = fmt.Fprintf(m.log, "core: rollback refused — backup %s unreadable: %v "+
 			"(keeping current state)\n", bak, rerr)
 		return false
+	}
+	var provRaw []byte
+	if provBakExists {
+		provRaw, rerr = os.ReadFile(provBak)
+		if rerr != nil {
+			_, _ = fmt.Fprintf(m.log, "core: rollback refused — provenance backup %s unreadable: %v "+
+				"(keeping current state)\n", provBak, rerr)
+			return false
+		}
+	}
+	if provBakExists {
+		if werr := store.WriteFileAtomic(m.liveProvenancePath(), func(f *os.File) error {
+			_, werr := f.Write(provRaw)
+			return werr
+		}); werr != nil {
+			_, _ = fmt.Fprintf(m.log, "core: rollback refused — provenance restore write failed: %v "+
+				"(keeping current state)\n", werr)
+			return false
+		}
 	}
 	if werr := store.WriteFileAtomic(m.livePath, func(f *os.File) error {
 		_, werr := f.Write(raw)
@@ -300,6 +326,27 @@ func newestBackup(dir string) (string, error) {
 	}
 	sort.Strings(matches)
 	return matches[len(matches)-1], nil
+}
+
+func provenanceBackupForConfigBackup(configBackup string) (string, bool, error) {
+	base := filepath.Base(configBackup)
+	const configPrefix = "config.json.bak-"
+	if len(base) <= len(configPrefix) || base[:len(configPrefix)] != configPrefix {
+		return "", false, fmt.Errorf("config backup name %q does not match %q", base, configPrefix+"<stamp>")
+	}
+	stamp := base[len(configPrefix):]
+	candidate := filepath.Join(filepath.Dir(configBackup), "config-selection.json.bak-"+stamp)
+	if _, err := os.Stat(candidate); err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return candidate, true, nil
+}
+
+func (m *Manager) liveProvenancePath() string {
+	return filepath.Join(filepath.Dir(m.livePath), "live-selection.json")
 }
 
 // runTestGate gates a candidate config with the managed binary:

@@ -1,8 +1,8 @@
 package cli
 
-// Task 12 pipeline hooks (design §4.3): the select tail feeds Engine.Update
-// and a streaming apply feeds Engine.Reconcile. The seams are tested
-// behaviourally with a fake engine and pinned at their production call sites.
+// Task 12 pipeline hooks (design §4.3): the select tail feeds Engine.Update.
+// S4 (F5) redesigns the streaming/apply hook; S3 removed Engine.Reconcile (m6/R3),
+// so the hook is a no-op placeholder and tests pin that wiring.
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -32,10 +33,9 @@ type rotationUpdate struct {
 
 // fakeRotationEngine is the pipeline's engine seam double.
 type fakeRotationEngine struct {
-	mu         sync.Mutex
-	onUpdate   func()
-	updates    []rotationUpdate
-	reconciles [][]string
+	mu       sync.Mutex
+	onUpdate func()
+	updates  []rotationUpdate
 
 	reapplyCalls int
 	reapplyErr   error
@@ -54,12 +54,6 @@ func (f *fakeRotationEngine) Update(sel *model.Selection, geo map[string]*model.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, rotationUpdate{sel: sel, geo: geo, live: append([]string(nil), live...)})
-}
-
-func (f *fakeRotationEngine) Reconcile(liveTags []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reconciles = append(f.reconciles, append([]string(nil), liveTags...))
 }
 
 func (f *fakeRotationEngine) ReapplyPins(context.Context) error {
@@ -81,10 +75,10 @@ func (f *fakeRotationEngine) PinsApplied() bool {
 	return f.pinsApplied
 }
 
-func (f *fakeRotationEngine) recorded() ([]rotationUpdate, [][]string) {
+func (f *fakeRotationEngine) recorded() []rotationUpdate {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]rotationUpdate(nil), f.updates...), append([][]string(nil), f.reconciles...)
+	return append([]rotationUpdate(nil), f.updates...)
 }
 
 // installFakeRotation installs the pipeline sink for one test.
@@ -100,10 +94,10 @@ func installFakeRotation(t *testing.T, engine rotationEngine) {
 	t.Cleanup(uninstallRotationState)
 }
 
-// TestPipelineUpdatesEngineAfterSelection pins the select-tail call site: the
-// selection written to selection.json reaches Engine.Update with the geo join
-// and the running core's live tags.
-func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
+// TestPipelineSelectTailDoesNotFeedRotation pins F5 S4: the select tail writes
+// selection.json but must not feed the rotation engine (verified provenance is
+// the only feed door).
+func TestPipelineSelectTailDoesNotFeedRotation(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{DataDir: dir}
 	cfg.Geo.TTL.Duration = time.Hour
@@ -120,53 +114,50 @@ func TestPipelineUpdatesEngineAfterSelection(t *testing.T) {
 	require.NoError(t, store.WriteGeo(p.geoBase, []*model.GeoRecord{geoRec}))
 
 	engine := &fakeRotationEngine{}
-	var (
-		selectionAtUpdate *model.Selection
-		selectionErr      error
-	)
-	engine.onUpdate = func() {
-		// Behavioural ordering pin: Engine.Update runs AFTER the sole
-		// selection.json writer, so the file must already be readable (and
-		// carry this selection) at the moment the engine is fed.
-		selectionAtUpdate, selectionErr = store.ReadSelection(p.selection)
-	}
 	installFakeRotation(t, engine)
 
 	cmd := &cobra.Command{}
 	cmd.SetOut(&bytes.Buffer{})
 	require.NoError(t, runSelect(cmd, cfg, nil))
 
-	updates, _ := engine.recorded()
-	require.Len(t, updates, 1, "the select tail updates the rotation engine exactly once")
-	require.NotNil(t, updates[0].sel)
-	require.Len(t, updates[0].sel.Nodes, 1)
-	assert.Equal(t, n1.Key, updates[0].sel.Nodes[0].Key)
-	require.Contains(t, updates[0].geo, n1.Key, "geo evidence is joined by selected key")
-	assert.Equal(t, []string{"pool-de-01"}, updates[0].live,
-		"live tags come from the running core (R20)")
-
-	require.NoError(t, selectionErr, "selection.json must exist when Engine.Update runs")
-	require.NotNil(t, selectionAtUpdate)
-	require.Len(t, selectionAtUpdate.Nodes, 1)
-	assert.Equal(t, n1.Key, selectionAtUpdate.Nodes[0].Key,
-		"Engine.Update sees the same selection the stage just persisted")
+	updates := engine.recorded()
+	assert.Empty(t, updates, "F5 S4: select tail must not feed rotation engine")
+	sel, err := store.ReadSelection(p.selection)
+	require.NoError(t, err)
+	require.NotNil(t, sel)
+	require.Len(t, sel.Nodes, 1)
+	assert.Equal(t, n1.Key, sel.Nodes[0].Key)
 }
 
-// TestPipelineReconcilesAfterStreamingApply pins the streaming hook: the
-// applied live tag set reaches Engine.Reconcile. The production
-// stream.Config installing this callback is pinned behaviourally from the
-// captured config in TestStreamingWiring (no source-text scan).
+// TestPipelineReconcilesAfterStreamingApply pins F5 S4: streaming apply feeds a
+// verified selection + geo join + applied tags + live digest.
 func TestPipelineReconcilesAfterStreamingApply(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{DataDir: dir}
+	p := newPaths(cfg)
+	livePath := ownLivePath(p)
+	require.NoError(t, os.MkdirAll(filepath.Dir(livePath), 0o750))
+	raw := []byte(`{"outbounds":[],"routing":{"rules":[]}}`)
+	require.NoError(t, os.WriteFile(livePath, raw, 0o600))
+	sel := &model.Selection{Nodes: []model.SelectedNode{{Key: "k1", Tag: "pool-de-01", Country: "de", City: "Berlin"}}}
 	engine := &fakeRotationEngine{}
-	installFakeRotation(t, engine)
-
-	reconcileRotationAfterApply(map[string]bool{
-		"pool-us-02": true,
-		"pool-de-01": true,
+	installRotationState(&rotationState{
+		engine: engine,
+		paths:  p,
+		live:   func(context.Context) ([]string, error) { return []string{"pool-de-01"}, nil },
+		out:    io.Discard,
 	})
+	t.Cleanup(uninstallRotationState)
 
-	_, reconciles := engine.recorded()
-	require.Len(t, reconciles, 1)
-	assert.Equal(t, []string{"pool-de-01", "pool-us-02"}, reconciles[0],
-		"the applied tag set is reconciled in deterministic order")
+	reconcileRotationAfterApply(sel, map[string]*model.GeoRecord{"k1": {Country: "de", City: "Berlin"}}, map[string]bool{"pool-de-01": true}, store.LiveProvenanceDigest(raw))
+
+	updates := engine.recorded()
+	require.Len(t, updates, 1)
+	require.NotNil(t, updates[0].sel)
+	assert.Equal(t, []string{"pool-de-01"}, updates[0].live)
+	assert.Equal(t, "Berlin", updates[0].geo["k1"].City)
+	st, ok := currentRotationState().snapshot(), true
+	_ = ok
+	assert.Equal(t, rotationLiveConfigVerified, st.State)
+	assert.Equal(t, model.LiveProvenanceSourceStreaming, st.Source)
 }

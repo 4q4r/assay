@@ -308,6 +308,26 @@ type SelectedNode struct {
 	IsClean bool    `json:"is_clean"` // true when hosting_flag=false && proxy_flag=false
 }
 
+// LiveProvenanceSchema is the schema version of a LiveProvenance record.
+const LiveProvenanceSchema = 1
+
+// LiveProvenanceSource values record which stage wrote the provenance.
+const (
+	LiveProvenanceSourceActivation = "activation"
+	LiveProvenanceSourceStreaming  = "streaming"
+)
+
+// LiveProvenance records which selection a rendered live config was produced
+// from and the digest of that live config. A record is valid when LiveSHA256
+// equals the SHA-256 of the live config bytes it names (F5).
+type LiveProvenance struct {
+	Schema     int       `json:"schema"`
+	LiveSHA256 string    `json:"live_sha256"`
+	Source     string    `json:"source"`
+	WrittenAt  time.Time `json:"written_at"`
+	Selection  Selection `json:"selection"`
+}
+
 // PoolTag renders the flat outbound tag per D5: pool-<cc>-NN with cc lowered.
 func PoolTag(cc string, seq int) string {
 	return fmt.Sprintf("pool-%s-%02d", strings.ToLower(cc), seq)

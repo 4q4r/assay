@@ -6,6 +6,8 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -487,6 +489,47 @@ func ReadSelection(path string) (*model.Selection, error) {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return &sel, nil
+}
+
+// LiveProvenanceDigest returns the hex SHA-256 digest of a rendered live config.
+func LiveProvenanceDigest(live []byte) string {
+	sum := sha256.Sum256(live)
+	return hex.EncodeToString(sum[:])
+}
+
+// WriteLiveProvenance persists a live/candidate provenance record atomically.
+func WriteLiveProvenance(path string, rec *model.LiveProvenance) error {
+	if rec == nil {
+		return errors.New("live provenance: record is nil")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, func(f *os.File) error {
+		b, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(append(b, '\n'))
+		return err
+	})
+}
+
+// ReadLiveProvenance loads a live/candidate provenance record; a missing file
+// yields (nil, nil), as ReadSelection does.
+func ReadLiveProvenance(path string) (*model.LiveProvenance, error) {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rec model.LiveProvenance
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return &rec, nil
 }
 
 // AppendProbeResults merges one wave of probe outcomes into the store, keeping
