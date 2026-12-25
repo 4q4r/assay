@@ -22,7 +22,7 @@ func TestLiveProvenanceRoundTrip(t *testing.T) {
 	live := []byte(`{"outbounds":[{"tag":"pool-de-01"}]}`)
 	wantDigest := store.LiveProvenanceDigest(live)
 	sum := sha256.Sum256(live)
-	assert.Equal(t, hex.EncodeToString(sum[:]), wantDigest)
+	assert.Equal(t, wantDigest, hex.EncodeToString(sum[:]))
 
 	rec := &model.LiveProvenance{
 		Schema:     model.LiveProvenanceSchema,

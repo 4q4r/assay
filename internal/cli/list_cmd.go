@@ -295,7 +295,7 @@ type balancerTarget struct {
 // — the table renders the same row as `🏳 unknown`).
 func jsonCountryName(cc string) string {
 	if cc == "" {
-		return "unknown"
+		return regionUnknown
 	}
 	return countryName(cc)
 }

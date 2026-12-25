@@ -180,7 +180,7 @@ func newRotationSupervisor(
 	if sup.control != nil {
 		sup.control.SetLiveConfigProvider(func() rotate.LiveConfigStatus {
 			if sup.state == nil {
-				return rotate.LiveConfigStatus{State: "unknown", Reason: "rotation sink is not installed"}
+				return rotate.LiveConfigStatus{State: string(rotationLiveConfigUnknown), Reason: "rotation sink is not installed"}
 			}
 			return sup.state.liveConfigStatus()
 		})
@@ -366,31 +366,38 @@ func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rot
 	if healthErr != nil {
 		return false
 	}
+	live, ok := s.ensureVerifiedLiveConfig(gen, st)
+	if !ok {
+		return false
+	}
+	if live.Digest != "" {
+		st.lastDigest = live.Digest
+	}
+	pinsApplied, pinsKnown := rotationPinsApplied()
+	if !pinsKnown || (pinsApplied && !generationPending(gen, st)) {
+		return true
+	}
+	return s.reapplyCurrentGeneration(gen, st)
+}
+
+func (s *rotationSupervisor) ensureVerifiedLiveConfig(gen uint64, st *rotationReapplyState) (rotationLiveConfig, bool) {
 	live := rotationLiveConfig{}
 	if s.state != nil {
 		live = s.state.snapshot()
 	}
-	needSync := live.State != rotationLiveConfigVerified || (gen != 0 && generationPending(gen, st)) || (gen == 0 && !st.unknownGenDone)
+	needSync := live.State != rotationLiveConfigVerified ||
+		(gen != 0 && generationPending(gen, st)) ||
+		(gen == 0 && !st.unknownGenDone)
 	if !needSync && live.Digest != "" && live.Digest != st.lastDigest {
 		needSync = true
 	}
 	if needSync {
 		live = s.syncRingBounded()
 	}
-	if live.State != rotationLiveConfigVerified {
-		return false
-	}
-	if live.Digest != "" {
-		st.lastDigest = live.Digest
-	}
-	pinsApplied, ok := rotationPinsApplied()
-	if !ok || (pinsApplied && !generationPending(gen, st)) {
-		return true
-	}
-	// A core restart drops the in-core balancer overrides while the engine
-	// still reports them applied, so a generation change alone forces the
-	// re-apply (design §4.4); the engine's own flag covers selection changes
-	// the engine has not pinned yet.
+	return live, live.State == rotationLiveConfigVerified
+}
+
+func (s *rotationSupervisor) reapplyCurrentGeneration(gen uint64, st *rotationReapplyState) bool {
 	switch err := s.reapplyPinsBounded(); {
 	case err != nil:
 		outf(s.logWriter(), "rotation: pin reapply failed for core generation %d: %v\n", gen, err)
@@ -402,13 +409,7 @@ func (s *rotationSupervisor) applyReadiness(healthErr error, gen uint64, st *rot
 	if applied, still := rotationPinsApplied(); !still || !applied {
 		return false
 	}
-	// A newer generation may have completed while the re-apply ran; leave it
-	// to the next round (already signalled) so readiness never admits hits
-	// into a restart this round has not covered.
-	if latest := s.gate.Generation(); latest != gen {
-		return false
-	}
-	return true
+	return s.gate.Generation() == gen
 }
 
 // startReadinessPoll launches the single health poller behind the cached

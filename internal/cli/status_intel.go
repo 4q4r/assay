@@ -1339,7 +1339,7 @@ func printSelectionStatus(out io.Writer, p paths, color bool) {
 	for _, n := range sel.Nodes {
 		label := n.Country
 		if label == "" {
-			label = "unknown"
+			label = regionUnknown
 		}
 		byCountry[label]++
 	}

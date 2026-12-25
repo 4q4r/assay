@@ -245,7 +245,9 @@ func (m *Manager) rollbackLocked() bool {
 	}
 	provBak, provBakExists, provBakErr := provenanceBackupForConfigBackup(bak)
 	if provBakErr != nil {
-		_, _ = fmt.Fprintf(m.log, "core: rollback refused — derive provenance backup for %s: %v (keeping current state)\n", bak, provBakErr)
+		_, _ = fmt.Fprintf(m.log,
+			"core: rollback refused — derive provenance backup for %s: %v (keeping current state)\n",
+			bak, provBakErr)
 		return false
 	}
 	if gerr := m.runTestGate(bak); gerr != nil {

@@ -500,7 +500,7 @@ func LiveProvenanceDigest(live []byte) string {
 // WriteLiveProvenance persists a live/candidate provenance record atomically.
 func WriteLiveProvenance(path string, rec *model.LiveProvenance) error {
 	if rec == nil {
-		return fmt.Errorf("live provenance: record is nil")
+		return errors.New("live provenance: record is nil")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err

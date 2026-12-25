@@ -298,7 +298,8 @@ func persistAppliedRender(
 		outf(out, "WARNING: hot-apply succeeded but persisting live.json failed: %v "+
 			"(the next wave re-render converges the disk)\n", err)
 	} else if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
-		outf(out, "WARNING: hot-apply succeeded but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
+		outf(out, "WARNING: hot-apply succeeded but provenance was not persisted (%s); "+
+			"the ring may stay unverified until next activation\n",
 			ownLiveProvenancePath(p))
 	}
 	outf(out, "%s\n", ui.Chip("apply:", fmt.Sprintf(
@@ -488,7 +489,7 @@ func ruleCount(m map[string]any) int {
 // healErrClass names the healing failure class for the fallback banner.
 func healErrClass(err error) string {
 	if err == nil {
-		return "unknown"
+		return regionUnknown
 	}
 	switch hotapply.ProbeFailureKind(err) {
 	case hotapply.CoreDown:

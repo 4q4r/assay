@@ -365,11 +365,12 @@ func (e *Engine) publish(
 			// the re-pin worker moves it to an unused node when one appears.
 			// The old node stays in the used set, so no other slot picks it
 			// up either. Keep eviction marker semantics; never raise pinned.
-			if slot.pendingRepin {
+			switch {
+			case slot.pendingRepin:
 				// Keep eviction marker: unpinned, waiting for an unused node.
 				// The node row stays on the old binding until the worker
 				// re-pins to an unused node.
-			} else if oldTag != cand.Tag {
+			case oldTag != cand.Tag:
 				// Same node, different tag: the slot's binding is stale for the
 				// core override. Overwrite the row and drop the pin so
 				// applyPins re-applies the new tag. Never raise pinned without
@@ -379,7 +380,7 @@ func (e *Engine) publish(
 				slot.needsRepin = true
 				slot.pendingRepin = false
 				slot.evictedByWave = false
-			} else {
+			default:
 				// Same node, same tag: refresh metadata but preserve current
 				// pin state. Do not raise pinned without a core call (R3).
 				slot.node = candidateNode(cand)

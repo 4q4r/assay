@@ -75,8 +75,6 @@ func TestGate(in Input) error {
 // Run executes -test → (optional) backup → retention → atomic replace.
 func Run(in Input) (Result, error) {
 	res := Result{}
-
-	// 1. -test gate on the rendered file (never the live one).
 	if err := TestGate(in); err != nil {
 		return res, err
 	}
@@ -84,65 +82,80 @@ func Run(in Input) (Result, error) {
 
 	provenancePairSet := in.ProvenanceRenderedPath != "" && in.ProvenanceTargetPath != "" && in.ProvenanceBackupBase != ""
 	stamp := time.Now().UTC().Format("20060102-150405")
-
-	// 2. Date-stamped backup of the CURRENT target.
 	if in.Backup {
-		base := in.BackupBase
-		if base == "" {
-			base = filepath.Base(in.TargetPath)
-		}
-		bp, err := backupTargetWithStamp(in.TargetPath, in.BackupDir, base, stamp)
+		bp, err := backupCurrentConfig(in, stamp, provenancePairSet)
 		if err != nil {
-			return res, fmt.Errorf("backup before replace: %w", err)
+			return res, err
 		}
 		res.BackupPath = bp
-		if err := store.KeepNewestBackups(in.BackupDir, base, in.BackupKeep); err != nil {
-			return res, fmt.Errorf("backup retention (backup_keep=%d): %w", in.BackupKeep, err)
-		}
-
-		// Backup live provenance with the same stamp when the target exists.
-		// A missing provenance target is normal on first activation / pre-F5
-		// upgrades; do not fail the activation.
-		if provenancePairSet {
-			if _, statErr := os.Stat(in.ProvenanceTargetPath); statErr == nil {
-				if _, err := backupTargetWithStamp(in.ProvenanceTargetPath, in.BackupDir, in.ProvenanceBackupBase, stamp); err != nil {
-					return res, fmt.Errorf("provenance backup before replace: %w", err)
-				}
-				if err := store.KeepNewestBackups(in.BackupDir, in.ProvenanceBackupBase, in.BackupKeep); err != nil {
-					return res, fmt.Errorf("provenance backup retention (backup_keep=%d): %w", in.BackupKeep, err)
-				}
-			} else if !os.IsNotExist(statErr) {
-				return res, fmt.Errorf("provenance backup before replace: stat %s: %w", in.ProvenanceTargetPath, statErr)
-			}
-		}
 	}
-
-	// 3. Atomic replace: write to a temp file in the target directory, copy
-	// the original mode, fsync, rename over the target.
 	if err := atomicReplace(in.RenderedPath, in.TargetPath); err != nil {
 		return res, fmt.Errorf("atomic replace: %w", err)
 	}
 	res.Replaced = true
-
-	// Promote candidate provenance after the config was replaced. Config is
-	// already live, so promotion failure must not fail activation; the caller
-	// logs a warning when provenance was intended but not persisted.
 	if provenancePairSet {
-		_, err := os.Stat(in.ProvenanceRenderedPath)
-		switch {
-		case err == nil:
-			if err := atomicReplace(in.ProvenanceRenderedPath, in.ProvenanceTargetPath); err != nil {
-				return res, nil
-			}
-			res.ProvenancePersisted = true
-		case os.IsNotExist(err):
-			// Missing rendered provenance => no promotion and no removal of
-			// existing live provenance.
-		default:
-			return res, nil
+		persisted, err := promoteProvenance(in)
+		if err != nil {
+			return res, nil //nolint:nilerr // config already live; provenance promotion failure is warning-only
 		}
+		res.ProvenancePersisted = persisted
 	}
 	return res, nil
+}
+
+func backupCurrentConfig(in Input, stamp string, provenancePairSet bool) (string, error) {
+	base := in.BackupBase
+	if base == "" {
+		base = filepath.Base(in.TargetPath)
+	}
+	bp, err := backupTargetWithStamp(in.TargetPath, in.BackupDir, base, stamp)
+	if err != nil {
+		return "", fmt.Errorf("backup before replace: %w", err)
+	}
+	if err := store.KeepNewestBackups(in.BackupDir, base, in.BackupKeep); err != nil {
+		return "", fmt.Errorf("backup retention (backup_keep=%d): %w", in.BackupKeep, err)
+	}
+	if provenancePairSet {
+		if err := backupProvenanceIfPresent(in, stamp); err != nil {
+			return "", err
+		}
+	}
+	return bp, nil
+}
+
+func promoteProvenance(in Input) (bool, error) {
+	_, err := os.Stat(in.ProvenanceRenderedPath)
+	switch {
+	case err == nil:
+		if err := atomicReplace(in.ProvenanceRenderedPath, in.ProvenanceTargetPath); err != nil {
+			return false, err
+		}
+		return true, nil
+	case os.IsNotExist(err):
+		// Missing rendered provenance => no promotion and no removal of existing live provenance.
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+func backupProvenanceIfPresent(in Input, stamp string) error {
+	_, statErr := os.Stat(in.ProvenanceTargetPath)
+	if os.IsNotExist(statErr) {
+		return nil
+	}
+	if statErr != nil {
+		return fmt.Errorf("provenance backup before replace: stat %s: %w", in.ProvenanceTargetPath, statErr)
+	}
+	if _, err := backupTargetWithStamp(
+		in.ProvenanceTargetPath, in.BackupDir, in.ProvenanceBackupBase, stamp,
+	); err != nil {
+		return fmt.Errorf("provenance backup before replace: %w", err)
+	}
+	if err := store.KeepNewestBackups(in.BackupDir, in.ProvenanceBackupBase, in.BackupKeep); err != nil {
+		return fmt.Errorf("provenance backup retention (backup_keep=%d): %w", in.BackupKeep, err)
+	}
+	return nil
 }
 
 func xrayTest(in Input) error {
@@ -214,10 +227,6 @@ func xrayTest(in Input) error {
 // cmd.Run(); tests inject a synthetic start error to pin the classifier
 // deterministically (no process, genuinely expired deadline).
 var runGate = func(cmd *exec.Cmd) error { return cmd.Run() }
-
-func backupTarget(target, backupDir, base string) (string, error) {
-	return backupTargetWithStamp(target, backupDir, base, time.Now().UTC().Format("20060102-150405"))
-}
 
 func backupTargetWithStamp(target, backupDir, base, stamp string) (string, error) {
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {

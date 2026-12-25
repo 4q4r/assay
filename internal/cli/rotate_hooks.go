@@ -106,7 +106,8 @@ func (s *rotationState) setStatus(next rotationLiveConfig) {
 			s.logf("rotation: live-config provenance verified (%s, %d nodes)\n", next.Source, next.Nodes)
 			return
 		}
-		s.logf("rotation: live-config provenance %s — %s; rotation refuses until a verified activation is available\n", next.State, next.Reason)
+		s.logf("rotation: live-config provenance %s — %s; rotation refuses until a verified activation is available\n",
+			next.State, next.Reason)
 	}
 }
 
@@ -133,6 +134,8 @@ func (s *rotationState) liveConfigStatus() rotate.LiveConfigStatus {
 			out.WrittenAt = good.WrittenAt.UTC().Format(time.RFC3339)
 			out.Nodes = good.Nodes
 		}
+	case rotationLiveConfigUnknown, rotationLiveConfigAbsent, rotationLiveConfigStale, rotationLiveConfigUnpersist:
+		// no extra metadata
 	}
 	return out
 }
@@ -156,7 +159,9 @@ func geoByNodeKey(nodes []*model.Node, geoRecs []*model.GeoRecord) map[string]*m
 	return byKey
 }
 
-func (s *rotationState) feedVerified(sel *model.Selection, geoByKey map[string]*model.GeoRecord, liveTags []string, meta rotationLiveConfig) {
+func (s *rotationState) feedVerified(
+	sel *model.Selection, geoByKey map[string]*model.GeoRecord, liveTags []string, meta rotationLiveConfig,
+) {
 	if s == nil || s.engine == nil || sel == nil {
 		return
 	}
@@ -179,7 +184,10 @@ func (s *rotationState) feedFromProvenance(ctx context.Context) rotationLiveConf
 	}
 	livePath := ownLivePath(s.paths)
 	if stream.CoreUnpersisted(livePath) {
-		st := rotationLiveConfig{State: rotationLiveConfigUnpersist, Reason: "streaming changed the running core; live.json is not authoritative"}
+		st := rotationLiveConfig{
+			State:  rotationLiveConfigUnpersist,
+			Reason: "streaming changed the running core; live.json is not authoritative",
+		}
 		s.markUnverified(st.State, st.Reason)
 		return st
 	}
@@ -236,13 +244,18 @@ func (s *rotationState) feedFromProvenance(ctx context.Context) rotationLiveConf
 
 // reconcileRotationAfterApply is the streaming coordinator's durable OnApply
 // hook. It feeds only verified provenance-aligned selections (F5 R4/R8).
-func reconcileRotationAfterApply(sel *model.Selection, geoByKey map[string]*model.GeoRecord, applied map[string]bool, liveSHA256 string) {
+func reconcileRotationAfterApply(
+	sel *model.Selection, geoByKey map[string]*model.GeoRecord, applied map[string]bool, liveSHA256 string,
+) {
 	state := currentRotationState()
 	if state == nil || sel == nil {
 		return
 	}
 	if stream.CoreUnpersisted(ownLivePath(state.paths)) {
-		state.markUnverified(rotationLiveConfigUnpersist, "streaming changed the running core; live.json is not authoritative")
+		state.markUnverified(
+			rotationLiveConfigUnpersist,
+			"streaming changed the running core; live.json is not authoritative",
+		)
 		return
 	}
 	raw, err := os.ReadFile(ownLivePath(state.paths))

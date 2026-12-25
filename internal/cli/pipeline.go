@@ -920,12 +920,10 @@ var probeRunStage = probe.RunWithBatchFactory
 // config. Each failure prints exactly one loud line; the wave continues and
 // the tail stays authoritative (design §4.7). On success the classifier
 // report sink and the probe settle seam are wired to the session.
-//
-//nolint:ireturn // the narrow seam interface is the contract the wiring tests fake
 func verifiedStreamingPrior(p paths) (*model.Selection, string, error) {
 	livePath := ownLivePath(p)
 	if stream.CoreUnpersisted(livePath) {
-		return nil, "", fmt.Errorf("live config provenance unverified (unpersisted marker)")
+		return nil, "", errors.New("live config provenance unverified (unpersisted marker)")
 	}
 	raw, err := os.ReadFile(livePath)
 	if err != nil {
@@ -936,16 +934,17 @@ func verifiedStreamingPrior(p paths) (*model.Selection, string, error) {
 		return nil, "", fmt.Errorf("read live provenance: %w", err)
 	}
 	if prov == nil {
-		return nil, "", fmt.Errorf("live config provenance missing")
+		return nil, "", errors.New("live config provenance missing")
 	}
 	digest := store.LiveProvenanceDigest(raw)
 	if prov.LiveSHA256 == "" || prov.LiveSHA256 != digest {
-		return nil, "", fmt.Errorf("live config provenance stale (digest mismatch)")
+		return nil, "", errors.New("live config provenance stale (digest mismatch)")
 	}
 	sel := prov.Selection
 	return &sel, digest, nil
 }
 
+//nolint:ireturn // the narrow seam interface is the contract the wiring tests fake
 func openStreamingSession(
 	cmd *cobra.Command, cfg *config.Config, p paths, nodes []*model.Node,
 	ka map[string]store.KnownAliveRecord, waveSeq uint64, clf *geo.Classifier, opts *probe.Options,
@@ -1551,20 +1550,9 @@ func runRenderOwnTarget(
 	sel *model.Selection, byKey map[string]*model.Node, geoByKey map[string]*model.GeoRecord,
 ) error {
 	out := cmd.OutOrStdout()
-	// D7 empty-pool layer: no candidate may outlive its wave — a stale one
-	// would let the activate stage re-activate an OLD pool over the
-	// last-good config.
-	if len(sel.Nodes) == 0 {
-		if err := os.Remove(ownCandidatePath(p)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale activation candidate: %w", err)
-		}
-		if err := os.Remove(ownCandidateProvenancePath(p)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale activation candidate provenance: %w", err)
-		}
-		if _, statErr := os.Stat(ownLivePath(p)); statErr == nil {
-			outf(out, "render: empty selection — keeping last-good core config\n")
-			return nil
-		}
+	keepLastGood, err := pruneEmptyCandidate(out, p, sel)
+	if err != nil || keepLastGood {
+		return err
 	}
 	renderKnobs, err := ownRenderKnobs(cfg)
 	if err != nil {
@@ -1575,46 +1563,65 @@ func runRenderOwnTarget(
 	if err != nil {
 		return err
 	}
-	// S6 (the T3 M1 widening, folded into this task): a domain route whose
-	// target balancer did not render degrades to block — fail-closed AND
-	// loud, the same WARNING grammar the template path uses.
 	for _, b := range warnings {
 		outf(out, "WARNING: %s\n", b)
 	}
 	if err := os.MkdirAll(filepath.Join(p.dataDir, "rendered"), 0o750); err != nil {
 		return err
 	}
-	target := ownCandidatePath(p)
-	if len(sel.Nodes) == 0 {
-		// Bootstrap: no prior live config — the D7 artifact goes straight to
-		// the live path so the core manager can spawn (S2, daemon start).
-		target = ownLivePath(p)
-	}
-	// Same atomic 0600 write as the template artifact: the own config carries
-	// the same pool node credentials.
-	if err := store.WriteFileAtomic(target, func(f *os.File) error {
-		_, err := f.Write(own)
-		return err
-	}); err != nil {
+	target := ownRenderTarget(p, sel)
+	if err := store.WriteFileAtomic(target, func(f *os.File) error { _, err := f.Write(own); return err }); err != nil {
 		return err
 	}
-	if len(sel.Nodes) > 0 {
-		prov := &model.LiveProvenance{
-			Schema:     model.LiveProvenanceSchema,
-			LiveSHA256: store.LiveProvenanceDigest(own),
-			Source:     model.LiveProvenanceSourceActivation,
-			WrittenAt:  time.Now().UTC(),
-			Selection:  *sel,
-		}
-		if err := store.WriteLiveProvenance(ownCandidateProvenancePath(p), prov); err != nil {
-			return fmt.Errorf("write candidate provenance %s: %w", ownCandidateProvenancePath(p), err)
-		}
+	if err := maybeWriteCandidateProvenance(p, sel, own); err != nil {
+		return err
 	}
 	if len(sel.Nodes) == 0 {
 		outf(out, "render bootstrap: empty pool fail-closed (catch-all → block) → %s\n", target)
 	} else {
 		outf(out, "render own config: %d pool outbounds → %s (the activate stage replaces the live core config on change)\n",
 			len(sel.Nodes), target)
+	}
+	return nil
+}
+
+func pruneEmptyCandidate(out io.Writer, p paths, sel *model.Selection) (bool, error) {
+	if len(sel.Nodes) != 0 {
+		return false, nil
+	}
+	if err := os.Remove(ownCandidatePath(p)); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("remove stale activation candidate: %w", err)
+	}
+	if err := os.Remove(ownCandidateProvenancePath(p)); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("remove stale activation candidate provenance: %w", err)
+	}
+	if _, statErr := os.Stat(ownLivePath(p)); statErr == nil {
+		outf(out, "render: empty selection — keeping last-good core config\n")
+		return true, nil
+	}
+	return false, nil
+}
+
+func ownRenderTarget(p paths, sel *model.Selection) string {
+	if len(sel.Nodes) == 0 {
+		return ownLivePath(p)
+	}
+	return ownCandidatePath(p)
+}
+
+func maybeWriteCandidateProvenance(p paths, sel *model.Selection, own []byte) error {
+	if len(sel.Nodes) == 0 {
+		return nil
+	}
+	prov := &model.LiveProvenance{
+		Schema:     model.LiveProvenanceSchema,
+		LiveSHA256: store.LiveProvenanceDigest(own),
+		Source:     model.LiveProvenanceSourceActivation,
+		WrittenAt:  time.Now().UTC(),
+		Selection:  *sel,
+	}
+	if err := store.WriteLiveProvenance(ownCandidateProvenancePath(p), prov); err != nil {
+		return fmt.Errorf("write candidate provenance %s: %w", ownCandidateProvenancePath(p), err)
 	}
 	return nil
 }
@@ -2808,56 +2815,83 @@ func runActivateStageWithStop(
 ) error {
 	out := cmd.OutOrStdout()
 	p := newPaths(cfg)
-	// Loud stage boundary (W12, keyed on the Configless marker since the
-	// external mode died): activation drives the core lifecycle, which
-	// belongs to a configured deployment.
 	if cfg.Configless {
 		return config.ConfiglessBoundaryError("activate")
 	}
-	if mgr == nil {
-		var release func()
-		var aerr error
-		mgr, release, aerr = acquireStageManager(cfg, p, out)
-		if aerr != nil {
-			return aerr
-		}
+	var release func()
+	var err error
+	mgr, release, err = ensureActivateManager(cfg, p, out, mgr)
+	if err != nil {
+		return err
+	}
+	if release != nil {
 		defer release()
 	}
 
-	// A streaming cycle can change the running core and fail before writing
-	// live.json/selection.json. Its crash-safe marker forces the activation
-	// stage to reconcile the core even when the candidate bytes equal live.
 	forceReconcile := stream.CoreUnpersisted(ownLivePath(p))
-	candidate, err := os.ReadFile(ownCandidatePath(p))
-	if os.IsNotExist(err) {
-		return activateMissingCandidate(out, mgr, ownLivePath(p), forceReconcile)
+	candidate, done, err := readActivateCandidate(out, mgr, p, forceReconcile)
+	if err != nil || done {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("activate: read candidate %s: %w", ownCandidatePath(p), err)
-	}
-	live, liveErr := os.ReadFile(ownLivePath(p))
-	if liveErr == nil && !forceReconcile {
-		handled, herr := activateHotOrNoop(cmd, cfg, p, mgr, candidate, live)
-		if herr != nil {
-			return herr
-		}
-		if handled {
-			return nil
-		}
+	handled, err := maybeActivateHotOrNoop(cmd, cfg, p, mgr, candidate, forceReconcile)
+	if err != nil || handled {
+		return err
 	}
 
-	// L10: the -test gate runs on the CANDIDATE (never the live config)
-	// through the SINGLE core binary knob (S1) — a bad config never reaches
-	// the live path. The managed binary resolves its assets from the managed
-	// asset dir (S6); a system override resolves its own.
+	res, err := runActivateReplace(cmd, cfg, p, candidate)
+	if err != nil {
+		return err
+	}
+	pidBefore := readCorePID(p.dataDir)
+	if err := restartAfterActivation(mgr, p); err != nil {
+		return err
+	}
+	finalizeActivationRestart(cmd, out, p, mgr, candidate, res, pidBefore, forceReconcile, stop)
+	return nil
+}
+
+func ensureActivateManager(
+	cfg *config.Config, p paths, out io.Writer, mgr *core.Manager,
+) (*core.Manager, func(), error) {
+	if mgr != nil {
+		return mgr, nil, nil
+	}
+	m, release, err := acquireStageManager(cfg, p, out)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, release, nil
+}
+
+func readActivateCandidate(out io.Writer, mgr *core.Manager, p paths, forceReconcile bool) ([]byte, bool, error) {
+	candidate, err := os.ReadFile(ownCandidatePath(p))
+	if os.IsNotExist(err) {
+		return nil, true, activateMissingCandidate(out, mgr, ownLivePath(p), forceReconcile)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("activate: read candidate %s: %w", ownCandidatePath(p), err)
+	}
+	return candidate, false, nil
+}
+
+func maybeActivateHotOrNoop(
+	cmd *cobra.Command, cfg *config.Config, p paths, mgr *core.Manager, candidate []byte, forceReconcile bool,
+) (bool, error) {
+	live, err := os.ReadFile(ownLivePath(p))
+	if err != nil || forceReconcile {
+		return false, nil //nolint:nilerr // missing/unreadable live config means no hot/noop short-circuit
+	}
+	return activateHotOrNoop(cmd, cfg, p, mgr, candidate, live)
+}
+
+func runActivateReplace(cmd *cobra.Command, cfg *config.Config, p paths, _ []byte) (activate.Result, error) {
+	_, liveErr := os.Stat(ownLivePath(p))
 	res, err := activate.Run(activate.Input{
-		RenderedPath: ownCandidatePath(p),
-		TargetPath:   ownLivePath(p),
-		XrayBin:      coreXrayBin(cfg),
-		AssetDir:     coreAssetDir(cfg, p),
-		BackupDir:    p.backupDir,
-		// No prior live config on the very first activation — nothing to
-		// back up yet (the backup exists from the second activation on).
+		RenderedPath:           ownCandidatePath(p),
+		TargetPath:             ownLivePath(p),
+		XrayBin:                coreXrayBin(cfg),
+		AssetDir:               coreAssetDir(cfg, p),
+		BackupDir:              p.backupDir,
 		Backup:                 liveErr == nil,
 		BackupBase:             ownConfigBackupBase,
 		TestTimeout:            activateTestTimeout(cfg),
@@ -2867,28 +2901,26 @@ func runActivateStageWithStop(
 		ProvenanceBackupBase:   ownProvenanceBackupBase,
 	})
 	if err != nil {
-		return err
+		return activate.Result{}, err
 	}
 	if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
-		outf(out, "WARNING: activate: live config replaced but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
-			ownLiveProvenancePath(p))
+		outf(cmd.OutOrStdout(), "WARNING: activate: live config replaced but provenance was not persisted (%s); "+
+			"the ring may stay unverified until next activation\n", ownLiveProvenancePath(p))
 	}
+	return res, nil
+}
 
-	// The pid transition is OBSERVED before the restart leg (the hot-apply
-	// state mirror's before-half; a first activation has no pidfile — pid 0
-	// reads honestly as "no prior pid"). The core restarts ON the replaced
-	// live config. The ctx is deliberately NON-canceling (C4): the exec path
-	// kills the child on ctx cancellation, and the core must outlive this
-	// stage (and a one-shot process entirely — A2 reparenting + pidfile
-	// adoption); shutdown goes through Stop.
-	pidBefore := readCorePID(p.dataDir)
+func restartAfterActivation(mgr *core.Manager, p paths) error {
 	if rerr := mgr.Restart(context.Background()); rerr != nil {
-		return fmt.Errorf("activate: core restart failed (the replaced config %s is on disk): %w",
-			ownLivePath(p), rerr)
+		return fmt.Errorf("activate: core restart failed (the replaced config %s is on disk): %w", ownLivePath(p), rerr)
 	}
+	return nil
+}
 
-	// The full path is also the streaming reconcile: the core now runs the
-	// authoritative live config, so the crash-safe marker can go.
+func finalizeActivationRestart(
+	cmd *cobra.Command, out io.Writer, p paths, mgr *core.Manager, candidate []byte,
+	res activate.Result, pidBefore int, forceReconcile bool, stop <-chan struct{},
+) {
 	if forceReconcile {
 		if cerr := stream.ClearUnpersistedMarker(ownLivePath(p)); cerr != nil {
 			outf(out, "WARNING: activate: clearing the streaming reconcile marker failed: %v "+
@@ -2897,29 +2929,16 @@ func runActivateStageWithStop(
 			outf(out, "activate: reconciled the core after a streaming cycle changed it without persisting live.json\n")
 		}
 	}
-
 	outf(out, "%s\nbackup: %s\ndiff summary: %d pool nodes in the active set\n",
 		ui.Chip("activation complete:", fmt.Sprintf("%s replaced from %s",
 			ownLivePath(p), ownCandidatePath(p)), stageColor(cmd)),
 		orNone(res.BackupPath), selectionSize(p.selection))
-
-	// The hot-apply state mirror (the T5 status surface): the restart is
-	// recorded with the observed pid transition — the honest supervision
-	// parity (hot and restart activations both leave the last-apply state).
 	recordWaveHotApplyState(p.dataDir, out, &hotapply.State{
 		Mode:      hotapply.ModeRestart,
 		PIDBefore: pidBefore,
 		PIDAfter:  readCorePID(p.dataDir),
 	})
-
-	// D8: the strike counter eats ONLY post-activation health checks (C3) —
-	// K consecutive failures roll back to the newest dated backup through
-	// the manager. WaitHealthy gives the restarted core's observatory its
-	// source-derived warm-up window (bounded, interruptible by stop) before
-	// declaring a failure. A failed health is report-only: the wave completes
-	// (the rollback, not the wave, is the remedy).
 	runPostActivateHealth(cmd, out, mgr, candidate, stop)
-	return nil
 }
 
 // postActivateHealthChecker is the consumer-side seam for the post-activation
@@ -3070,7 +3089,10 @@ func promoteProvenanceIfNeeded(out io.Writer, p paths, live []byte) error {
 		return fmt.Errorf("decode candidate provenance %s: %w", candidateProv, err)
 	}
 	if prov.LiveSHA256 == "" || prov.LiveSHA256 != liveDigest {
-		return fmt.Errorf("candidate provenance %s digest %q does not match live config digest %q", candidateProv, prov.LiveSHA256, liveDigest)
+		return fmt.Errorf(
+			"candidate provenance %s digest %q does not match live config digest %q",
+			candidateProv, prov.LiveSHA256, liveDigest,
+		)
 	}
 	liveProvPath := ownLiveProvenancePath(p)
 	liveProv, err := store.ReadLiveProvenance(liveProvPath)
@@ -3118,6 +3140,9 @@ var newWaveHotClient = func(cfg *config.Config) hotApplyClient {
 // caller returns); hotDone=false sends the wave down the full activate
 // path; a non-nil error fails the stage (only the pre-API gate failure
 // reaches here).
+//
+//nolint:cyclop // wave hot-apply orchestration with fail-closed fallbacks.
+//nolint:cyclop // orchestrates gate/lock/probe/apply/heal/persist with fail-closed fallbacks.
 func runWaveHotApply(
 	cmd *cobra.Command, cfg *config.Config, p paths, live, candidate []byte,
 ) (bool, error) {
@@ -3235,7 +3260,8 @@ func runWaveHotApply(
 		outf(out, "WARNING: hot-apply succeeded but persisting live.json failed: %v "+
 			"(the next wave re-render converges the disk)\n", err)
 	} else if _, statErr := os.Stat(ownCandidateProvenancePath(p)); statErr == nil && !res.ProvenancePersisted {
-		outf(out, "WARNING: hot-apply: live config replaced but provenance was not persisted (%s); the ring may stay unverified until next activation\n",
+		outf(out, "WARNING: hot-apply: live config replaced but provenance was not persisted (%s); "+
+			"the ring may stay unverified until next activation\n",
 			ownLiveProvenancePath(p))
 	}
 
