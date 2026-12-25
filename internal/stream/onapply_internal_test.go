@@ -6,13 +6,14 @@ package stream
 // read of its own. A nil hook is inert.
 
 import (
-	"assay/internal/model"
 	"context"
 	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"assay/internal/model"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

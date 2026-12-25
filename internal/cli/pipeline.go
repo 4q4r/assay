@@ -1499,8 +1499,10 @@ func ownCandidateProvenancePath(p paths) string {
 	return filepath.Join(p.dataDir, "rendered", "candidate-selection.json")
 }
 
-const ownConfigBackupBase = "config.json"
-const ownProvenanceBackupBase = "config-selection.json"
+const (
+	ownConfigBackupBase     = "config.json"
+	ownProvenanceBackupBase = "config-selection.json"
+)
 
 // ownRenderKnobs is the surviving [render] knob set the own config consumes
 // (the C-1 lesson: every consumer names its knobs explicitly — no silent
