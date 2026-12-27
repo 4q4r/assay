@@ -619,6 +619,69 @@ func TestStrikesResetOnHealthy(t *testing.T) {
 	assert.Equal(t, string(backup), string(restored), "rollback must restore the backup byte-identically")
 }
 
+// TestHealthyTreatsAnyHTTPResponseAsAlive pins the owner decision "1": an
+// HTTP response of any status from the target proves the outbound path works
+// (the NL exits answer the health URL with a Cloudflare challenge 403). A
+// parsed response — 403, 429 and 500 included — must pass Healthy and must
+// never feed the D8 strike counter or a rollback.
+func TestHealthyTreatsAnyHTTPResponseAsAlive(t *testing.T) {
+	statuses := []struct {
+		name   string
+		status int
+		port   int
+	}{
+		{name: "forbidden 403", status: http.StatusForbidden, port: 23100},
+		{name: "too many requests 429", status: http.StatusTooManyRequests, port: 23102},
+		{name: "internal server error 500", status: http.StatusInternalServerError, port: 23104},
+	}
+	for _, tc := range statuses {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			writeLiveFixture(t, dataDir, tc.port, "health-any-http-response")
+
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer site.Close()
+
+			m := newTestManager(t, config.CoreConfig{SocksPort: tc.port, RollbackStrikes: 3}, dataDir, &syncBuffer{})
+			m.healthURL = site.URL
+			require.NoError(t, m.EnsureRunning(context.Background()))
+
+			require.NoError(t, m.Healthy(context.Background()),
+				"an HTTP %d response proves the outbound path works", tc.status)
+			assert.False(t, m.RecordHealth(nil), "an HTTP response must never roll back")
+			h, herr := ReadHealthState(dataDir)
+			require.NoError(t, herr)
+			require.NotNil(t, h)
+			assert.Equal(t, 0, h.Strikes, "an HTTP response must never strike")
+			assert.True(t, h.LastHealthy)
+		})
+	}
+}
+
+// TestHealthyFailsWithoutHTTPResponse pins the negative half of the contract:
+// a socks peer that accepts the CONNECT but produces no HTTP response
+// (blackhole EOF) is still a failed health check.
+func TestHealthyFailsWithoutHTTPResponse(t *testing.T) {
+	dataDir := t.TempDir()
+	const port = 23106
+	writeLiveFixture(t, dataDir, port, fakeBlackholeMarker)
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer site.Close()
+
+	m := newTestManager(t, config.CoreConfig{SocksPort: port, RollbackStrikes: 3}, dataDir, &syncBuffer{})
+	m.healthURL = site.URL
+	require.NoError(t, m.EnsureRunning(context.Background()))
+
+	err := m.Healthy(context.Background())
+	require.Error(t, err, "a socks peer that produces no HTTP response must fail health")
+	assert.Contains(t, err.Error(), "outbound fetch: no HTTP response")
+}
+
 // TestRollbackRunsTestGate (brief test 5): a newest backup that fails the
 // `-test` gate refuses the rollback loud — the previous live config stays on
 // disk, the core keeps running on it, and the refusal names the failed

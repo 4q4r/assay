@@ -984,7 +984,10 @@ func PIDAlive(pid int) bool {
 // fetchThroughSocks performs health leg 2 on an already-dialed socks
 // inbound: RFC 1928 no-auth handshake, CONNECT to the URL's host:port,
 // then one plain HTTP GET (the health fetch is plain HTTP by contract —
-// generate_204 needs no TLS; a status below 400 is healthy).
+// generate_204 needs no TLS). Any parsed HTTP response counts as proof the
+// outbound path works — an HTTP status from the target (e.g. a 403
+// challenge or a 5xx) still proves the tunnel carried the exchange — while
+// the absence of an HTTP response (dial, SOCKS, write or read errors) fails.
 func fetchThroughSocks(ctx context.Context, conn net.Conn, rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -1021,9 +1024,6 @@ func fetchThroughSocks(ctx context.Context, conn net.Conn, rawURL string) error 
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("core: health leg 2 — outbound fetch returned HTTP %d", resp.StatusCode)
-	}
 	return nil
 }
 
