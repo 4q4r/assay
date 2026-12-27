@@ -303,7 +303,7 @@ func TestCountryCaseVariantsServiceTiersMerge(t *testing.T) {
 		byHost[host] = gr
 	}
 	add("pool-us-01", "US", "us1.example.com")
-	add("pool-us-02", "us", "us2.example.com")
+	add("pool-us-02", "Us", "us2.example.com")
 
 	m := doRenderGeo(t, nodes, &model.Selection{Nodes: sel}, geoEvidence(nodes, byHost))
 
@@ -402,11 +402,14 @@ func TestReservedCountryCodeSkippedInPerCountryInbounds(t *testing.T) {
 func TestReservedUnknownCleanCodeDoesNotClaimUnknownCleanTier(t *testing.T) {
 	nXx, sXx, gXx := mkUnlocked(t, "pool-xx-01", "", "", "xx1.example.com", true, 5,
 		"", "", "")
-	nReserved, sReserved, _ := mkUnlocked(t, "pool-unknown_clean-01", "unknown_clean", "", "uc1.example.com",
-		false, 5, "", "", "")
+	nReserved, sReserved, gReserved := mkUnlocked(t, "pool-unknown_clean-01", "unknown_clean", "", "uc1.example.com",
+		false, 5, model.UnlockYes, model.UnlockYes, "")
 	nodes := []*model.Node{nXx, nReserved}
 	sel := &model.Selection{Nodes: []model.SelectedNode{sXx, sReserved}}
-	geo := geoEvidence(nodes, map[string]model.GeoRecord{"xx1.example.com": gXx})
+	geo := geoEvidence(nodes, map[string]model.GeoRecord{
+		"xx1.example.com": gXx,
+		"uc1.example.com": gReserved,
+	})
 	b, warnings, err := render.RenderOwnConfig(sel, ownCore(), nil, ownByKey(nodes), geo, render.Config{})
 	require.NoError(t, err)
 	var m map[string]any
@@ -415,6 +418,10 @@ func TestReservedUnknownCleanCodeDoesNotClaimUnknownCleanTier(t *testing.T) {
 	assert.Contains(t, warnings,
 		`render: country code "unknown_clean" skipped — collides with reserved global balancer tag space`)
 	assert.Empty(t, duplicateBalancerTags(t, m))
+	assert.Nil(t, balancerByTag(t, m, "pool_unknown_clean_chatgpt"),
+		"a reserved country code must not produce scoped chatgpt service tiers")
+	assert.Nil(t, balancerByTag(t, m, "pool_unknown_clean_netflix"),
+		"a reserved country code must not produce scoped netflix service tiers")
 	clean := balancerByTag(t, m, "pool_unknown_clean")
 	require.NotNil(t, clean, "the unknown-geo clean tier keeps the pool_unknown_clean tag")
 	assert.Equal(t, []any{"pool-xx-01"}, clean["selector"],
