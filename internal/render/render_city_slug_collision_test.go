@@ -1,6 +1,7 @@
 package render_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -149,6 +150,108 @@ func TestRouteTargetedCityServiceTierWidensUnderMergedCityTag(t *testing.T) {
 		"the route target resolves — it must not silently degrade to block")
 }
 
+// TestCountryCaseVariantsMergeIntoOneBalancer pins the country-key
+// normalization: raw SelectedNode.Country keys ("US" / "us") used to bucket
+// separately while the tag functions lowercased both, emitting the same
+// balancer tag twice (the xray "duplicate balancer tag" refusal) and a
+// country selector in the wrong case ("pool-US-"). Every country tier must be
+// ONE balancer over both spellings.
+func TestCountryCaseVariantsMergeIntoOneBalancer(t *testing.T) {
+	n1, s1 := mkSelected(t, "pool-us-01", "US", "New York", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	n2, s2 := mkSelected(t, "pool-us-02", "us", "New York", "us2.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	m := doRender(t, []*model.Node{n1, n2}, &model.Selection{Nodes: []model.SelectedNode{s1, s2}})
+
+	assert.Empty(t, duplicateBalancerTags(t, m),
+		"country case variants share one lowercased tag namespace — no duplicates")
+	country := balancerByTag(t, m, "pool_us")
+	require.NotNil(t, country, "country balancer renders once for both spellings")
+	assert.Equal(t, []any{"pool-us-"}, country["selector"],
+		"country selector matches the lowercased outbound tags, not the raw spelling")
+	assert.Equal(t, "pool_all", country["fallbackTag"])
+	clean := balancerByTag(t, m, "pool_us_clean")
+	require.NotNil(t, clean, "clean country tier renders once")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, clean["selector"],
+		"clean country tier widened once over the merged country bucket")
+	assert.Equal(t, "pool_us", clean["fallbackTag"])
+	city := balancerByTag(t, m, "pool_us_new_york")
+	require.NotNil(t, city, "city tier forms from the merged country+city bucket")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, city["selector"])
+	assert.Equal(t, "pool_us", city["fallbackTag"])
+}
+
+// TestCityNamedCleanDoesNotCollideWithCountryCleanTier pins the reserved
+// city-slug escape end-to-end: model.CitySlug("Clean") is "clean", which used
+// to emit pool_us_clean for the city — the exact tag of the country clean
+// tier (and pool_us_clean_clean, the city's clean tier). Both must render as
+// distinct tags with unique names.
+func TestCityNamedCleanDoesNotCollideWithCountryCleanTier(t *testing.T) {
+	var nodes []*model.Node
+	var sel []model.SelectedNode
+	byHost := map[string]model.GeoRecord{}
+	addClean := func(tag, host string) {
+		n, sn, gr := mkUnlocked(t, tag, "us", "Clean", host, true, 5,
+			model.UnlockYes, model.UnlockYes, "")
+		nodes = append(nodes, n)
+		sel = append(sel, sn)
+		byHost[host] = gr
+	}
+	addClean("pool-us-01", "us1.example.com")
+	addClean("pool-us-02", "us2.example.com")
+	dirty, snDirty := mkSelected(t, "pool-us-03", "us", "New York", "us3.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nodes = append(nodes, dirty)
+	sel = append(sel, snDirty)
+	m := doRenderGeo(t, nodes, &model.Selection{Nodes: sel}, geoEvidence(nodes, byHost))
+
+	cityTag := model.CityBalancerTag("us", "Clean")
+	require.NotEqual(t, model.CleanCountryBalancerTag("us"), cityTag,
+		"the city named Clean must not claim the country clean tag")
+	require.NotEqual(t, model.CityBalancerTag("us", "Clean"), model.CleanCityBalancerTag("us", "Clean"))
+
+	country := balancerByTag(t, m, "pool_us_clean")
+	require.NotNil(t, country, "country clean tier renders")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, country["selector"],
+		"country clean tier keeps its own selector")
+	assert.Equal(t, "pool_us", country["fallbackTag"])
+
+	city := balancerByTag(t, m, cityTag)
+	require.NotNil(t, city, "the city named Clean renders under its escaped tag %s", cityTag)
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, city["selector"])
+	assert.Equal(t, "pool_us", city["fallbackTag"])
+
+	cleanCity := balancerByTag(t, m, model.CleanCityBalancerTag("us", "Clean"))
+	require.NotNil(t, cleanCity, "the clean city tier renders under its escaped tag")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, cleanCity["selector"])
+	require.NotNil(t, balancerByTag(t, m, cityTag+"_chatgpt"), "city chatgpt tier renders")
+	require.NotNil(t, balancerByTag(t, m, cityTag+"_netflix"), "city netflix tier renders")
+
+	assert.Empty(t, duplicateBalancerTags(t, m),
+		"every tier of the city named Clean must be distinct from the country tiers")
+}
+
+// TestReservedCountryCodeDoesNotClaimGlobalBalancer pins the reserved-code
+// skip: a malformed country code that would render a global balancer tag
+// ("all" -> pool_all, "unknown" -> pool_unknown) must not replace the global
+// names with its own selector; the render warns and keeps the global tier.
+func TestReservedCountryCodeDoesNotClaimGlobalBalancer(t *testing.T) {
+	nAll, sAll := mkSelected(t, "pool-all-01", "all", "Nowhere", "all1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nUs, sUs := mkSelected(t, "pool-us-01", "us", "Now York", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	m, warnings := doOwnRender(t, []*model.Node{nAll, nUs},
+		&model.Selection{Nodes: []model.SelectedNode{sAll, sUs}}, nil)
+
+	all := balancerByTag(t, m, model.PoolAllBalancerTag)
+	require.NotNil(t, all, "the global pool_all balancer renders")
+	assert.Equal(t, []any{"pool-"}, all["selector"], "global selector stays pool- (not pool-all-)")
+	assert.Equal(t, "block", all["fallbackTag"])
+	assert.Contains(t, warnings,
+		`render: country code "all" skipped — collides with reserved global balancer tag space`)
+	assert.Empty(t, duplicateBalancerTags(t, m))
+}
+
 // TestCitylessNodesDoNotFormUnknownCityTier pins the empty-city rule of
 // cityBucketKey: a node with no city keeps the empty bucket key (the country
 // scope), so no city tier is ever formed for it. CitySlug("") is "unknown", so
@@ -182,4 +285,145 @@ func TestCitylessNodesDoNotFormUnknownCityTier(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCountryCaseVariantsServiceTiersMerge pins country-key normalization on
+// the service-quality tiers: raw "US" / "us" country spellings share one
+// lowercased country+city bucket, so the country and city chatgpt/netflix
+// balancers render once over both nodes — never as duplicate tags.
+func TestCountryCaseVariantsServiceTiersMerge(t *testing.T) {
+	var nodes []*model.Node
+	var sel []model.SelectedNode
+	byHost := map[string]model.GeoRecord{}
+	add := func(tag, cc, host string) {
+		n, sn, gr := mkUnlocked(t, tag, cc, "New York", host, true, 5,
+			model.UnlockYes, model.UnlockYes, "")
+		nodes = append(nodes, n)
+		sel = append(sel, sn)
+		byHost[host] = gr
+	}
+	add("pool-us-01", "US", "us1.example.com")
+	add("pool-us-02", "Us", "us2.example.com")
+
+	m := doRenderGeo(t, nodes, &model.Selection{Nodes: sel}, geoEvidence(nodes, byHost))
+
+	assert.Empty(t, duplicateBalancerTags(t, m))
+	both := []any{"pool-us-01", "pool-us-02"}
+	for _, tier := range []string{
+		"pool_us_chatgpt",
+		"pool_us_netflix",
+		"pool_us_new_york_chatgpt",
+		"pool_us_new_york_netflix",
+	} {
+		bal := balancerByTag(t, m, tier)
+		require.NotNil(t, bal, "tier %s renders once for both case spellings", tier)
+		assert.Equal(t, both, bal["selector"], "tier %s spans both case spellings", tier)
+		assert.Equal(t, "pool_us", bal["fallbackTag"], "tier %s chains to its parent country", tier)
+	}
+}
+
+// TestUnknownPseudoCodeXXMapsToUnknownBalancer pins the xx pseudo-code
+// contract: a literal "XX" country is the unknown-geo pseudo-location, never
+// a real country bucket — it folds into pool_unknown (no pool_xx balancer)
+// and its per-country inbound in-xx routes to pool_unknown.
+func TestUnknownPseudoCodeXXMapsToUnknownBalancer(t *testing.T) {
+	nXX, sXX := mkSelected(t, "pool-xx-01", "XX", "", "xx1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nUs, sUs := mkSelected(t, "pool-us-01", "us", "", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nodes := []*model.Node{nXX, nUs}
+	core := ownCore()
+	core.PerCountryInbounds = true
+	m := ownRender(t, &model.Selection{Nodes: []model.SelectedNode{sXX, sUs}}, core, nil, ownByKey(nodes))
+
+	assert.Nil(t, balancerByTag(t, m, "pool_xx"), "the xx pseudo-code must not form a real country balancer")
+	require.NotNil(t, balancerByTag(t, m, model.UnknownBalancerTag), "the xx nodes render pool_unknown")
+	ownInbound(t, m, "in-xx")
+
+	found := false
+	for _, r := range ownRules(t, m) {
+		tagged, _ := r["inboundTag"].([]any)
+		if len(tagged) == 1 && tagged[0] == "in-xx" {
+			found = true
+			assert.Equal(t, model.UnknownBalancerTag, r["balancerTag"],
+				"in-xx traffic rides the unknown pseudo-location balancer")
+		}
+	}
+	require.True(t, found, "in-xx routing rule present")
+	assert.Empty(t, duplicateBalancerTags(t, m))
+}
+
+// TestReservedCountryCodeSkippedInPerCountryInbounds pins the reserved-code
+// skip on the D2 per-country surface: a country code "all" is skipped with
+// the reserved-space warning and never creates an in-all inbound, while a
+// real country keeps its inbound routed to its own balancer.
+func TestReservedCountryCodeSkippedInPerCountryInbounds(t *testing.T) {
+	nAll, sAll := mkSelected(t, "pool-all-01", "all", "Nowhere", "all1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nUs, sUs := mkSelected(t, "pool-us-01", "us", "New York", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nodes := []*model.Node{nAll, nUs}
+	core := ownCore()
+	core.PerCountryInbounds = true
+	b, warnings, err := render.RenderOwnConfig(
+		&model.Selection{Nodes: []model.SelectedNode{sAll, sUs}},
+		core, nil, ownByKey(nodes), nil, render.Config{})
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+
+	assert.Contains(t, warnings,
+		`render: country code "all" skipped — collides with reserved global balancer tag space`)
+	ownInbound(t, m, "in-us")
+
+	for _, raw := range m["inbounds"].([]any) {
+		im, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		assert.NotEqual(t, "in-all", im["tag"], "a reserved country code must not create a per-country inbound")
+	}
+
+	found := false
+	for _, r := range ownRules(t, m) {
+		tagged, _ := r["inboundTag"].([]any)
+		if len(tagged) == 1 && tagged[0] == "in-us" {
+			found = true
+			assert.Equal(t, "pool_us", r["balancerTag"], "in-us traffic rides its country balancer")
+		}
+	}
+	require.True(t, found, "in-us routing rule present")
+}
+
+// TestReservedUnknownCleanCodeDoesNotClaimUnknownCleanTier pins the
+// unknown_clean reserved code: a country code "unknown_clean" can no longer
+// claim the pool_unknown_clean balancer, which belongs to the unknown-geo
+// pseudo-location alone.
+func TestReservedUnknownCleanCodeDoesNotClaimUnknownCleanTier(t *testing.T) {
+	nXx, sXx, gXx := mkUnlocked(t, "pool-xx-01", "", "", "xx1.example.com", true, 5,
+		"", "", "")
+	nReserved, sReserved, gReserved := mkUnlocked(t, "pool-unknown_clean-01", "unknown_clean", "", "uc1.example.com",
+		false, 5, model.UnlockYes, model.UnlockYes, "")
+	nodes := []*model.Node{nXx, nReserved}
+	sel := &model.Selection{Nodes: []model.SelectedNode{sXx, sReserved}}
+	geo := geoEvidence(nodes, map[string]model.GeoRecord{
+		"xx1.example.com": gXx,
+		"uc1.example.com": gReserved,
+	})
+	b, warnings, err := render.RenderOwnConfig(sel, ownCore(), nil, ownByKey(nodes), geo, render.Config{})
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+
+	assert.Contains(t, warnings,
+		`render: country code "unknown_clean" skipped — collides with reserved global balancer tag space`)
+	assert.Empty(t, duplicateBalancerTags(t, m))
+	assert.Nil(t, balancerByTag(t, m, "pool_unknown_clean_chatgpt"),
+		"a reserved country code must not produce scoped chatgpt service tiers")
+	assert.Nil(t, balancerByTag(t, m, "pool_unknown_clean_netflix"),
+		"a reserved country code must not produce scoped netflix service tiers")
+	clean := balancerByTag(t, m, "pool_unknown_clean")
+	require.NotNil(t, clean, "the unknown-geo clean tier keeps the pool_unknown_clean tag")
+	assert.Equal(t, []any{"pool-xx-01"}, clean["selector"],
+		"pool_unknown_clean keeps the unknown-geo selector, not the reserved-code outbound")
 }

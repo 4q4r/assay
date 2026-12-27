@@ -380,7 +380,7 @@ const (
 
 // CityBalancerTag renders the per-city balancer tag: pool_<cc>_<city-slug>.
 func CityBalancerTag(cc, city string) string {
-	return fmt.Sprintf("pool_%s_%s", strings.ToLower(cc), CitySlug(city))
+	return fmt.Sprintf("pool_%s_%s", strings.ToLower(cc), SafeCitySlug(city))
 }
 
 // CleanCountryBalancerTag renders the clean per-country balancer tag: pool_<cc>_clean.
@@ -390,7 +390,7 @@ func CleanCountryBalancerTag(cc string) string {
 
 // CleanCityBalancerTag renders the clean per-city balancer tag: pool_<cc>_<city-slug>_clean.
 func CleanCityBalancerTag(cc, city string) string {
-	return fmt.Sprintf("pool_%s_%s_clean", strings.ToLower(cc), CitySlug(city))
+	return fmt.Sprintf("pool_%s_%s_clean", strings.ToLower(cc), SafeCitySlug(city))
 }
 
 // CleanPoolAllBalancerTag is the clean pool-wide balancer tag.
@@ -428,6 +428,39 @@ func CitySlug(city string) string {
 	return b.String()
 }
 
+// reservedCitySlug reports whether a raw city slug would collide with a
+// country-scoped balancer tier (pool_<cc>_clean / _chatgpt / _netflix) — either
+// as the whole slug ("Clean" -> pool_<cc>_clean) or as a tier-shaped suffix
+// ("Berlin clean" -> pool_<cc>_berlin_clean, the clean tier of Berlin). Such a
+// city is real-world unlikely, but the tag grammar must stay unique (xray
+// rejects duplicate balancer tags).
+func reservedCitySlug(slug string) bool {
+	switch slug {
+	case "clean", "chatgpt", "netflix":
+		return true
+	}
+	for _, suffix := range []string{"_clean", "_chatgpt", "_netflix"} {
+		if strings.HasSuffix(slug, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeCitySlug returns the city slug used inside balancer tags. Reserved and
+// tier-suffixed slugs are escaped with an uppercase delimiter: CitySlug's
+// output alphabet is lowercase only, so an escaped tag can never collide with
+// a raw city/country tag (both lowercased), and the paired delimiter keeps the
+// escape injective across the tier suffixes appended after it. Normal slugs
+// pass through unchanged.
+func SafeCitySlug(city string) string {
+	slug := CitySlug(city)
+	if reservedCitySlug(slug) {
+		return "X" + slug + "X"
+	}
+	return slug
+}
+
 // CityKey is the case-folded GROUPING key for city names: geo sources emit
 // case variants of the same city ("Frankfurt am Main" / "Frankfurt Am
 // Main") that are ONE city on every grouping surface (check geo summary,
@@ -437,7 +470,7 @@ func CitySlug(city string) string {
 // output is stable across runs no matter which variant a geo source hands
 // out. This is a display/grouping concern only: stored records (geo-base)
 // keep their original spelling. The renderer groups AND tags its city
-// balancers through CitySlug alone (its render-local cityBucketKey), fed
+// balancers through SafeCitySlug alone (its render-local cityBucketKey), fed
 // with the bucket's CityDisplay spelling, so the slug (CitySlug lowercases
 // again, idempotent on the folded display) is variant-independent.
 func CityKey(city string) string {

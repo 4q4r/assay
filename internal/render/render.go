@@ -501,17 +501,46 @@ func parentCountryTag(cc string) string {
 	return model.CountryBalancerTag(cc)
 }
 
-// cityBucketKey is the renderer's city grouping key: it folds exactly like
-// the balancer tag does (model.CitySlug), so two spellings that share a tag
-// ("St Louis" / "St. Louis") share one bucket on every city tier instead of
-// colliding behind one tag — the duplicate xray's app/router refuses. The
-// empty-city rule stays on the RAW value: an empty city keeps the empty key
-// ("no city tier", the country scope), because CitySlug("") is "unknown".
+// cityBucketKey is the renderer's city grouping key: it folds through
+// model.SafeCitySlug (CitySlug plus the reserved-tier escape), so two
+// spellings that share a tag ("St Louis" / "St. Louis") share one bucket on
+// every city tier instead of colliding behind one tag — the duplicate xray's
+// app/router refuses. The empty-city rule stays on the RAW value: an empty city
+// keeps the empty key ("no city tier", the country scope), because
+// CitySlug("") is "unknown".
 func cityBucketKey(city string) string {
 	if model.CityKey(city) == "" {
 		return ""
 	}
-	return model.CitySlug(city)
+	return model.SafeCitySlug(city)
+}
+
+// canonicalCountry normalizes a selection country code for grouping and
+// balancer-tag composition. Real codes are lowercased so case variants
+// ("US" / "us") collapse into one bucket and one tag; the empty value is the
+// unknown-geo pseudo-country and stays empty (callers map it to the xx tag
+// grammar at the edge). The literal "xx" (any case) is the D5 pseudo-code,
+// not a real country bucket — it folds into the same empty unknown-geo
+// pseudo-country.
+func canonicalCountry(cc string) string {
+	cc = strings.ToLower(strings.TrimSpace(cc))
+	if cc == model.UnknownCountryCode {
+		return ""
+	}
+	return cc
+}
+
+// reservedCountryCode reports country codes whose derived tags would collide
+// with the global balancer namespace (pool_all, pool_all_clean, pool_clean,
+// pool_chatgpt, pool_netflix, pool_youtube, pool_unknown, pool_unknown_clean).
+// A bogus code must not claim a global tag.
+func reservedCountryCode(cc string) bool {
+	switch canonicalCountry(cc) {
+	case "all", "all_clean", "clean", "chatgpt", "netflix", "youtube", "unknown", "unknown_clean":
+		return true
+	default:
+		return false
+	}
 }
 
 // addBalancers renders pool_<cc> for every country in the selection and
@@ -570,6 +599,27 @@ func addBalancers(
 		m["routing"] = routing
 	}
 	existing := toAnySlice(routing["balancers"])
+	seen := make(map[string]bool, len(existing))
+	for _, b := range existing {
+		if bm, ok := b.(map[string]any); ok {
+			if tag, _ := bm[keyTag].(string); tag != "" {
+				seen[tag] = true
+			}
+		}
+	}
+	appendBalancer := func(bal map[string]any) bool {
+		tag, _ := bal[keyTag].(string)
+		if tag == "" || seen[tag] {
+			if plan.warnings != nil && tag != "" {
+				*plan.warnings = append(*plan.warnings, fmt.Sprintf(
+					"render: balancer tag %q skipped — duplicate tag would be rejected by xray", tag))
+			}
+			return false
+		}
+		seen[tag] = true
+		existing = append(existing, bal)
+		return true
+	}
 
 	// onlyCleanMode: when every selected node is clean, the clean-* balancers
 	// are redundant (identical selectors to the all balancers) — skip them and
@@ -593,8 +643,9 @@ func addBalancers(
 	byCityAll := map[string][]model.SelectedNode{}      // "cc|city" -> all nodes
 
 	for _, sn := range sel.Nodes {
-		byCountryAll[sn.Country] = append(byCountryAll[sn.Country], sn)
-		cityKey := sn.Country + "|" + cityBucketKey(sn.City)
+		cc := canonicalCountry(sn.Country)
+		byCountryAll[cc] = append(byCountryAll[cc], sn)
+		cityKey := cc + "|" + cityBucketKey(sn.City)
 		byCityAll[cityKey] = append(byCityAll[cityKey], sn)
 		// Owner ruling 2026-11-04 (option 2): the whole clean-pool family
 		// shares ONE predicate — the country/city clean tiers qualify through
@@ -602,7 +653,7 @@ func addBalancers(
 		// CHECKED RiskScore above the approved band drops the node from every
 		// clean balancer (unchecked evidence keeps flags-only membership).
 		if cleanServicePoolQualifies(sn, serviceGeoRecord(nodesByKey, geoByKey, sn)) {
-			byCountryClean[sn.Country] = append(byCountryClean[sn.Country], sn)
+			byCountryClean[cc] = append(byCountryClean[cc], sn)
 			byCityClean[cityKey] = append(byCityClean[cityKey], sn)
 		}
 	}
@@ -623,6 +674,13 @@ func addBalancers(
 
 	var rendered []string
 	for _, cc := range countries {
+		if reservedCountryCode(cc) {
+			if plan.warnings != nil {
+				*plan.warnings = append(*plan.warnings, fmt.Sprintf(
+					"render: country code %q skipped — collides with reserved global balancer tag space", cc))
+			}
+			continue
+		}
 		// Clean country balancer: the strict set (clean-family nodes, >= 1),
 		// or — never-empty contract — WIDENED to the country's live set when
 		// the strict subset is empty and the parent country has live nodes.
@@ -642,26 +700,28 @@ func addBalancers(
 			for i, sn := range cleanNodes {
 				selectors[i] = sn.Tag
 			}
-			existing = append(existing, map[string]any{
+			if appendBalancer(map[string]any{
 				keyTag:         tag,
 				keySelector:    selectors,
 				keyFallbackTag: parentCountryTag(cc),
 				keyStrategy:    leastLoad(tolerance),
-			})
-			rendered = append(rendered, tag)
+			}) {
+				rendered = append(rendered, tag)
+			}
 		case len(cleanNodes) == 0 && len(allNodes) > 0 && (!onlyCleanMode || plan.targeted[tag]):
 			selectors := make([]any, len(allNodes))
 			for i, sn := range allNodes {
 				selectors[i] = sn.Tag
 			}
-			existing = append(existing, map[string]any{
+			if appendBalancer(map[string]any{
 				keyTag:         tag,
 				keySelector:    selectors,
 				keyFallbackTag: parentCountryTag(cc),
 				keyStrategy:    leastLoad(tolerance),
-			})
-			widenWarning(plan.warnings, tag, parentCountryTag(cc), len(allNodes))
-			rendered = append(rendered, tag)
+			}) {
+				widenWarning(plan.warnings, tag, parentCountryTag(cc), len(allNodes))
+				rendered = append(rendered, tag)
+			}
 		}
 
 		// All country balancer (all nodes, >= 1): the owner requirement is
@@ -676,13 +736,14 @@ func addBalancers(
 				tag = model.UnknownBalancerTag
 				selector = poolOutboundPrefix + model.UnknownCountryCode + "-"
 			}
-			existing = append(existing, map[string]any{
+			if appendBalancer(map[string]any{
 				keyTag:         tag,
 				keySelector:    []any{selector},
 				keyFallbackTag: model.PoolAllBalancerTag,
 				keyStrategy:    leastLoad(tolerance),
-			})
-			rendered = append(rendered, tag)
+			}) {
+				rendered = append(rendered, tag)
+			}
 		}
 
 		// City balancers for this country
@@ -744,13 +805,15 @@ func addBalancers(
 				for i, sn := range cleanCityNodes {
 					selectors[i] = sn.Tag
 				}
-				existing = append(existing, map[string]any{
-					keyTag:         model.CleanCityBalancerTag(cc, strictDisplay),
+				stag := model.CleanCityBalancerTag(cc, strictDisplay)
+				if appendBalancer(map[string]any{
+					keyTag:         stag,
 					keySelector:    selectors,
 					keyFallbackTag: parentCountryTag(cc),
 					keyStrategy:    leastLoad(tolerance),
-				})
-				rendered = append(rendered, model.CleanCityBalancerTag(cc, strictDisplay))
+				}) {
+					rendered = append(rendered, stag)
+				}
 				strictRendered = true
 			}
 			if !strictRendered && len(allNodes) > 0 && plan.targeted[ctag] {
@@ -763,14 +826,15 @@ func addBalancers(
 				for i, sn := range allNodes {
 					selectors[i] = sn.Tag
 				}
-				existing = append(existing, map[string]any{
+				if appendBalancer(map[string]any{
 					keyTag:         ctag,
 					keySelector:    selectors,
 					keyFallbackTag: parentCountryTag(cc),
 					keyStrategy:    leastLoad(tolerance),
-				})
-				widenWarning(plan.warnings, ctag, parentCountryTag(cc), len(allNodes))
-				rendered = append(rendered, ctag)
+				}) {
+					widenWarning(plan.warnings, ctag, parentCountryTag(cc), len(allNodes))
+					rendered = append(rendered, ctag)
+				}
 			}
 
 			// All city balancer (all nodes, >= 2)
@@ -780,13 +844,14 @@ func addBalancers(
 					selectors[i] = sn.Tag
 				}
 				atag := model.CityBalancerTag(cc, displayCity)
-				existing = append(existing, map[string]any{
+				if appendBalancer(map[string]any{
 					keyTag:         atag,
 					keySelector:    selectors,
 					keyFallbackTag: parentCountryTag(cc),
 					keyStrategy:    leastLoad(tolerance),
-				})
-				rendered = append(rendered, atag)
+				}) {
+					rendered = append(rendered, atag)
+				}
 			}
 		}
 	}
@@ -795,13 +860,14 @@ func addBalancers(
 	// The chain ROOT: its fallback stays block (D7 at the root; see
 	// blockOutboundTag — the whole pool dead ends in the blackhole).
 	if len(sel.Nodes) > 0 {
-		existing = append(existing, map[string]any{
+		if appendBalancer(map[string]any{
 			keyTag:         model.PoolAllBalancerTag,
 			keySelector:    []any{poolOutboundPrefix},
 			keyFallbackTag: blockOutboundTag,
 			keyStrategy:    leastLoad(tolerance),
-		})
-		rendered = append(rendered, model.PoolAllBalancerTag)
+		}) {
+			rendered = append(rendered, model.PoolAllBalancerTag)
+		}
 	}
 
 	// pool_all_clean — the pool-wide balancer over CLEAN pool outbounds:
@@ -827,26 +893,28 @@ func addBalancers(
 				cleanSelectors = append(cleanSelectors, sn.Tag)
 			}
 		}
-		existing = append(existing, map[string]any{
+		if appendBalancer(map[string]any{
 			keyTag:         model.CleanPoolAllBalancerTag,
 			keySelector:    cleanSelectors,
 			keyFallbackTag: model.PoolAllBalancerTag,
 			keyStrategy:    leastLoad(tolerance),
-		})
-		rendered = append(rendered, model.CleanPoolAllBalancerTag)
+		}) {
+			rendered = append(rendered, model.CleanPoolAllBalancerTag)
+		}
 	case cleanCount == 0 && len(sel.Nodes) > 0 && (!onlyCleanMode || plan.targeted[model.CleanPoolAllBalancerTag]):
 		allSelectors := make([]any, 0, len(sel.Nodes))
 		for _, sn := range sel.Nodes {
 			allSelectors = append(allSelectors, sn.Tag)
 		}
-		existing = append(existing, map[string]any{
+		if appendBalancer(map[string]any{
 			keyTag:         model.CleanPoolAllBalancerTag,
 			keySelector:    allSelectors,
 			keyFallbackTag: model.PoolAllBalancerTag,
 			keyStrategy:    leastLoad(tolerance),
-		})
-		widenWarning(plan.warnings, model.CleanPoolAllBalancerTag, model.PoolAllBalancerTag, len(sel.Nodes))
-		rendered = append(rendered, model.CleanPoolAllBalancerTag)
+		}) {
+			widenWarning(plan.warnings, model.CleanPoolAllBalancerTag, model.PoolAllBalancerTag, len(sel.Nodes))
+			rendered = append(rendered, model.CleanPoolAllBalancerTag)
+		}
 	}
 
 	// Phase 3: the service-quality tree rides the same rendered-balancers
@@ -939,7 +1007,23 @@ func addServiceBalancers(
 	pools := collectServicePools(sel, nodesByKey, geoByKey, onlyClean, plan)
 
 	rendered := make([]string, 0, len(pools))
+	seen := make(map[string]bool, len(existing))
+	for _, b := range existing {
+		if bm, ok := b.(map[string]any); ok {
+			if tag, _ := bm[keyTag].(string); tag != "" {
+				seen[tag] = true
+			}
+		}
+	}
 	for _, p := range pools {
+		if p.tag == "" || seen[p.tag] {
+			if plan.warnings != nil && p.tag != "" {
+				*plan.warnings = append(*plan.warnings, fmt.Sprintf(
+					"render: balancer tag %q skipped — duplicate tag would be rejected by xray", p.tag))
+			}
+			continue
+		}
+		seen[p.tag] = true
 		selectors := make([]any, len(p.selectors))
 		for i, t := range p.selectors {
 			selectors[i] = t
@@ -987,10 +1071,11 @@ func bucketServiceEvidence(
 	}
 	for _, sn := range sel.Nodes {
 		b.allTags = append(b.allTags, sn.Tag)
-		if sn.Country != "" {
-			b.byCountryAll[sn.Country] = append(b.byCountryAll[sn.Country], sn.Tag)
+		cc := canonicalCountry(sn.Country)
+		if cc != "" {
+			b.byCountryAll[cc] = append(b.byCountryAll[cc], sn.Tag)
 		}
-		gk := cityGroupKey{cc: sn.Country, cityKey: cityBucketKey(sn.City)}
+		gk := cityGroupKey{cc: cc, cityKey: cityBucketKey(sn.City)}
 		b.bucketDisplay[gk] = model.CityDisplay(b.bucketDisplay[gk], sn.City)
 		gr := serviceGeoRecord(nodesByKey, geoByKey, sn)
 		if !onlyClean && cleanServicePoolQualifies(sn, gr) {
@@ -1006,22 +1091,22 @@ func bucketServiceEvidence(
 				continue
 			}
 			b.global[kind] = append(b.global[kind], sn.Tag)
-			if sn.Country == "" {
+			if cc == "" {
 				continue // the xx pseudo-location has no country/city tier
 			}
 			// The country scope (cityKey "") and the folded city scope are
 			// separate buckets of the same map; the empty cityKey marks the
 			// country tier at emission time.
-			countryScope := serviceScope{cc: sn.Country, kind: kind}
+			countryScope := serviceScope{cc: cc, kind: kind}
 			b.scoped[countryScope] = append(b.scoped[countryScope], sn.Tag)
 			cityKey := cityBucketKey(sn.City)
 			if cityKey == "" {
 				continue
 			}
-			scope := serviceScope{cc: sn.Country, cityKey: cityKey, kind: kind}
+			scope := serviceScope{cc: cc, cityKey: cityKey, kind: kind}
 			b.scoped[scope] = append(b.scoped[scope], sn.Tag)
-			gk := cityGroupKey{cc: sn.Country, cityKey: cityKey}
-			b.display[gk] = model.CityDisplay(b.display[gk], sn.City)
+			dispGK := cityGroupKey{cc: cc, cityKey: cityKey}
+			b.display[dispGK] = model.CityDisplay(b.display[dispGK], sn.City)
 		}
 		if serviceKindQualifies(serviceYouTube, sn, gr) {
 			b.global[serviceYouTube] = append(b.global[serviceYouTube], sn.Tag)
@@ -1070,6 +1155,55 @@ func appendGlobalServicePools(b serviceBuckets, onlyClean bool, plan balancerPla
 	return pools
 }
 
+// dedupeRoutingBalancers is the RenderOwnConfig last-line uniqueness guard:
+// xray rejects a config with duplicate balancer tags, so any repeated tag is
+// dropped (first occurrence kept) and reported as a warning.
+func dedupeRoutingBalancers(routing map[string]any) []string {
+	routingBalancers, _ := routing["balancers"].([]any)
+	deduped, dups := dedupeBalancersByTag(routingBalancers)
+	if len(dups) == 0 {
+		return nil
+	}
+	routing["balancers"] = deduped
+	warns := make([]string, 0, len(dups))
+	for _, tag := range dups {
+		warns = append(warns, fmt.Sprintf(
+			"render: balancer tag %q dropped as duplicate — kept first occurrence", tag))
+	}
+	return warns
+}
+
+// dedupeBalancersByTag drops balancers whose tag was already emitted, keeping
+// the first occurrence. Xray refuses duplicate balancer tags; this is the
+// render's last-line guard.
+func dedupeBalancersByTag(in []any) ([]any, []string) {
+	if len(in) == 0 {
+		return in, nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]any, 0, len(in))
+	var dups []string
+	for _, item := range in {
+		bm, ok := item.(map[string]any)
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		tag, _ := bm[keyTag].(string)
+		if tag == "" {
+			out = append(out, item)
+			continue
+		}
+		if seen[tag] {
+			dups = append(dups, tag)
+			continue
+		}
+		seen[tag] = true
+		out = append(out, item)
+	}
+	return out, dups
+}
+
 // appendScopedServicePools emits the country/city chatgpt/netflix tiers.
 // It iterates the EXPECTED scopes (every country/city bucket of the
 // selection × the two kinds), not the qualifying map — an all-dirty bucket
@@ -1080,14 +1214,15 @@ func appendGlobalServicePools(b serviceBuckets, onlyClean bool, plan balancerPla
 func appendScopedServicePools(sel *model.Selection, b serviceBuckets, plan balancerPlan) []servicePool {
 	expected := map[serviceScope]bool{}
 	for _, sn := range sel.Nodes {
-		if sn.Country == "" {
+		cc := canonicalCountry(sn.Country)
+		if cc == "" || reservedCountryCode(cc) {
 			continue // the xx pseudo-location has no country/city tier
 		}
 		ck := cityBucketKey(sn.City)
 		for _, kind := range []serviceKind{serviceChatGPT, serviceNetflix} {
-			expected[serviceScope{cc: sn.Country, kind: kind}] = true
+			expected[serviceScope{cc: cc, kind: kind}] = true
 			if ck != "" {
-				expected[serviceScope{cc: sn.Country, cityKey: ck, kind: kind}] = true
+				expected[serviceScope{cc: cc, cityKey: ck, kind: kind}] = true
 			}
 		}
 	}
@@ -2178,9 +2313,12 @@ func addPerCountryInbounds(
 ) ([]any, []any) {
 	ccSet := map[string]bool{}
 	for _, sn := range sel.Nodes {
-		cc := sn.Country
+		cc := canonicalCountry(sn.Country)
 		if cc == "" {
 			cc = model.UnknownCountryCode
+		}
+		if reservedCountryCode(cc) {
+			continue
 		}
 		ccSet[cc] = true
 	}
@@ -2547,9 +2685,19 @@ func RenderOwnConfig(
 	rules = append(rules, catchAll)
 	routing["rules"] = rules
 
+	// Final uniqueness guard: xray rejects a config with duplicate balancer
+	// tags (both at boot and on the streaming ReplaceRouting path). The render
+	// normalizes country/city keys upstream, but keep this as a fail-safe net so
+	// a future grouping path cannot emit a colliding tag.
+	dupWarns := dedupeRoutingBalancers(routing)
+
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return nil, nil, err
 	}
-	return b, append(droppedWarnings, blocked...), nil
+	warnings := make([]string, 0, len(droppedWarnings)+len(blocked)+len(dupWarns))
+	warnings = append(warnings, droppedWarnings...)
+	warnings = append(warnings, blocked...)
+	warnings = append(warnings, dupWarns...)
+	return b, warnings, nil
 }
