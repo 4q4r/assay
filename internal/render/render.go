@@ -519,18 +519,24 @@ func cityBucketKey(city string) string {
 // balancer-tag composition. Real codes are lowercased so case variants
 // ("US" / "us") collapse into one bucket and one tag; the empty value is the
 // unknown-geo pseudo-country and stays empty (callers map it to the xx tag
-// grammar at the edge).
+// grammar at the edge). The literal "xx" (any case) is the D5 pseudo-code,
+// not a real country bucket — it folds into the same empty unknown-geo
+// pseudo-country.
 func canonicalCountry(cc string) string {
-	return strings.ToLower(strings.TrimSpace(cc))
+	cc = strings.ToLower(strings.TrimSpace(cc))
+	if cc == model.UnknownCountryCode {
+		return ""
+	}
+	return cc
 }
 
 // reservedCountryCode reports country codes whose derived tags would collide
 // with the global balancer namespace (pool_all, pool_all_clean, pool_clean,
-// pool_chatgpt, pool_netflix, pool_youtube, pool_unknown). A bogus code must
-// not claim a global tag.
+// pool_chatgpt, pool_netflix, pool_youtube, pool_unknown, pool_unknown_clean).
+// A bogus code must not claim a global tag.
 func reservedCountryCode(cc string) bool {
 	switch canonicalCountry(cc) {
-	case "all", "all_clean", "clean", "chatgpt", "netflix", "youtube", "unknown":
+	case "all", "all_clean", "clean", "chatgpt", "netflix", "youtube", "unknown", "unknown_clean":
 		return true
 	default:
 		return false
