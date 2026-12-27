@@ -149,6 +149,108 @@ func TestRouteTargetedCityServiceTierWidensUnderMergedCityTag(t *testing.T) {
 		"the route target resolves — it must not silently degrade to block")
 }
 
+// TestCountryCaseVariantsMergeIntoOneBalancer pins the country-key
+// normalization: raw SelectedNode.Country keys ("US" / "us") used to bucket
+// separately while the tag functions lowercased both, emitting the same
+// balancer tag twice (the xray "duplicate balancer tag" refusal) and a
+// country selector in the wrong case ("pool-US-"). Every country tier must be
+// ONE balancer over both spellings.
+func TestCountryCaseVariantsMergeIntoOneBalancer(t *testing.T) {
+	n1, s1 := mkSelected(t, "pool-us-01", "US", "New York", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	n2, s2 := mkSelected(t, "pool-us-02", "us", "New York", "us2.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	m := doRender(t, []*model.Node{n1, n2}, &model.Selection{Nodes: []model.SelectedNode{s1, s2}})
+
+	assert.Empty(t, duplicateBalancerTags(t, m),
+		"country case variants share one lowercased tag namespace — no duplicates")
+	country := balancerByTag(t, m, "pool_us")
+	require.NotNil(t, country, "country balancer renders once for both spellings")
+	assert.Equal(t, []any{"pool-us-"}, country["selector"],
+		"country selector matches the lowercased outbound tags, not the raw spelling")
+	assert.Equal(t, "pool_all", country["fallbackTag"])
+	clean := balancerByTag(t, m, "pool_us_clean")
+	require.NotNil(t, clean, "clean country tier renders once")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, clean["selector"],
+		"clean country tier widened once over the merged country bucket")
+	assert.Equal(t, "pool_us", clean["fallbackTag"])
+	city := balancerByTag(t, m, "pool_us_new_york")
+	require.NotNil(t, city, "city tier forms from the merged country+city bucket")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, city["selector"])
+	assert.Equal(t, "pool_us", city["fallbackTag"])
+}
+
+// TestCityNamedCleanDoesNotCollideWithCountryCleanTier pins the reserved
+// city-slug escape end-to-end: model.CitySlug("Clean") is "clean", which used
+// to emit pool_us_clean for the city — the exact tag of the country clean
+// tier (and pool_us_clean_clean, the city's clean tier). Both must render as
+// distinct tags with unique names.
+func TestCityNamedCleanDoesNotCollideWithCountryCleanTier(t *testing.T) {
+	var nodes []*model.Node
+	var sel []model.SelectedNode
+	byHost := map[string]model.GeoRecord{}
+	addClean := func(tag, host string) {
+		n, sn, gr := mkUnlocked(t, tag, "us", "Clean", host, true, 5,
+			model.UnlockYes, model.UnlockYes, "")
+		nodes = append(nodes, n)
+		sel = append(sel, sn)
+		byHost[host] = gr
+	}
+	addClean("pool-us-01", "us1.example.com")
+	addClean("pool-us-02", "us2.example.com")
+	dirty, snDirty := mkSelected(t, "pool-us-03", "us", "New York", "us3.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nodes = append(nodes, dirty)
+	sel = append(sel, snDirty)
+	m := doRenderGeo(t, nodes, &model.Selection{Nodes: sel}, geoEvidence(nodes, byHost))
+
+	cityTag := model.CityBalancerTag("us", "Clean")
+	require.NotEqual(t, model.CleanCountryBalancerTag("us"), cityTag,
+		"the city named Clean must not claim the country clean tag")
+	require.NotEqual(t, model.CityBalancerTag("us", "Clean"), model.CleanCityBalancerTag("us", "Clean"))
+
+	country := balancerByTag(t, m, "pool_us_clean")
+	require.NotNil(t, country, "country clean tier renders")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, country["selector"],
+		"country clean tier keeps its own selector")
+	assert.Equal(t, "pool_us", country["fallbackTag"])
+
+	city := balancerByTag(t, m, cityTag)
+	require.NotNil(t, city, "the city named Clean renders under its escaped tag %s", cityTag)
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, city["selector"])
+	assert.Equal(t, "pool_us", city["fallbackTag"])
+
+	cleanCity := balancerByTag(t, m, model.CleanCityBalancerTag("us", "Clean"))
+	require.NotNil(t, cleanCity, "the clean city tier renders under its escaped tag")
+	assert.Equal(t, []any{"pool-us-01", "pool-us-02"}, cleanCity["selector"])
+	require.NotNil(t, balancerByTag(t, m, cityTag+"_chatgpt"), "city chatgpt tier renders")
+	require.NotNil(t, balancerByTag(t, m, cityTag+"_netflix"), "city netflix tier renders")
+
+	assert.Empty(t, duplicateBalancerTags(t, m),
+		"every tier of the city named Clean must be distinct from the country tiers")
+}
+
+// TestReservedCountryCodeDoesNotClaimGlobalBalancer pins the reserved-code
+// skip: a malformed country code that would render a global balancer tag
+// ("all" -> pool_all, "unknown" -> pool_unknown) must not replace the global
+// names with its own selector; the render warns and keeps the global tier.
+func TestReservedCountryCodeDoesNotClaimGlobalBalancer(t *testing.T) {
+	nAll, sAll := mkSelected(t, "pool-all-01", "all", "Nowhere", "all1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	nUs, sUs := mkSelected(t, "pool-us-01", "us", "Now York", "us1.example.com", 2053,
+		nodeOpts{network: "tcp", extra: map[string]string{"flow": "xtls-rprx-vision"}})
+	m, warnings := doOwnRender(t, []*model.Node{nAll, nUs},
+		&model.Selection{Nodes: []model.SelectedNode{sAll, sUs}}, nil)
+
+	all := balancerByTag(t, m, model.PoolAllBalancerTag)
+	require.NotNil(t, all, "the global pool_all balancer renders")
+	assert.Equal(t, []any{"pool-"}, all["selector"], "global selector stays pool- (not pool-all-)")
+	assert.Equal(t, "block", all["fallbackTag"])
+	assert.Contains(t, warnings,
+		`render: country code "all" skipped — collides with reserved global balancer tag space`)
+	assert.Empty(t, duplicateBalancerTags(t, m))
+}
+
 // TestCitylessNodesDoNotFormUnknownCityTier pins the empty-city rule of
 // cityBucketKey: a node with no city keeps the empty bucket key (the country
 // scope), so no city tier is ever formed for it. CitySlug("") is "unknown", so

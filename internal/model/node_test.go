@@ -3,6 +3,7 @@ package model_test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 
@@ -74,6 +75,55 @@ func TestBalancerTagContract(t *testing.T) {
 	assert.Equal(t, "pool_nl", model.CountryBalancerTag("NL"))
 	assert.Equal(t, "pool_de_berlin", model.CityBalancerTag("de", "Berlin"))
 	assert.Equal(t, "pool_us_new_york", model.CityBalancerTag("us", "New York"))
+}
+
+// TestSafeCitySlugKeepsBalancerTagsUnique pins the city-slug escape: a city
+// whose slug is a reserved country-tier suffix ("Clean", "ChatGPT", "Netflix")
+// or carries a tier-shaped suffix ("Berlin clean" -> _clean) must not share a
+// balancer tag with the country tiers or with another city's tier. The
+// uppercase-delimiter escape keeps the escaped namespace disjoint from the
+// all-lowercase raw city/country tags and injective across the tier suffixes.
+func TestSafeCitySlugKeepsBalancerTagsUnique(t *testing.T) {
+	add := func(seen map[string]string, tag, owner string) {
+		t.Helper()
+		if prev, ok := seen[tag]; ok {
+			t.Errorf("tag %q produced by both %s and %s", tag, prev, owner)
+			return
+		}
+		seen[tag] = owner
+	}
+	reserved := map[string]string{}
+	add(reserved, model.CountryBalancerTag("us"), "country:us")
+	add(reserved, model.CleanCountryBalancerTag("us"), "clean-country:us")
+	add(reserved, model.CountryBalancerTag("us")+"_chatgpt", "chatgpt-country:us")
+	add(reserved, model.CountryBalancerTag("us")+"_netflix", "netflix-country:us")
+	for _, tag := range []string{
+		model.PoolAllBalancerTag, model.CleanPoolAllBalancerTag,
+		model.UnknownBalancerTag, "pool_unknown_clean", "pool_clean",
+		"pool_chatgpt", "pool_netflix", "pool_youtube",
+	} {
+		add(reserved, tag, "global:"+tag)
+	}
+
+	cities := []string{"Clean", "ChatGPT", "Netflix", "Berlin", "Berlin clean", "Berlin_clean_clean", "xcleanx", "New York"}
+	seen := make(map[string]string, len(reserved)+len(cities)*4)
+	maps.Copy(seen, reserved)
+	for _, city := range cities {
+		all := model.CityBalancerTag("us", city)
+		clean := model.CleanCityBalancerTag("us", city)
+		add(seen, all, "city:"+city+"/all")
+		add(seen, all+"_chatgpt", "city:"+city+"/chatgpt")
+		add(seen, all+"_netflix", "city:"+city+"/netflix")
+		add(seen, clean, "city:"+city+"/clean")
+	}
+
+	// Normal slugs pass through unchanged (no route-target drift).
+	assert.Equal(t, "pool_us_new_york", model.CityBalancerTag("us", "New York"))
+	assert.Equal(t, "pool_us_berlin_clean", model.CleanCityBalancerTag("us", "Berlin"))
+	// Reserved slugs are escaped away from the country tiers.
+	assert.NotEqual(t, model.CleanCountryBalancerTag("us"), model.CityBalancerTag("us", "Clean"))
+	assert.NotEqual(t, model.CountryBalancerTag("us")+"_chatgpt", model.CityBalancerTag("us", "ChatGPT"))
+	assert.NotEqual(t, model.CountryBalancerTag("us")+"_netflix", model.CityBalancerTag("us", "Netflix"))
 }
 
 // TestVMESSLinkPayloadIsStdBase64RoundTrip pins the vmess link encoding: the
